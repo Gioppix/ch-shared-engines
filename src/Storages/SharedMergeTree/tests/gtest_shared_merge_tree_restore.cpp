@@ -130,7 +130,7 @@ protected:
         RecoveredTree tree;
     };
 
-    Attempt start(const String & path = "/t", size_t parts = 250) const
+    Attempt start(const String & path = "/t", size_t parts = 250, bool has_patch = false) const
     {
         auto creation = newIncarnation();
         auto table = std::unique_ptr<SharedMergeTreeKeeper>(new SharedMergeTreeKeeper(makeTable(path, creation.incarnation())));
@@ -138,7 +138,7 @@ protected:
         auto reservation = read(path).value();
         auto epoch = table->registerRecoveryEpoch(*zk, reservation, 7).value();
         const RecoveryWriter writer{.epoch = epoch, .author = String(32, 'e'), .created = 1234, .replica = "r9"};
-        const auto state = makeRecoveredState(lost(parts), reservation.record, writer);
+        const auto state = makeRecoveredState(lost(parts, has_patch), reservation.record, writer);
         const StateName first{.is_first = true, .generation = 1, .position = 0, .id = String(32, 'd')};
         auto tree = makeRecoveredTree(reservation.record, path, first, state);
         return {std::move(table), std::move(reservation), std::move(epoch), std::move(tree)};
@@ -153,7 +153,7 @@ protected:
     }
 
     /// The last part also uses objects of the table `other`.
-    static FoldedState lost(size_t parts)
+    static FoldedState lost(size_t parts, bool has_patch = false)
     {
         FoldedState result;
         auto & state = result.state;
@@ -169,7 +169,8 @@ protected:
         for (size_t i = 0; i < parts; ++i)
         {
             PartRecord record;
-            record.name = fmt::format("all_{}_{}_0", i, i);
+            /// The first part gets the patch of an update with the number `parts`.
+            record.name = has_patch && i == 1 ? fmt::format("patch-{}-all_0_0_0_{}", String(32, 'b'), parts) : fmt::format("all_{}_{}_0", i, i);
             record.uid = fmt::format("{}-i{}", String(32, 'f'), i);
             record.rows = 1;
             record.bytes = 100;
@@ -333,7 +334,7 @@ TEST_F(SharedMergeTreeRestoreTest, WorkerStopsAndAnotherGoesOn)
         {
             /// The log is the last node, so nobody publishes a part of the tree.
             if (!zk->exists(attempt.table->logPath()))
-                EXPECT_THROW(attempt.table->publishRecoveredTable(*zk, attempt.reservation), Exception);
+                EXPECT_THROW(attempt.table->publishRecoveredTable(*zk, attempt.reservation, attempt.tree), Exception);
             EXPECT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
         }
         expectComplete(attempt, "recovering");
@@ -421,7 +422,7 @@ TEST_F(SharedMergeTreeRestoreTest, LateWriteIntoAPublishedTable)
         if (!loseWriteAt(moment, build))
             break;
         ASSERT_EQ(build({}), BuildResult::Complete);
-        ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation));
+        ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation, attempt.tree));
         /// As if the table did not need any of these nodes any more.
         for (const auto & request : keeper->late)
             if (dynamic_cast<const Coordination::CreateRequest *>(request.get()))
@@ -442,7 +443,7 @@ TEST_F(SharedMergeTreeRestoreTest, LatePublishAndRemoval)
     };
     const auto slow = build();
     keeper->fault = LossyKeeper::Fault::Late;
-    EXPECT_THROW(slow.table->publishRecoveredTable(*zk, slow.reservation), Coordination::Exception);
+    EXPECT_THROW(slow.table->publishRecoveredTable(*zk, slow.reservation, slow.tree), Coordination::Exception);
     removePath(slow);
     build();
     isRefusedOnlyByReservation();
@@ -487,7 +488,7 @@ TEST_F(SharedMergeTreeRestoreTest, GivenUpWhileAnotherBuilds)
             /// Nothing came back.
             EXPECT_FALSE(zk->exists("/t"));
             EXPECT_EQ(countReferences(), 0);
-            EXPECT_FALSE(attempt.table->publishRecoveredTable(*zk, attempt.reservation));
+            EXPECT_FALSE(attempt.table->publishRecoveredTable(*zk, attempt.reservation, attempt.tree));
             EXPECT_FALSE(attempt.table->registerRecoveryEpoch(*zk, attempt.reservation, 1));
             EXPECT_FALSE(SharedMergeTreeKeeper::abandonRecovery(*zk, "/t", attempt.reservation));
         }
@@ -509,7 +510,7 @@ TEST_F(SharedMergeTreeRestoreTest, PublishedWhileAnotherBuilds)
             at_moment([&]
             {
                 ASSERT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
-                ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation));
+                ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation, attempt.tree));
                 for (const auto * node : {"metadata", "recovery", "cleaning", "parts/all_7_7_0", "log/log-0000000000"})
                     zk->set(attempt.table->tablePath() + "/" + node, "changed");
                 zk->remove(attempt.table->partsPath() + "/all_200_200_0");
@@ -526,12 +527,12 @@ TEST_F(SharedMergeTreeRestoreTest, Publish)
     const auto attempt = start();
     EXPECT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt").state, OpenState::Recovery);
     ASSERT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
-    ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation));
+    ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation, attempt.tree));
     expectComplete(attempt, "table");
 
     /// Other workers of the attempt come too late.
     EXPECT_FALSE(read());
-    EXPECT_FALSE(attempt.table->publishRecoveredTable(*zk, attempt.reservation));
+    EXPECT_FALSE(attempt.table->publishRecoveredTable(*zk, attempt.reservation, attempt.tree));
     EXPECT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::NoReservation);
     EXPECT_FALSE(SharedMergeTreeKeeper::abandonRecovery(*zk, "/t", attempt.reservation));
 
@@ -562,7 +563,7 @@ TEST_F(SharedMergeTreeRestoreTest, SameNodesAsCreate)
 
     const auto attempt = start("/t", 1);
     ASSERT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
-    ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation));
+    ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation, attempt.tree));
 
     auto names = [&](const String & path)
     {
@@ -572,8 +573,24 @@ TEST_F(SharedMergeTreeRestoreTest, SameNodesAsCreate)
         return result;
     };
     EXPECT_EQ(names("/created"), names("/t"));
+    EXPECT_FALSE(zk->exists("/t/lightweight_updates"));
     for (const auto * name : {"format", "cleaning", "closed_epochs", "parts", "epochs", "members"})
         EXPECT_EQ(zk->get("/created/" + String(name)), zk->get("/t/" + String(name))) << name;
+}
+
+/// Without the feature, a server that does not know lightweight updates would read the old values.
+TEST_F(SharedMergeTreeRestoreTest, TableWithPatches)
+{
+    const auto attempt = start("/t", 3, /*has_patch=*/ true);
+    ASSERT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
+    ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation, attempt.tree));
+    expectComplete(attempt, "table");
+
+    const auto format = parseRecord<Format>(zk->get("/t/format"));
+    EXPECT_TRUE(format.has(Format::recovery));
+    EXPECT_TRUE(format.has(Format::lightweight_updates));
+    EXPECT_TRUE(zk->exists("/t/lightweight_updates/in_progress"));
+    EXPECT_EQ(SharedMergeTreeKeeper::tryOpen(*zk, "/t", "/smt", "r1").state, OpenState::Table);
 }
 
 TEST_F(SharedMergeTreeRestoreTest, AnotherState)

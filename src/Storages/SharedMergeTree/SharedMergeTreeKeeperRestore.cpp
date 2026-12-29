@@ -353,7 +353,7 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
     }
 }
 
-bool SharedMergeTreeKeeper::publishRecoveredTable(zkutil::ZooKeeper & keeper, const Reservation & reservation) const
+bool SharedMergeTreeKeeper::publishRecoveredTable(zkutil::ZooKeeper & keeper, const Reservation & reservation, const RecoveredTree & tree) const
 {
     if (reservation.is_abandoned || reservation.record.incarnation != marker.incarnation)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Wrong reservation for the table {}", tablePath());
@@ -362,7 +362,9 @@ bool SharedMergeTreeKeeper::publishRecoveredTable(zkutil::ZooKeeper & keeper, co
         checkIdentity(recoveringPath(), reservation.czxid),
         /// See `buildRecoveredTree`.
         makeCheckRequest(logPath(0), 0),
-        makeRemoveRequest(recoveringPath(), -1)};
+        makeRemoveRequest(recoveringPath(), -1),
+        /// Nobody can open the table before it has all its features.
+        makeSetRequest(tablePath() + "/format", tree.format, reservation.format_version)};
     persistent(ops, markerPath(), serializeRecord(marker));
     persistent(ops, joinZooKeeperPath(marker.root, "tables", marker.incarnation), serializeRecord(registry));
     /// If Keeper has lost only the nodes of the table, its root still says that the table is there.

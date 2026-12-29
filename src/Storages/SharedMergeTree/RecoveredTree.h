@@ -23,7 +23,7 @@ struct RecoveryWriter
 /// objects stay where they are. `lost` has all records and no segments, see `readRecoveryState`, and so has the result.
 FoldedState makeRecoveredState(FoldedState && lost, const Recovering & reservation, const RecoveryWriter & writer);
 
-/// Everything below the path of the new table except its marker and its format.
+/// Everything below the path of the new table except its marker.
 ///
 /// It is made only of the state that `start-1` names and of the reservation. So all workers write the same bytes, whoever is faster, and a
 /// node that is there already has to have this content.
@@ -46,6 +46,8 @@ struct RecoveredTree
         /// They are created and removed together with the node.
         VectorWithMemoryTracking<Reference> references;
     };
+    /// The reservation has written `format` before anybody knew the state. The table gets this one when it is published.
+    String format;
     /// Each one after its parent.
     VectorWithMemoryTracking<Node> nodes;
     /// `log` and its entry 0 are created together, because Keeper gives the number.

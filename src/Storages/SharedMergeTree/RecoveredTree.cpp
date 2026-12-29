@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/RecoveredTree.h>
 
+#include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <Storages/SharedMergeTree/LogEntry.h>
 #include <Storages/SharedMergeTree/PartRecord.h>
 #include <Storages/SharedMergeTree/RecordValidation.h>
@@ -81,6 +82,18 @@ RecoveredTree makeRecoveredTree(
     /// The same as in `SharedMergeTreeKeeper::prepareCreate`.
     for (const auto * directory : {"parts", "block_numbers", "jobs", "attempts", "deduplication_hashes", "members", "epochs", "detached", "retired"})
         add(directory);
+    Format format;
+    format.features.emplace_back(Format::recovery);
+    /// Without the feature, an older server would read the rows without their updates. A table without patch parts gets it, and these nodes,
+    /// with its next update, see `SharedMergeTreeKeeper::enableLightweightUpdates`.
+    if (std::ranges::any_of(state.parts, [](const auto & part)
+        { return MergeTreePartInfo::fromPartName(part.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING).isPatch(); }))
+    {
+        format.features.emplace_back(Format::lightweight_updates);
+        add("lightweight_updates");
+        add("lightweight_updates/in_progress");
+    }
+    tree.format = serializeRecord(format);
     add("cleaning", serializeRecord(Cleaning{}));
     add("recovery", serializeRecord(Recovery{.generation = 1, .state = "on", .position = 0, .id = state.id, .extensions = {}}));
 

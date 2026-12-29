@@ -186,7 +186,7 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
             record.incarnation, record.source, first->folded.state.parts.size(), first->folded.state.detached.size());
         callbacks.check_cancelled();
     }
-    table.publishRecoveredTable(keeper, *reservation);
+    table.publishRecoveredTable(keeper, *reservation, tree);
     return false;
 }
 
