@@ -2,7 +2,7 @@
 
 For the person who operates servers with `SharedMergeTree` tables. Each part says what you see, what it means, and what to do. The statements themselves are explained on the page for users, `docs/reference/engines/table-engines/mergetree-family/sharedmergetree.mdx`. The reasons are in `ARCHITECTURE.md`.
 
-**State on 2026-12-27.** The engine is not finished. The formats are frozen, except for tables that were created with recovery (`shared_merge_tree_recovery_period_seconds` above 0, it is 0 by default): later versions refuse them. If ClickHouse Keeper has lost its data, only a table that was created with recovery can be restored. The part of this text about backup follows when it works. Numbers without a source are defaults of settings. Measured ones say when and how.
+**State on 2026-12-29.** The engine is not finished. The formats are frozen, except for tables that were created with recovery (`shared_merge_tree_recovery_period_seconds` above 0, it is 0 by default): later versions refuse them. If ClickHouse Keeper has lost its data, only a table that was created with recovery can be restored, and all others need a backup. `BACKUP` and `RESTORE` are explained on the page for users. Numbers without a source are defaults of settings. Measured ones say when and how.
 
 ## Never do this
 
@@ -11,6 +11,7 @@ For the person who operates servers with `SharedMergeTree` tables. Each part say
 - **Never restore ClickHouse Keeper from a snapshot while servers with these tables run**, see "Keeper has lost data".
 - **Never start a copy of a server beside the original**, for example from a snapshot of its disk or of the whole virtual machine. The copy has the identity of the original.
 - **Never change `shared_merge_tree_root_path`** while there are tables.
+- **No `SYSTEM RESTART REPLICA` in a `Replicated` database** while somebody changes its tables. Restart the server instead.
 
 ## Before the first table
 
@@ -93,7 +94,8 @@ SELECT database, table, readonly_start_time, zookeeper_exception FROM system.rep
 | `zookeeper_exception` says | What to do |
 |---|---|
 | that the session has expired, or that Keeper cannot be reached | see "Keeper is away". The table comes back by itself |
-| that the name of the replica was removed | `SYSTEM RESTORE REPLICA db.events`, once for each such table |
+| that the name of the replica was removed | `SYSTEM RESTORE REPLICA db.events`, once for each such table. Until then, queries on this server fail too (`TABLE_IS_READ_ONLY`) |
+| that there is no table at the path in Keeper | nothing is created there, because Keeper can have lost its data. Do not drop the table. First make sure that the server uses the right Keeper, then see "Keeper has lost data" |
 | that the table was lost and recovered | the server has not been restarted since. Restart it, or use `DETACH TABLE` and `ATTACH TABLE`, and then `SYSTEM RESTORE REPLICA db.events`. Do not drop the table |
 | that the table was dropped, or that there is another one at the path | this replica is a leftover. Drop it here, after you have made sure that nobody needs it |
 | an unknown format or an unknown feature | the server is older than the table. Update the server. Do not drop the table |
@@ -123,25 +125,109 @@ FROM system.replicas WHERE engine LIKE 'Shared%' ORDER BY absolute_delay DESC LI
 
 ## Keeper has lost data
 
-This means: all nodes lost their disks, or Keeper was restored from an older snapshot. If only the nodes of some tables are gone, see the end of this section.
+Read this part once to the end before you begin. After step 2 nothing is urgent any more: the rows are in the bucket, and they stay there while you think.
 
-1. **Deny `DeleteObject`** for the prefix in the policy of the bucket. Do this first.
-2. **Stop all servers** with these tables. Do not drop anything, also not later.
-3. Keep everything as it is: the bucket, the disks of the servers, and what is left of Keeper.
-4. **Tables without recovery cannot be restored.** Their objects are still there, but the list of the parts is not. Ask somebody who knows the engine before you go on.
-5. **Tables with recovery** (created with `shared_merge_tree_recovery_period_seconds` > 0): wait five minutes after the last server has stopped. Start a new, empty Keeper, then the servers. A server that was not stopped cannot connect to it: Keeper refuses clients that have seen newer transactions, and the server says that all connection tries have failed. Restart it. `SELECT * FROM system.shared_merge_tree_recoverable` shows what can be restored, and up to which moment. Write down `rows` for step 7. If you could not deny `DeleteObject`, start the servers with `shared_merge_tree_delete_objects = 0`. If `state` is `unknown`, `last_error` names the object that is missing or damaged, usually `table` or a part of the state. Bring back its last version if the bucket keeps versions. Otherwise do not try to write it by hand, and delete nothing: ask somebody who knows the engine.
-6. On one server, for each of these tables: `SYSTEM RESTORE REPLICA db.table`. If no server has the definition of the table any more, look at the statement in `attach_query` and run it first. The statement refuses if the table seems to be in use under another Keeper. Then find out why, because this server may have the wrong configuration. Do not add `FORCE` to save time: afterwards the table is readonly for good wherever it was in use.
-7. Then run the same statement on the other servers. On a server that was not restarted since the loss, it refuses until you restart it or use `DETACH TABLE` and `ATTACH TABLE`. These alone are not enough: the table stays readonly without the statement. Compare `count()` with `rows` from step 5: this shows that the list of the parts is complete. **It does not show that the objects are still there,** because it reads none of them. `CHECK TABLE db.table` reads them all. And nothing here can name the inserts that are missing, so compare the newest rows with their source. **The rows of inserts of about the last 30 seconds before the loss are not in the table**, because nobody knows whether these inserts were confirmed. `SELECT name, partition_id, bytes_on_disk, reason, modification_time FROM system.detached_parts WHERE reason LIKE 'unconfirmed%'` shows them. If the clients still have the data, let them repeat these inserts first. Then attach the parts one by one with `ALTER TABLE db.table ATTACH PART 'name'`. A part whose insert was repeated is refused (`INSERT_WAS_DEDUPLICATED`): drop it with `ALTER TABLE db.table DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1`. **This only works with deduplication and only while the tokens are kept** (`replicated_deduplication_window`). Otherwise compare the rows before you attach a part. Most parts with `unconfirmed-closed` are inserts that have failed. If an `ALTER` was lost too, the message says so, repeat it first. Mutations that were running go on.
-8. Allow `DeleteObject` again after all tables are compared.
-9. If you need a new, empty table in the meantime, give it another path. `CREATE TABLE` refuses the old path if the lost table was created with recovery. Without recovery, it accepts the path, and then the old table is hard to find.
+| What has happened | What to do |
+|---|---|
+| Nodes of Keeper are down, but most of them still have their disks | "Keeper is away" |
+| Less than half of the nodes have lost their disks | Replace these nodes. The others still have everything |
+| **Most of the nodes have lost their disks**, also if one is left | Go on here |
+| **Keeper was started with an older snapshot**, or with an old copy of its disks | Go on here |
+| Keeper works, and only the nodes of some tables are gone | "Only the nodes of some tables are gone", at the end of this part |
 
-An older snapshot is no help on its own: it does not know the newest parts, and it names parts whose objects are deleted already.
+**A single node that is left, or a snapshot, can miss the last writes.** Do not go on with it if you have tables with recovery. They would either stay readonly, or nobody would notice that the inserts of the last seconds are missing. An empty Keeper is the right way for them. For tables without recovery, what is left of Keeper is the only chance, so keep it.
 
-**Only the nodes of some tables are gone,** for example because somebody has removed them, and the other tables work. Do not start an empty Keeper, because then all tables lose their last inserts.
+### Stop everything
+
+1. **Deny `DeleteObject`** for the prefix in the policy of the bucket. Do this first. If you cannot do it, set `shared_merge_tree_delete_objects` to `0` in the config of every server after step 2, and start none without it.
+2. **Stop all servers** with these tables, and write down when the last one has stopped. A server that goes on alone with an old state accepts rows that the recovered table does not get.
+3. **Keep everything as it is:** the bucket, the disks of the servers, and what is left of Keeper. Move its old directories away, do not delete them. From now on, do not drop any table, and do not create one at the path of a lost one.
+4. **Tables without recovery cannot be restored from the bucket.** Their objects are still there, but the list of the parts is not. Load their rows again, or restore a backup into a table with another path. If you have neither, ask somebody who knows the engine before you go on. Tables with recovery were created with `shared_merge_tree_recovery_period_seconds` above 0.
+
+### Start again with an empty Keeper
+
+5. Start all nodes of Keeper with empty directories. Wait until **five minutes** have passed since the last server stopped, then start the servers. All tables are readonly and say "There is no table at ... in Keeper". That is right. A server that was not stopped cannot connect, because Keeper refuses clients that have seen newer transactions. Restart it.
+6. Look at what can be recovered, and keep the answer for step 10:
+
+```sql
+SELECT path, state, last_write_time, parts, rows, detached_parts, last_error, attach_query FROM system.shared_merge_tree_recoverable;
+```
+
+| You see | It means | What to do |
+|---|---|---|
+| `recoverable` | the table can be recovered, up to about `last_write_time` | go on |
+| `unknown` | an object is missing or damaged. `last_error` names it | bring back its last version, if the bucket keeps versions. Do not write it by hand and delete nothing. Ask somebody who knows the engine |
+| `attempt` | somebody has begun to recover the table and has lost against another attempt | nothing |
+| the table is not there | it was created without recovery (step 4), or its disk was defined only in its statement, and no server has this statement any more | in the second case, define a disk with the same endpoint and prefix in the config of the server |
+
+### Recover the tables
+
+Do steps 7 and 8 on **one server**, and only then step 9 on the others. Begin with a server that has all tables.
+
+7. **For each `Replicated` database:** it has lost its nodes too. Without them its tables cannot join.
+
+```sql
+SYSTEM RESTORE DATABASE REPLICA db;
+```
+
+   The first server decides which tables the database has. If another one has more, they are moved to the database `db_broken_replicated_tables` there. They are not lost.
+8. **For each table:** this query writes the statements.
+
+```sql
+SELECT 'SYSTEM RESTORE REPLICA ' || backQuoteIfNeed(database) || '.' || backQuoteIfNeed(table) || ';'
+FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly;
+```
+
+   - **If no server has the table any more,** run the statement in `attach_query` first, after you have looked at it. Secrets are hidden there and have to be filled in. This was not tried in a `Replicated` database.
+   - **If it says that the table seems to be in use,** five minutes have not passed yet, or this server has the wrong Keeper in its configuration. Find out which. **Do not add `FORCE` to save time:** wherever the table is in use, it is readonly for good afterwards.
+   - **If it was interrupted,** repeat it, on any server.
+   - **If it warns that the definition was not the one of the table in Keeper,** the last `ALTER` was lost. The message shows both. Repeat this `ALTER` before step 11.
+9. **On every other server, one after the other:** steps 7 and 8. No data is copied. A server that was not restarted since the loss refuses until you restart it, or use `DETACH TABLE` and `ATTACH TABLE`.
+
+### Compare, and decide about the last inserts
+
+10. Directly after the recovery, the rows of the parts have to be the ones from step 6:
+
+```sql
+SELECT database, table, count() AS parts, sum(rows) AS rows FROM system.parts WHERE active AND engine LIKE 'Shared%' GROUP BY ALL;
+```
+
+    `rows` can be smaller if a merge or a mutation has removed rows since. `count()` can be smaller too, because it leaves out rows of a lightweight `DELETE`. **This shows only that the list of the parts is complete, not that the objects are there:** `CHECK TABLE db.table` reads all of them, which takes as long as reading the whole table. Mutations that were running go on by themselves.
+11. **Inserts of about the last 30 seconds before the loss are not in the table,** because nobody knows whether their clients got an answer. They are detached parts:
+
+```sql
+SELECT database, table, partition_id, name, reason, modification_time, bytes_on_disk FROM system.detached_parts WHERE reason LIKE 'unconfirmed%';
+```
+
+    If the clients still have the data, let them repeat these inserts first. Then attach the parts one by one:
+
+```sql
+ALTER TABLE db.table ATTACH PART 'name';
+ALTER TABLE db.table DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
+```
+
+    - A part whose insert was repeated is refused with `INSERT_WAS_DEDUPLICATED`. Drop it.
+    - **This needs deduplication, and it works only while the tokens are kept** (`replicated_deduplication_window`). Otherwise look at the rows of the table before you attach a part, or they are there twice.
+    - `unconfirmed-closed`: the server of the insert had stopped before the loss. Most of these inserts have failed, and their clients have repeated them.
+    - Nothing here can name an insert that never reached the bucket. So compare the newest rows with their source.
+
+### Finish
+
+12. **Allow `DeleteObject` again,** or remove the setting of step 1, after **all** tables were compared.
+13. **Look at what else was in this Keeper:** `ReplicatedMergeTree` tables need their own `SYSTEM RESTORE REPLICA`. If your config keeps users, functions or named collections in Keeper, they are gone. Queues such as `S3Queue` have lost what they had already read, so look at them before they load it a second time.
+14. The objects that only the lost table needed stay in the bucket. This version cannot delete them.
+
+### Only the nodes of some tables are gone
+
+For example because somebody has removed them, and the other tables work. **Do not start an empty Keeper,** because then all tables lose their last inserts.
 
 1. Deny `DeleteObject` as above. Make sure that this is the Keeper that the tables have always used, and not a copy of it.
-2. On each server that has such a table: `DETACH TABLE db.table` and `ATTACH TABLE db.table`, or restart the server. In a `Replicated` database only a restart is possible.
-3. On one server: `SYSTEM RESTORE REPLICA db.table FORCE`. Here `FORCE` is right: without it, the statement refuses as long as any server uses another table of this Keeper. Then go on with step 7.
+2. On each server that has such a table: `DETACH TABLE db.table` and `ATTACH TABLE db.table`, or restart the server. In a `Replicated` database only a restart is possible. If the nodes of the database are gone as well, go on with step 7 above after that.
+3. On one server: `SYSTEM RESTORE REPLICA db.table FORCE`. Here `FORCE` is right: without it, the statement refuses as long as any server uses another table of this Keeper. Repeat it on the other servers, and go on with step 10.
+
+### Practise it
+
+Do all steps once with a small table and a Keeper of its own before you need them. Then you know how to deny `DeleteObject`, which disks Keeper uses, and how long it takes.
 
 ## Object storage is away or slow
 
@@ -198,7 +284,8 @@ FROM system.shared_merge_tree_epochs WHERE database = 'db' AND table = 'events';
 
 | You see | It means | What to do |
 |---|---|---|
-| `last_cleaning_error` is not empty | the cleaner cannot delete | remove the cause it names. If it is the brake or `SYSTEM STOP CLEANUP`, switch the deletion on again |
+| `last_cleaning_error` is not empty | the cleaner cannot delete | remove the cause it names. If it is the brake (`shared_merge_tree_delete_objects`), switch the deletion on again |
+| `last_cleaning_time` is old although the log grows, and there is no error | the cleaning was stopped with `SYSTEM STOP CLEANUP`, which leaves no error | `SYSTEM START CLEANUP` on all servers |
 | the same replica has `holds_cleaning = 1` and the same `applied` for more than a minute | it does not follow | "A replica is behind", on that server |
 | an old entry in `oldest_entry_in_use` | a long query or a backup uses old parts | wait, or end the query (`system.processes` on that server) |
 | nothing of this | more is written than the cleaner removes | `shared_merge_tree_max_deleted_objects_per_hour` (1,000,000) can be too low for this table |
@@ -210,6 +297,7 @@ SELECT table, state, waits_for, count(), formatReadableSize(sum(own_bytes)) FROM
 WHERE database = 'db' AND table = 'events' GROUP BY ALL;
 ```
 
+- **`ready`**: nothing holds these objects any more. The next round of the cleaner deletes them.
 - **`waits for age`** is normal: 8 minutes for merged parts, one day for `DROP PARTITION` and `TRUNCATE`.
 - **`waits for replicas`:** `waits_for` names them. See "The log grows".
 - **`waits for references`:** another part still uses these objects, for example after a mutation. They go with that part.
@@ -223,7 +311,7 @@ If data was dropped by mistake, or if you do not know why objects disappear. **F
 
 1. Switch on the policy of the bucket that denies `DeleteObject` for the prefix. It works at once, also for a server that you have forgotten.
 2. `SYSTEM STOP CLEANUP ON CLUSTER my_cluster`. It ends with a restart of the server.
-3. Set `shared_merge_tree_delete_objects` to `0` in the config of every server. It needs no restart. Check it:
+3. Set `shared_merge_tree_delete_objects` to `0` in the config of every server. It needs no restart. Use a file that is still there after a restart: some tools write the configuration again each time the server starts. Check it:
 
 ```sql
 SELECT hostName(), value FROM clusterAllReplicas('my_cluster', system.server_settings) WHERE name = 'shared_merge_tree_delete_objects';
@@ -247,5 +335,4 @@ After that:
 ## What is still missing here
 
 - After a recovery: the release of the objects that the new table does not use (R6 of the plan). Until then they stay in the bucket.
-- `BACKUP` and `RESTORE`.
 - Numbers for memory, disk and Keeper, from the runs of perf and verify.

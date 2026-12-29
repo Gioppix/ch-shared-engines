@@ -307,18 +307,18 @@ Stop the servers first, also if you restore ClickHouse Keeper from a snapshot. A
    SELECT path, state, last_write_time, rows, detached_parts, last_error, attach_query FROM system.shared_merge_tree_recoverable;
    ```
 
-6. Recover each table on one server:
+6. Recover each table on one server. In a `Replicated` database, first run [`SYSTEM RESTORE DATABASE REPLICA`](/reference/statements/system#restore-database-replica) there, beginning with a server that has all tables:
 
    ```sql
    SYSTEM RESTORE REPLICA events;
    ```
 
    If no server has the table any more, run the statement in `attach_query` first, after you have checked it. If the statement says that the table is in use, find out by whom. Do not add `FORCE` to save time: it takes the table away from the servers that use it.
-7. Run the same statement on all other servers. No data is copied.
+7. When all tables are recovered on this server, run the same statements on the others, one server after the other. No data is copied.
 8. Compare the tables, see below, and decide about the unconfirmed inserts.
 9. Allow the deletion of objects again, after **all** tables were compared.
 
-The number of rows in the table has to be the one in `system.shared_merge_tree_recoverable` from step 5. That shows that the list of the parts is complete, but not that all objects are still there. `CHECK TABLE events` reads all of them, which takes as long as reading the whole table. Neither of them can tell you which of the last inserts are missing, so also compare the newest rows with their source.
+Directly after the recovery, `sum(rows)` of the active parts in `system.parts` has to be the number of rows in `system.shared_merge_tree_recoverable` from step 5. `count()` can be smaller, because it leaves out rows of a lightweight `DELETE`. That shows that the list of the parts is complete, but not that all objects are still there. `CHECK TABLE events` reads all of them, which takes as long as reading the whole table. Neither of them can tell you which of the last inserts are missing, so also compare the newest rows with their source.
 
 If `state` is `unknown`, `last_error` names the object that is missing or damaged. If the bucket keeps old versions of objects, bring the last one back. Without it the table cannot be recovered, but its other objects are still there, so do not delete anything.
 
