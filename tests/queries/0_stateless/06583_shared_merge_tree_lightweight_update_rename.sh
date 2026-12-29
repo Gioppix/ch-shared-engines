@@ -46,26 +46,26 @@ for window in before_block_number after_block_number before_commit; do
         number=$((number + 1))
         # Then no mutation runs, but `OPTIMIZE` does.
         is_paused=$([[ $state == forgotten ]] && echo 0 || echo 1)
+        # Few calls with several statements, because each start of a client takes about a second on a busy machine.
+        create=""
         for replica in 1 2; do
-            sql "CREATE TABLE t${number}_$replica (k UInt64, a UInt64)
+            create+="CREATE TABLE t${number}_$replica (k UInt64, a UInt64)
                 ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t$number', '$replica') ORDER BY k
                 SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, finished_mutations_to_keep = 0,
-                    shared_merge_tree_disable_merges_and_mutations_assignment = $is_paused, max_bytes_to_merge_at_max_space_in_pool = 1"
+                    shared_merge_tree_disable_merges_and_mutations_assignment = $is_paused, max_bytes_to_merge_at_max_space_in_pool = 1;"
         done
-        sql "INSERT INTO t${number}_1 SELECT number, 1 FROM numbers(10)"
-
-        sql "SYSTEM ENABLE FAILPOINT smt_update_pause_$window"
+        sql "$create
+            INSERT INTO t${number}_1 SELECT number, 1 FROM numbers(10);
+            SYSTEM ENABLE FAILPOINT smt_update_pause_$window"
         result=$(mktemp "$CLICKHOUSE_TMP/06583.XXXXXX")
         sql "UPDATE t${number}_1 SET a = 100 WHERE k < 5" > "$result" 2>&1 &
         update=$!
         timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_update_pause_$window PAUSE" || echo "timeout: update"
 
-        sql "ALTER TABLE t${number}_2 RENAME COLUMN a TO b SETTINGS alter_sync = 0, mutations_sync = 0"
-        if [[ $state == killed ]]; then
-            # Without a mutation, a merge gives the part the new name.
-            sql "OPTIMIZE TABLE t${number}_2 FINAL"
-            sql "KILL MUTATION WHERE database = currentDatabase() AND table = 't${number}_2' SYNC FORMAT Null"
-        fi
+        # Without a mutation, a merge gives the part the new name.
+        sql "ALTER TABLE t${number}_2 RENAME COLUMN a TO b SETTINGS alter_sync = 0, mutations_sync = 0;
+            $([[ $state == killed ]] && echo "OPTIMIZE TABLE t${number}_2 FINAL;
+                KILL MUTATION WHERE database = currentDatabase() AND table = 't${number}_2' SYNC FORMAT Null")"
         [[ $state == forgotten || $state == killed ]] && wait_for_no_mutations "t${number}_2"
 
         sql "SYSTEM DISABLE FAILPOINT smt_update_pause_$window"
@@ -76,12 +76,11 @@ for window in before_block_number after_block_number before_commit; do
         fi
         rm "$result"
 
-        sql "SYSTEM SYNC REPLICA t${number}_1"
-        before=$(sql "SELECT sum(b) FROM t${number}_1")
-        for replica in 1 2; do sql "ALTER TABLE t${number}_$replica MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0"; done
-        sql "OPTIMIZE TABLE t${number}_2 FINAL"
+        before=$(sql "SYSTEM SYNC REPLICA t${number}_1; SELECT sum(b) FROM t${number}_1")
+        sql "ALTER TABLE t${number}_1 MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
+            ALTER TABLE t${number}_2 MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
+            OPTIMIZE TABLE t${number}_2 FINAL"
         wait_for_no_mutations "t${number}_2" "NOT is_done"
-        echo "$window $state: $outcome $before $(sql "SELECT sum(b) FROM t${number}_2")"
-        for replica in 1 2; do sql "SYSTEM STOP MERGES t${number}_$replica"; done
+        echo "$window $state: $outcome $before $(sql "SELECT sum(b) FROM t${number}_2; SYSTEM STOP MERGES t${number}_1; SYSTEM STOP MERGES t${number}_2")"
     done
 done
