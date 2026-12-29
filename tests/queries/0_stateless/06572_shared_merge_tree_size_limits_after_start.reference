@@ -10,6 +10,7 @@
 (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT) set max_table_size_to_drop = 0
 (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT) set max_table_size_to_drop = 0
 0
+1000
 -- the name of the replica was removed, so there is only the local table
 1
 1
