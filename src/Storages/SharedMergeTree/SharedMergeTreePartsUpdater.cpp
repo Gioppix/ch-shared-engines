@@ -789,7 +789,7 @@ void SharedMergeTreePartsUpdater::applyLog()
                 oldest_unapplied_time = ctime;
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
-                storage.cleaner->onEntry(entry, czxid, ctime);
+                storage.cleaner->onEntry(number, entry, czxid, ctime);
             }
 
             if (read->entries.size() < max_entries)

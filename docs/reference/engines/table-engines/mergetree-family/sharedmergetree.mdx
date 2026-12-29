@@ -213,6 +213,8 @@ The objects of a part are deleted some time after the part was removed from the 
 | `DROP PARTITION`, `DROP PART`, `TRUNCATE` | `shared_merge_tree_dropped_parts_lifetime`, 1 day by default |
 | `DROP TABLE` of the last replica | `shared_merge_tree_dropped_tables_lifetime`, 1 day by default |
 
+These are the shortest times. A table with few changes is cleaned rarely, to save requests to ClickHouse Keeper, so its objects can stay some minutes longer.
+
 The first two are settings of the table. For dropped parts the larger one of the two counts, so with `shared_merge_tree_dropped_parts_lifetime = 0` they still stay for `old_parts_lifetime`. Each replica uses its own values, and any of them can delete the objects, so the replica with the shortest time counts. Change the settings on all replicas:
 
 ```sql

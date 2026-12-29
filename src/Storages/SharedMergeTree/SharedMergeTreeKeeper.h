@@ -584,7 +584,11 @@ public:
         /// The newest entry always stays, because a join needs it. If it has removed parts too,
         /// another entry has to follow before they can go.
         bool is_newest_garbage = false;
+        /// It was read and has removed no part.
+        bool is_newest_empty = false;
         Int64 newest_entry = -1;
+        /// Nothing was left out because it was too much for one call.
+        bool is_complete = true;
         /// Nothing is left, not even something that has to wait for a replica: each open epoch has passed all entries of the log, and
         /// these are only the newest one, if it has removed no part, and the ones that are too young. A `retired` record can still
         /// wait for its last reference. It goes when a part is deleted, so there is a round then. While `Holding::holds_all` is set,
@@ -628,6 +632,24 @@ public:
         }
         bool holds(const Entry & entry) const { return holds_all || getMissingAge(entry) > 0; }
     };
+
+    /// What a round of the cleaner depends on, read in one request and without `sync`. It only saves rounds that can do nothing: what
+    /// may go is always read again by `findGarbage` and never follows from this.
+    struct CleaningLook
+    {
+        /// Sorted. Also the epochs that were not asked for.
+        Strings epochs;
+        VectorWithMemoryTracking<Int64> log;
+        /// Of the open epochs that were asked for.
+        Strings inactive_epochs;
+        Int64 passed_by_all = 0;
+        UnorderedSetWithMemoryTracking<Int64> in_use;
+        /// Changes with each `retired` record that comes or goes.
+        Int64 retired_pzxid = 0;
+        /// Somebody has begun to delete parts. If that replica has died, another one has to finish it.
+        bool is_deleting = false;
+    };
+    CleaningLook lookBeforeCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Strings & epochs) const;
 
     /// Reads at most `max_entries` entries, the oldest first, and as many that are still in use. What it
     /// finds stays garbage forever, but only the same session can begin to clean it.
