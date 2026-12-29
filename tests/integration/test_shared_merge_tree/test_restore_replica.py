@@ -179,6 +179,8 @@ def test_keeper_is_lost_twice():
 def test_replicated_database():
     """A server that has missed a `CREATE TABLE` repeats it after `SYSTEM RESTORE DATABASE REPLICA`. Then the table must not begin again empty."""
     for node in (node1, node2):
+        # `lose_nodes` has deleted the node of the session, too, and then the next commit fails once.
+        node.query("SYSTEM RECONNECT ZOOKEEPER")
         node.query("CREATE DATABASE db ENGINE = Replicated('/clickhouse/databases/db', 's', '{replica}')")
     node2.stop_clickhouse(kill=True)
     node1.query(
