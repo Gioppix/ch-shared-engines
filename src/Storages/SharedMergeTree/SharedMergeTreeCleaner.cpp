@@ -450,7 +450,14 @@ void SharedMergeTreeCleaner::run()
         return;
 
     const auto current = storage.session->tryGetJoined();
-    bool is_done = current != nullptr;
+    if (!current)
+    {
+        /// Before anything is reset: what the last round has left still has to be done when there is a session again.
+        look_delay_ms = getPeriodMs();
+        scheduleRun(look_delay_ms, NextRun::Soon);
+        return;
+    }
+    bool is_done = true;
     had_lease = false;
     round_error.clear();
     round_sweep.reset();
@@ -460,7 +467,7 @@ void SharedMergeTreeCleaner::run()
         seen_events = due_events;
         is_sweep_requested_now |= std::exchange(is_sweep_requested, false);
     }
-    if (current && current->epoch.epoch != last_epoch)
+    if (current->epoch.epoch != last_epoch)
     {
         /// What this replica has seen in an earlier epoch does not count any more. Keeper can have been restored since.
         last_epoch = current->epoch.epoch;
@@ -473,7 +480,7 @@ void SharedMergeTreeCleaner::run()
         was_round_finished = false;
         look_delay_ms = 0;
     }
-    if (current && !isRoundNeeded(*current))
+    if (!isRoundNeeded(*current))
         return;
     round_watch.restart();
     must_repeat_round = false;
@@ -485,7 +492,7 @@ void SharedMergeTreeCleaner::run()
     }
     auto run_step = [&](const char * what, auto && step)
     {
-        if (!current || isStopped())
+        if (isStopped())
             return;
         try
         {
@@ -540,8 +547,7 @@ void SharedMergeTreeCleaner::run()
         has_many_entries = isMany(waiting.size());
     }
     was_round_finished = is_done;
-    /// Without a session, nothing was looked at.
-    if (!current || is_done || has_removed_something || has_many_entries || current_sweep)
+    if (is_done || has_removed_something || has_many_entries || current_sweep)
         look_delay_ms = period_ms;
     else
         look_delay_ms = std::min(2 * std::max(look_delay_ms, period_ms), max_delay_periods * period_ms);
