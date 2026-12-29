@@ -41,6 +41,7 @@ namespace SharedMergeTree
 struct DataLocation;
 struct Recovering;
 struct TableState;
+struct FoldedState;
 struct UncertainInsert;
 }
 
@@ -435,8 +436,10 @@ private:
     void takeSchemaOfLostTable(const SharedMergeTree::TableState & lost);
     /// See `SharedMergeTreeRestore::Callbacks`.
     VectorWithMemoryTracking<SharedMergeTree::PartRecord> copyUncertainInserts(
-        const SharedMergeTree::TableState & lost, const SharedMergeTree::Recovering & reservation, const String & epoch,
+        SharedMergeTree::FoldedState & folded, const SharedMergeTree::Recovering & reservation, const String & epoch,
         const CheckCancelled & check_cancelled);
+    /// For an insert that an earlier recovery has found.
+    void markIfRepeated(SharedMergeTree::PartRecord & record, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens) const;
     /// Returns nothing if there is nothing to offer, and says why in the log. The name in the record has no block number yet.
     std::optional<SharedMergeTree::PartRecord> copyUncertainInsert(
         const SharedMergeTree::DataLocation & source, const SharedMergeTree::UncertainInsert & insert, const SharedMergeTree::DataLocation & target,
@@ -559,11 +562,18 @@ private:
     /// Both return false if they have to begin again with a new block number.
     bool tryDropPartition(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, bool detach, PartitionStatement & statement);
-    /// Throws if the detached part has missed a mutation that changed the structure of all others.
+    /// Throws if the detached part has missed a mutation that changed the structure of all others, or if it is from before a recovery that
+    /// has lost the `ALTER` with the structure of the part.
     void checkHasMutationsOfAlters(const SharedMergeTree::PartRecord & detached) const;
+    /// The `ALTER` that was repeated after a recovery can be another one than the lost one.
+    static void checkHasColumnsOfPart(const DataPartPtr & part, const StorageInMemoryMetadata & metadata);
+    /// Reads all of its rows, but only the columns of the sorting key.
+    void checkIsSorted(
+        const DataPartPtr & part, const String & detached_name, const StorageMetadataPtr & metadata_snapshot, const ContextPtr & query_context) const;
     /// `new_name` stays empty if another statement has taken the detached part.
     bool tryAttachPart(
-        const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement);
+        const SharedMergeTreeSession::JoinedPtr & joined, const String & detached_uid, String & new_name, PartitionStatement & statement,
+        const ContextPtr & query_context);
     /// `IDataType::equals` is true for types that store the same values, also if functions give other results for them: `DateTime` with another
     /// time zone, or `Bool` and `UInt8`. So the names are compared, and of all stored columns: a key, an index, a projection, a TTL or the
     /// default of another column can read each of them.
@@ -645,8 +655,8 @@ private:
     /// The detached parts that a statement names, in the order of their blocks. Throws if one is named that does not exist.
     using DetachedRecords = VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>>;
     DetachedRecords selectDetachedParts(const ASTPtr & partition, bool part, bool part_like, const ContextPtr & query_context) const;
-    /// Removes the unconfirmed ones from the parts to attach. Throws if they were named, or if there are no others.
-    void checkUnconfirmedParts(DetachedRecords & records, bool is_part) const;
+    /// Removes the unconfirmed ones from the parts to attach. Throws if there are no others.
+    void leaveOutUnconfirmedParts(DetachedRecords & records) const;
     DetachedPartsInfo getDetachedParts() const override;
     void dropDetached(const ASTPtr & partition, bool part, bool part_like, ContextPtr query_context) override;
     PartitionCommandsResultInfo attachPartition(const PartitionCommand & command, const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) override;

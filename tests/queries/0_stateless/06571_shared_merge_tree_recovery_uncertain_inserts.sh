@@ -86,8 +86,6 @@ for kind in packed projection full; do
     sql "${failed/lost/found}"
     show_rows
 
-    name=$(sql "SELECT max(name) FROM system.detached_parts WHERE database = currentDatabase() AND table = 'found_$kind' AND partition_id = '1'")
-    get_error "ALTER TABLE found_$kind ATTACH PART '$name'"
     get_error "ALTER TABLE found_$kind ATTACH PARTITION 2"
     sql "ALTER TABLE found_$kind DETACH PARTITION 1"
     sql "ALTER TABLE found_$kind ATTACH PARTITION 1"

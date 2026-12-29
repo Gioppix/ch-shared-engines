@@ -1467,7 +1467,7 @@ A part never changes its name, and every rewrite gets a new uid, so the kind als
 | `manifest` | object key, size; instead of `blob`. Format below |
 | `own bytes` | total size of the blobs of this uid |
 | `dep` | repeated: uid, incarnation, `own blobs` and `own bytes` of another owner |
-| `unconfirmed` | optional, only in `detached` of a table with `predecessors`: an insert that was not in the state from which the table was recovered. `duplicate` if that state had all of its tokens, otherwise `open` or `closed`, which is the state that its epoch had there, and the Unix time of its newest object. The uid has the kind `c`, the name has one block, level 0 and no mutation. The part has either blobs of its own and no `dep`, or no blobs of its own and one `dep` (`RECOVERY.md`, "Uncertain inserts"). It is never in the log, and `ATTACH` drops the key |
+| `unconfirmed` | optional, only in `detached` of a table with `predecessors`: an insert that was not in the state from which the table was recovered. `duplicate` if that state had all of its tokens, otherwise `open` or `closed`, which is the state that its epoch had there, and the Unix time of its newest object. If the part has a newer metadata version than that state, the one of the state is the third value: then `ATTACH` leaves its skip indexes, statistics and projections out. The uid has the kind `c`, the name has one block, level 0 and no mutation. The part has either blobs of its own and no `dep`, or no blobs of its own and one `dep` (`RECOVERY.md`, "Uncertain inserts"). It is never in the log, and `ATTACH` drops the key |
 
 Required: all except `partition` and `minmax` (both absent without a partition key), `projection` (absent without a projection and for `full`), `blob` and `manifest` (exactly one kind of them), and `dep`.
 
@@ -1492,7 +1492,7 @@ Required: all except `partition` and `minmax` (both absent without a partition k
 | `recovered` | `SYSTEM RESTORE REPLICA`, always entry 0, only with the recovery feature | `metadata`, `columns`, `metadata version`, `first`: the name of the state with which the table begins (`RECOVERY.md`) |
 | `insert` | insert | one `add`, `token` |
 | `update` | lightweight update | `add`: 1 to 1,000 patch parts, several of them can belong to the same original partition |
-| `attach` | `ATTACH` | one `add`, and `remove` of the detached record if there was one |
+| `attach` | `ATTACH` | one `add`, and `remove` of the detached record if there was one. `token` only for an unconfirmed insert from before a recovery (`RECOVERY.md`) |
 | `merge` | merge, TTL merge, `OPTIMIZE` | `remove`, and one `add`, or none if no row is left |
 | `mutate` | mutation of one part | one `add`, one `remove` |
 | `drop` | `DROP` and `TRUNCATE`, `DROP DETACHED` | `remove`, `void` |
