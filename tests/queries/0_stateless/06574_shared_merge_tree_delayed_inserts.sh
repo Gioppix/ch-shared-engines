@@ -76,7 +76,7 @@ function start()
 
 function finish()
 {
-    sql "SYSTEM DISABLE FAILPOINT smt_load_new_part_pause; DROP TABLE ${1}_1 SYNC; DROP TABLE ${1}_2 SYNC"
+    sql "SYSTEM DISABLE FAILPOINT smt_load_new_part_pause"
 }
 
 start a "a later insert waits for an earlier one" "$(insert a_1 2)"
@@ -87,7 +87,7 @@ show a_2 "the other one"
 sql "SYSTEM DISABLE FAILPOINT smt_load_new_part_pause"
 wait_for_rows a_2 3000
 show a_2 "when all is loaded"
-finish a
+finish
 
 start b "all parts of an insert become visible at once" "INSERT INTO b_1 SELECT 2 + number % 3, number, hex(sipHash128(number)) FROM numbers(3000)"
 wait_for_parts b_2 4
@@ -98,35 +98,35 @@ for _ in {1..600}; do
     [[ $rows == 1000 ]] || break
 done
 echo "$rows"
-finish b
+finish
 
 start c "an own insert" "$(insert c_1 2)"
 show c_2 before
 sql "$(insert c_2 3)"
 show c_2 after
-finish c
+finish
 
 start d "an own insert that is a duplicate" "INSERT INTO d_1 SETTINGS insert_deduplication_token = 'x' SELECT 2, number, hex(sipHash128(number)) FROM numbers(1000)"
 show d_2 before
 sql "INSERT INTO d_2 SETTINGS insert_deduplication_token = 'x' SELECT 2, number, hex(sipHash128(number)) FROM numbers(1000)"
 show d_2 after
-finish d
+finish
 
 start e "SYSTEM SYNC REPLICA" "$(insert e_1 2)"
 show e_2 before
 sql "SYSTEM SYNC REPLICA e_2"
 show e_2 after
-finish e
+finish
 
 start f "select_sequential_consistency" "$(insert f_1 2)"
 show f_2 before
 sql "SELECT count() FROM f_2 WHERE length(s) = 32 SETTINGS select_sequential_consistency = 1"
-finish f
+finish
 
 start g "INSERT SELECT" "$(insert g_1 2)"
 show g_2 before
 sql "CREATE TABLE g_copy (p UInt8) ENGINE = Memory; INSERT INTO g_copy SELECT p FROM g_2 WHERE length(s) = 32; SELECT count() FROM g_copy"
-finish g
+finish
 
 start h "a merge of the new part" "$(insert h_1 2)"
 sql "INSERT INTO h_1 SELECT 2, number, hex(sipHash128(number)) FROM numbers(1000)"
@@ -135,7 +135,7 @@ show h_2 before
 sql "OPTIMIZE TABLE h_1 PARTITION 2 FINAL"
 wait_for_parts h_2 2
 show h_2 after
-finish h
+finish
 
 start i "a merge of other parts" "$(insert i_1 2)"
 sql "OPTIMIZE TABLE i_1 PARTITION 1 FINAL"
@@ -144,14 +144,14 @@ for _ in {1..600}; do
     sleep 0.1
 done
 show i_2 after
-finish i
+finish
 
 start j "DROP PARTITION" "$(insert j_1 2)"
 show j_2 before
 sql "ALTER TABLE j_1 DROP PARTITION 1"
 wait_for_parts j_2 1
 show j_2 after
-finish j
+finish
 
 start k "ALTER" "$(insert k_1 2)"
 show k_2 before
@@ -161,7 +161,7 @@ for _ in {1..600}; do
     sleep 0.1
 done
 show k_2 after
-finish k
+finish
 
 echo "-- the loading fails"
 sql "$(create l 600000) SELECT count() FROM l_2; SYSTEM ENABLE FAILPOINT smt_load_new_part_fail; $(insert l_1 1)"
