@@ -1276,8 +1276,11 @@ class Audit:
         first, clones = self.first_states[successor]
 
         def describe(kind, part, deps):
-            own = {"uid", "own blobs", "own bytes", "dep"}
+            own = {"uid", "own blobs", "own bytes", "dep", "unconfirmed"}
             content = sorted((key, repr(value)) for key, value in part.metadata.items() if key not in own)
+            if "unconfirmed" in part.metadata:
+                # The recovery changes the status if the client has repeated the insert since.
+                content.append(("unconfirmed", part.metadata["unconfirmed"][1]))
             return kind, part.name, sorted(deps.items()), content
 
         expected = []

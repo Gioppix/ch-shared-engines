@@ -724,7 +724,7 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
              .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
              .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
              .get_root_objects = [this](const auto & root_id) { return getRootObjects(root_id); },
-             .copy_uncertain_inserts = [&](const auto & lost, const auto & reservation, const auto & epoch)
+             .copy_uncertain_inserts = [&](auto & lost, const auto & reservation, const auto & epoch)
              {
                  return copyUncertainInserts(lost, reservation, epoch, check_cancelled);
              },
@@ -1415,8 +1415,9 @@ void StorageSharedMergeTree::takeSchemaOfLostTable(const TableState & lost)
 }
 
 VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInserts(
-    const TableState & lost, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
+    FoldedState & folded, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
 {
+    const auto & lost = folded.state;
     const auto storage = overlay_disk->getObjectStorage();
     const DataLocation source{storage, getObjectPath(""), reservation.source, reservation.shards};
     const DataLocation target{storage, getObjectPath(""), reservation.incarnation, reservation.shards};
@@ -1439,6 +1440,13 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
             const auto uid = AttemptID{epoch, 'c', first_counter + i}.toString();
             records[i] = copyUncertainInsert(source, inserts[i], target, uid, known_tokens);
         });
+    for (auto & record : folded.records)
+        if (record.unconfirmed && record.unconfirmed->status != "duplicate")
+            runner.enqueueAndKeepTrack([&]
+            {
+                check_cancelled();
+                markIfRepeated(record, known_tokens);
+            });
     runner.waitForAllToFinishAndRethrowFirstError();
 
     VectorWithMemoryTracking<PartRecord> result;
@@ -1448,6 +1456,24 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
     LOG_INFO(log, "The table {} has {} inserts that are newer than its last state. Offering {} of them as detached parts",
         reservation.source, inserts.size(), result.size());
     return result;
+}
+
+void StorageSharedMergeTree::markIfRepeated(PartRecord & record, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens) const
+{
+    try
+    {
+        const auto tokens = readInsertTokens(*overlay_disk->getObjectStorage(), getObjectPath(""), record);
+        if (!tokens.empty() && std::ranges::all_of(tokens, [&](const auto & token) { return known_tokens.contains(token); }))
+            record.unconfirmed->status = "duplicate";
+    }
+    catch (...)
+    {
+        if (isQueryCancellation(std::current_exception()))
+            throw;
+        /// The other parts are not read here, either. Without the mark, somebody still has to compare the rows before attaching this one.
+        LOG_WARNING(log, "Cannot find out whether the insert in the detached part {} was repeated: {}",
+            record.name, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+    }
 }
 
 std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
