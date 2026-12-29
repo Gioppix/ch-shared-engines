@@ -2585,7 +2585,7 @@ class AuditTest(unittest.TestCase):
             f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}": encode("path: /t\nend\n"),
             f"recovery/{INC}/start-0000000001": encode(f"first: {first}\n"),
             f"recovery/{INC}/{first}": encode(
-                f"incarnation: {INC}\ngeneration: 1\nposition: 0\nid: {CREATOR}-f0\nmetadata version: 0\n"
+                f"incarnation: {INC}\nfeature: recovery draft\ngeneration: 1\nposition: 0\nid: {CREATOR}-f0\nmetadata version: 0\n"
                 f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\nepoch: {CREATOR}\tclosed\t0\nend\n"
             ),
         }
@@ -2644,6 +2644,7 @@ class AuditTest(unittest.TestCase):
             ("next: 0", "next: 1", "next"),
             ("next: 0\n", f"next: 0\ncommitted: {UID}\n", "committed"),
             ("next: 0\n", f"next: 0\nsegments: 1\npart: p_1_1_1\t{UID}\t0\n", "part"),
+            ("feature: recovery draft\n", "", "feature"),
         ):
             changed = state.replace(before, after)
             self.assertNotEqual(state, changed)
@@ -2654,6 +2655,7 @@ class AuditTest(unittest.TestCase):
         for key, data in (
             (start, encode("first: base\n")),
             (directory + first, state.replace("columns", "x").encode()),
+            (directory + first, state.replace("recovery draft", "future").encode()),
         ):
             with self.subTest(data=data), patch.dict(self.objects, {key: data}), self.assertRaises(ValueError):
                 self.audit()
@@ -2843,7 +2845,7 @@ class AuditTest(unittest.TestCase):
         path = f"recovery/{INC}/base-{name}"
         self.objects[path] = encode(
             change(
-                f"incarnation: {INC}\ngeneration: 1\nposition: {position}\nid: {last_id}\nmetadata version: 0\n"
+                f"incarnation: {INC}\nfeature: recovery draft\ngeneration: 1\nposition: {position}\nid: {last_id}\nmetadata version: 0\n"
                 f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\n"
                 + (f"segments: {len(records)}\n" if records else "")
                 + f"partition: p\t2\n{rows}epoch: {CREATOR}\tclosed\t0\nepoch: {EPOCH}\topen\t1\nend\n"
@@ -2876,7 +2878,8 @@ class AuditTest(unittest.TestCase):
             f"{own}start-0000000001": encode(f"first: {name}\n"),
             f"{own}segment-{name.removeprefix('first-')}-0": encode(f"part: {clone}\n{part}\nend\n"),
             f"{own}{name}": encode(
-                f"incarnation: {NEXT}\ngeneration: 1\nposition: 0\nid: {AUTHOR}-f0\n{common}next: 0\ntoken window: 10000\n"
+                f"incarnation: {NEXT}\nfeature: recovery draft\ngeneration: 1\nposition: 0\nid: {AUTHOR}-f0\n{common}next: 0\n"
+                "token window: 10000\n"
                 f"segments: 1\npartition: p\t2\npart: p_1_1_1\t{clone}\t0\ntoken: p_7\tp_1_1_1\t{UID}\t1\n"
                 f"epoch: {AUTHOR}\tclosed\t0\nepoch: {WRITER}\tclosed\t0\nend\n"
             ),
@@ -2936,6 +2939,7 @@ class AuditTest(unittest.TestCase):
             (f"{lost}end", f"root id: {NEXT_ROOT}", f"root id: {EPOCH}", "says something else"),
             (first, "created: 5", "created: 6", f"entry 0 of {NEXT} is not the one of"),
             (first, "next: 0", "next: 1", f"other next in the first state of {NEXT}"),
+            (first, "feature: recovery draft\n", "", f"other features in the first state of {NEXT}"),
             (segment, "rows: 1", "rows: 2", f"p_1_1_1 was in parts of {INC}, but the first state of {NEXT} does not have it"),
         ):
             changed = self.objects[key].replace(before.encode(), after.encode())
@@ -3077,8 +3081,8 @@ class AuditTest(unittest.TestCase):
         # The next recovery makes a clone, and only marks an insert that was repeated since.
         clone = part.replace(uid, f"{AUTHOR}-c1").replace("own blobs: 1", "own blobs: 0").replace(f"own bytes: {size}", "own bytes: 0")
         clone = clone.replace("unconfirmed: ", f"dep: {uid}\t{NEXT}\t1\t{size}\nunconfirmed: ")
-        schema = {"metadata": "", "columns": "", "metadata version": 0}
-        state = {"metadata": "", "columns": "", "metadata version": "0", "next": "0", "mutation": []}
+        schema = {"metadata": "", "columns": "", "metadata version": 0, "features": []}
+        state = {"metadata": "", "columns": "", "metadata version": "0", "next": "0", "mutation": [], "feature": []}
         for before, after, is_expected in (
             ("open", "open", True),
             ("open", "duplicate", True),
@@ -3280,6 +3284,7 @@ class AuditTest(unittest.TestCase):
             ("altered: 1\n", "", "other altered of"),
             ("commands: ALTER", "commands: DELETE", "other mutations of"),
             ("metadata version: 1", "metadata version: 2", "other metadata version of"),
+            ("feature: recovery draft\n", "", "other features of"),
         ):
             with self.subTest(message=message), patch.dict(self.objects):
                 self.put_base(6, f"{EPOCH}-f6", [("part", part)], change=lambda text: change(text).replace(old, new))

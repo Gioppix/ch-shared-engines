@@ -686,6 +686,7 @@ class Audit:
         numbers = self.k.fields(mutations, {"next": 1}, optional={"altered": 1})
         self.recovery[inc] = {
             "state": fields["state"],
+            "features": features,
             "position": position,
             "id": fields["id"],
             "entries": entries,
@@ -1324,6 +1325,7 @@ class Audit:
             self.errors.append(f"{inc} had {len(expected)} parts, but the first state of {successor} has {len(found)}")
         numbers = {"metadata version": number(first["metadata version"])}
         numbers |= {"next": number(first["next"]), "altered": number(first.get("altered", "0"))}
+        numbers["features"] = [name for (name,) in first["feature"]]
         present = {"metadata": first["metadata"], "columns": first["columns"], "mutations": dict(first["mutation"])} | numbers
         for key, value in {**schema, **mutations}.items():
             if value != present[key]:
@@ -1532,11 +1534,13 @@ class Audit:
         closed = {epoch for epoch, is_closed, _ in base["epoch"] if is_closed == "closed"}
         keys = "metadata", "columns", "metadata version"
         schema = {key: base[key] for key in keys} | {"metadata version": number(base["metadata version"])}
+        # `T/format` names them, too, and the recovered table gets them from here.
+        schema["features"] = [name for (name,) in base["feature"]]
         pending = {mutation: text for mutation, text in base["mutation"]}
         mutations = {"mutations": pending, "next": number(base["next"]), "altered": number(base.get("altered", "0"))}
         for seq, entry in sorted(entries.items()):
             if entry.schema:
-                schema = dict(zip(keys, entry.schema, strict=True))
+                schema |= dict(zip(keys, entry.schema, strict=True))
             if entry.mutation:
                 name, text = entry.mutation
                 pending[name] = text
@@ -1606,6 +1610,7 @@ class Audit:
             "metadata version": "0",
             "next": "0",
             "epoch": [[creator, "closed", "0"]],
+            "feature": [["recovery draft"]],
         }
         expected |= {key: [] for key in ("mutation", "partition", "part", "detached", "token", "committed")}
         fields = {
