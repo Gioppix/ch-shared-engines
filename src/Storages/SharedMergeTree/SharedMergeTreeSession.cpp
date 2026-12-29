@@ -1232,7 +1232,8 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
     }
 
     callbacks.check_table(opened, StructureCheck::Immutable);
-    /// Before anything is written: if Keeper has lost entries, a closed epoch would hide which inserts are missing.
+    /// Before this server creates an epoch: if Keeper has lost entries, the table has to stay as it was found. Only an epoch that an earlier
+    /// process of this server has left can be closed already.
     bool is_replaced = false;
     auto problem = findRecoveryProblem(*keeper, *opened.table, opened.marker_czxid, &is_replaced);
     if (problem && !is_replaced)

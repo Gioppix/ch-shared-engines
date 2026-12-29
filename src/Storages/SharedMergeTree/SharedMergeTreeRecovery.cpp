@@ -554,10 +554,10 @@ void SharedMergeTreeRecovery::run()
         if (stopped)
             throw Exception(ErrorCodes::ABORTED, "The table is shut down");
     };
-    const ThreadGroupSwitcher switcher(
-        makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
     try
     {
+        const ThreadGroupSwitcher switcher(
+            makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
         /// While the table is not used, this costs nothing.
         const auto current = storage.session->tryGetJoined();
         if (current && storage.updater->getPosition() > position)
