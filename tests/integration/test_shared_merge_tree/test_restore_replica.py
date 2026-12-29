@@ -57,8 +57,9 @@ def lose_nodes():
     zk.stop()
     zk.close()
     for node in (node1, node2):
-        readonly = "SELECT is_readonly AND zookeeper_exception LIKE '%There is no table%' FROM system.replicas WHERE table = 't'"
-        node.query_with_retry(readonly, check_callback=lambda result: result == "1\n", retry_count=300, sleep_time=0.5)
+        # The nodes do not go all at once, so the server can have seen some of them, and then it names another reason.
+        readonly = "SELECT is_readonly FROM system.replicas WHERE table = 't'"
+        assert node.query_with_retry(readonly, check_callback=lambda result: result == "1\n", retry_count=200, sleep_time=0.5) == "1\n"
         assert "Nothing was recovered" in node.query_and_get_error("SYSTEM RESTORE REPLICA t FORCE")
         node.query("DETACH TABLE t")
         node.query("ATTACH TABLE t")
