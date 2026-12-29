@@ -138,6 +138,8 @@ sql "INSERT INTO r1 (p, k, v, s) VALUES (4, 1, 1, '')"
 sql "INSERT INTO r1 (p, k, v, s) VALUES (4, 2, 2, '')"
 start smt_update_pause_before_commit "UPDATE r1 SET v = 1000 WHERE p = 4"
 sql "UPDATE r2 SET s = 'new' WHERE p = 4"
+# It reads the column that the other one writes, so it has to wait for its end.
+sql "UPDATE r2 SET v = v + 1 WHERE p = 4 SETTINGS lock_acquire_timeout = 1" 2>&1 | grep -o -m1 TIMEOUT_EXCEEDED || echo "did not wait"
 sql "OPTIMIZE TABLE r2 PARTITION 4 FINAL"
 finish smt_update_pause_before_commit
 show 4
