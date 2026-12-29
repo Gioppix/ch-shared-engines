@@ -1,0 +1,16 @@
+-- packed
+1	unconfirmed
+2	unconfirmed
+1
+1	unconfirmed-duplicate
+2	unconfirmed
+1
+2
+-- full
+1	unconfirmed
+2	unconfirmed
+1
+1	unconfirmed-duplicate
+2	unconfirmed
+1
+2

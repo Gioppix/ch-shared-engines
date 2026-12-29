@@ -17,7 +17,9 @@ trap '
     ' EXIT
 
 # A recovery offers the inserts of the last seconds as detached parts, because nobody knows whether the clients have repeated them. So an
-# ATTACH PART brings the deduplication tokens of the insert with it, and is refused if the table has one of them.
+# ATTACH PART needs a confirmation. It brings the deduplication tokens of the insert with it, and is refused if the table has one of them.
+
+confirmed="SETTINGS allow_attach_unconfirmed_parts = 1"
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 
@@ -61,40 +63,61 @@ for kind in packed full; do
     sql "CREATE TABLE lost_$kind (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/$kind', '1') PARTITION BY p ORDER BY k SETTINGS $settings"
     # The first attempt was not committed. Nobody can see that in its objects.
     sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
+    insert lost known "4, 400" | grep -oE "\([A-Z_]{4,}\)" | tail -n 1
+    insert lost known "4, 400"
+    # It returns when the object storage has everything before it.
+    sql "ALTER TABLE lost_$kind DROP PARTITION 9"
+    sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
     insert lost twice "1, 100" | grep -oE "\([A-Z_]{4,}\)" | tail -n 1
     insert lost twice "1, 100"
     insert lost once "2, 200"
     insert lost repeated "3, 300"
+    insert lost forgotten "6, 600"
 
     $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/$kind' 1000"
     sql "ATTACH TABLE found_$kind UUID '$(sql "SELECT generateUUIDv4()")' (p UInt8, k UInt64)
         ENGINE = SharedMergeTree('$path/$kind', '1') PARTITION BY p ORDER BY k SETTINGS $settings"
     sql "SYSTEM RESTORE REPLICA found_$kind FORCE"
     show_rows
-    sql "SELECT partition_id, count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'found_$kind' GROUP BY ALL ORDER BY ALL"
+    sql "SELECT partition_id, reason, count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'found_$kind' GROUP BY ALL ORDER BY ALL"
 
     echo "-- two attempts of one insert"
-    sql "$(attach 1 0)"
     get_error "$(attach 1 0)"
+    sql "$(attach 1 0) $confirmed"
+    get_error "$(attach 1 0) $confirmed"
     show_rows
 
     echo "-- the client repeats the insert after the ATTACH"
-    sql "$(attach 2 0)"
+    sql "$(attach 2 0) $confirmed"
     insert found once "2, 200"
     show_rows
 
     echo "-- the client has repeated the insert before the ATTACH"
     insert found repeated "3, 300"
-    get_error "$(attach 3 0)"
+    get_error "$(attach 3 0) $confirmed"
     show_rows
     echo "-- its rows were dropped since"
     sql "ALTER TABLE found_$kind DROP PARTITION 3"
-    sql "$(attach 3 0)"
+    sql "$(attach 3 0) $confirmed"
     insert found repeated "3, 300"
     show_rows
 
     echo "-- without deduplication"
     sql "$(attach 1 0) SETTINGS deduplicate_insert = 'disable'"
     show_rows
-    sql "SELECT count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'found_$kind'"
+
+    echo "-- the client has repeated the insert, and the table has forgotten its token"
+    insert found forgotten "6, 600"
+    insert found later "5, 500"
+    sql "ALTER TABLE found_$kind MODIFY SETTING replicated_deduplication_window = 1"
+    sql "SYSTEM START CLEANUP found_$kind"
+    for _ in {1..600}; do
+        [[ $(sql "SELECT count() FROM system.zookeeper WHERE path = '$path/$kind/deduplication_hashes'") == 1 ]] && break
+        sleep 0.1
+    done
+    get_error "$(attach 6 0)"
+    get_error "$(attach 4 0) $confirmed"
+    sql "$(attach 4 0) SETTINGS deduplicate_insert = 'disable'"
+    show_rows
+    sql "SELECT partition_id, count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'found_$kind' GROUP BY ALL"
 done

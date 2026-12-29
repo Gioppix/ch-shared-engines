@@ -1068,7 +1068,7 @@ TEST_F(SharedMergeTreeRecoveredTree, UnconfirmedParts)
         const auto uid = writer.epoch + "-c" + std::to_string(counter);
         auto record = Log::makePart(name, uid);
         record.blobs[0].key = AttemptID::parse(uid).blobKey(root_b, 16, 0);
-        record.unconfirmed = {.epoch = state, .written = 100};
+        record.unconfirmed = {.status = state, .written = 100};
         return record;
     };
     /// The ones of the state have the first numbers. One insert was left out.
@@ -1089,7 +1089,7 @@ TEST_F(SharedMergeTreeRecoveredTree, UnconfirmedParts)
     const auto record = parseRecord<PartRecord>(nodes.at("detached/" + writer.epoch + "-c3"));
     EXPECT_EQ(record.name, "all_10_10_0");
     EXPECT_EQ(record.own_blobs, 1);
-    EXPECT_EQ(record.unconfirmed.value().epoch, "closed");
+    EXPECT_EQ(record.unconfirmed.value().status, "closed");
     EXPECT_EQ(record.unconfirmed.value().written, 100);
 
     /// Nobody has decided about them before this table is lost, too.
@@ -1107,7 +1107,7 @@ TEST_F(SharedMergeTreeRecoveredTree, UnconfirmedParts)
         ASSERT_EQ(clone.deps.size(), 1);
         EXPECT_EQ(clone.deps[0].incarnation, root_b);
         EXPECT_EQ(AttemptID::parse(clone.deps[0].uid).epoch, writer.epoch);
-        EXPECT_EQ(clone.unconfirmed->epoch, clone.name == "all_10_10_0" ? "closed" : "open");
+        EXPECT_EQ(clone.unconfirmed->status, clone.name == "all_10_10_0" ? "closed" : "open");
     }
     EXPECT_EQ(unconfirmed, 3);
 }

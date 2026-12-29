@@ -724,7 +724,7 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
              .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
              .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
              .get_root_objects = [this](const auto & root_id) { return getRootObjects(root_id); },
-             .copy_uncertain_inserts = [&](const auto & lost, const auto & reservation, const auto & epoch)
+             .copy_uncertain_inserts = [&](auto & lost, const auto & reservation, const auto & epoch)
              {
                  return copyUncertainInserts(lost, reservation, epoch, check_cancelled);
              },
@@ -1426,8 +1426,9 @@ void StorageSharedMergeTree::takeSchemaOfLostTable(const TableState & lost)
 }
 
 VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInserts(
-    const TableState & lost, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
+    FoldedState & folded, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
 {
+    const auto & lost = folded.state;
     const auto storage = overlay_disk->getObjectStorage();
     const DataLocation source{storage, getObjectPath(""), reservation.source, reservation.shards};
     const DataLocation target{storage, getObjectPath(""), reservation.incarnation, reservation.shards};
@@ -1450,6 +1451,13 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
             const auto uid = AttemptID{epoch, 'c', first_counter + i}.toString();
             records[i] = copyUncertainInsert(source, inserts[i], target, uid, known_tokens);
         });
+    for (auto & record : folded.records)
+        if (record.unconfirmed && record.unconfirmed->status != "duplicate")
+            runner.enqueueAndKeepTrack([&]
+            {
+                check_cancelled();
+                markIfRepeated(record, known_tokens);
+            });
     runner.waitForAllToFinishAndRethrowFirstError();
 
     VectorWithMemoryTracking<PartRecord> result;
@@ -1461,11 +1469,30 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
     return result;
 }
 
+void StorageSharedMergeTree::markIfRepeated(PartRecord & record, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens) const
+{
+    try
+    {
+        const auto tokens = readInsertTokens(*overlay_disk->getObjectStorage(), getObjectPath(""), record);
+        if (!tokens.empty() && std::ranges::all_of(tokens, [&](const auto & token) { return known_tokens.contains(token); }))
+            record.unconfirmed->status = "duplicate";
+    }
+    catch (...)
+    {
+        if (isQueryCancellation(std::current_exception()))
+            throw;
+        /// The other parts are not read here, either. Without the mark, somebody still has to compare the rows before attaching this one.
+        LOG_WARNING(log, "Cannot find out whether the insert in the detached part {} was repeated: {}",
+            record.name, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+    }
+}
+
 std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
     const DataLocation & source, const UncertainInsert & insert, const DataLocation & target, const String & uid,
     const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens)
 {
-    bool is_opening = false;
+    /// Whether an exception can tell something about the part.
+    bool is_about_part = false;
     try
     {
         auto manifest = readUncertainInsert(source, insert, log.load());
@@ -1486,7 +1513,7 @@ std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
             overlay_disk->removeRecursive(directory);
         });
 
-        is_opening = true;
+        is_about_part = true;
         const auto volume = std::make_shared<SingleDiskVolume>("volume_" + directory_name, overlay_disk, 0);
         part = getDataPartBuilder("all_0_0_0", volume, directory_name, getReadSettings(), PartDirIntent::OpenExisting)
             .withPartInfo(MergeTreePartInfo("all", 0, 0, 0))
@@ -1505,21 +1532,19 @@ std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
         String text;
         readStringUntilEOF(text, *part->getDataPartStorage().readFile(InsertTokens::file_name, getReadSettings(), std::nullopt));
         const auto tokens = parseRecord<InsertTokens>(text).tokens;
-        if (!tokens.empty() && std::ranges::all_of(tokens, [&](const auto & token) { return known_tokens.contains(token); }))
-        {
-            LOG_INFO(log, "Leaving out the insert {}, because the table has its rows already: all of its {} deduplication tokens are known",
-                insert.uid, tokens.size());
-            return {};
-        }
+        const bool is_duplicate
+            = !tokens.empty() && std::ranges::all_of(tokens, [&](const auto & token) { return known_tokens.contains(token); });
 
         auto record = describeCopiedPart(*part, *overlay_disk);
-        is_opening = false;
 
+        is_about_part = false;
         const auto copied = SharedMergeTree::copyUncertainInsert(source, insert, std::move(*manifest), target, uid);
+        is_about_part = true;
+
         record.uid = uid;
         record.own_blobs = copied.own_blobs;
         record.own_bytes = copied.own_bytes;
-        record.unconfirmed = {.epoch = insert.is_epoch_closed ? "closed" : "open", .written = insert.written};
+        record.unconfirmed = {.status = is_duplicate ? "duplicate" : insert.is_epoch_closed ? "closed" : "open", .written = insert.written};
         if (record.storage == "packed")
         {
             record.blobs = copied.manifest.blobs;
@@ -1533,7 +1558,10 @@ std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
             record.checkManifest(copied.manifest);
             record.checkOwnKeys(target.incarnation, target.shards, &copied.manifest);
         }
-        LOG_INFO(log, "The insert {} with {} rows has become the detached part {}", insert.uid, record.rows, uid);
+        /// It checks the record. Later, one that cannot be written would keep the whole table from being recovered, each time again.
+        serializeRecord(record);
+        LOG_INFO(log, "The insert {} with {} rows has become the detached part {}{}", insert.uid, record.rows, uid,
+            is_duplicate ? ". The table knows all of its deduplication tokens, so it probably has the rows already" : "");
         return record;
     }
     catch (...)
@@ -1546,11 +1574,12 @@ std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
             return {};
         }
         /// An error of the server or of the object storage says nothing about the part, and the statement can be repeated.
-        if (!is_opening || isRetryableException(exception) || isQueryCancellation(exception) || code == ErrorCodes::S3_ERROR
-            || code == ErrorCodes::AZURE_BLOB_STORAGE_ERROR || code == ErrorCodes::LOGICAL_ERROR)
+        if (!is_about_part || isRetryableException(exception) || isQueryCancellation(exception) || code == ErrorCodes::S3_ERROR
+            || code == ErrorCodes::AZURE_BLOB_STORAGE_ERROR)
             throw;
-        /// The table can be used without it, and nothing deletes its objects.
-        LOG_WARNING(log, "Leaving out the insert {}, although it has finished: its objects are not a part that can be opened: {}",
+        /// The table can be used without it, and nothing deletes its objects. That is also right for a logical error, which would come again
+        /// each time: one insert must not keep all other rows from the user.
+        LOG_ERROR(log, "Leaving out the insert {}, although it has finished: its objects are not a part that can be used: {}",
             insert.uid, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
         return {};
     }

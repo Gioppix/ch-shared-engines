@@ -369,7 +369,7 @@ std::optional<FirstState> SharedMergeTreeRestore::fixState(
                 "The table {} uses objects of the table {}, which was dropped under the root {} and is not cleaned up yet. "
                 "To recover such a table is not supported yet", record.source, dropped.front(), record.root));
 
-        auto unconfirmed = callbacks.copy_uncertain_inserts(lost.state, record, *epoch);
+        auto unconfirmed = callbacks.copy_uncertain_inserts(lost, record, *epoch);
         callbacks.check_cancelled();
 
         const RecoveryWriter writer{

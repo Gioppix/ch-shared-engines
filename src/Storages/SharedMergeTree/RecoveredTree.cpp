@@ -112,7 +112,7 @@ RecoveredTree makeRecoveredTree(
     {
         /// Keeper counts from 0 again. The numbers of the unfinished mutations are below, too.
         add("block_numbers/" + partition.id, serializeRecord(BlockNumbers{.base = partition.last_block + 1, .void_ranges = {}, .extensions = {}}));
-        add("jobs/" + partition.id);
+        add("jobs/" + partition.id).is_with_previous = true;
     }
     add("mutations", serializeRecord(Mutations{.next = state.next_mutation, .altered = state.altered, .extensions = {}}));
     for (const auto & mutation : state.mutations)
