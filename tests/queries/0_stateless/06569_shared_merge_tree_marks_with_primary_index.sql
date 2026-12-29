@@ -85,3 +85,4 @@ WHERE current_database = currentDatabase() AND event_date >= yesterday() AND typ
 
 -- The audit after the tests knows only `SharedMergeTree`.
 DROP TABLE plain SYNC;
+SYSTEM WAIT BLOBS CLEANUP 's3_cache';
