@@ -1,0 +1,12 @@
+50	2450
+-- nothing is recovered by a server that could not join the table afterwards
+this server still has the state from before. Nothing was recovered
+only the nodes of the table are gone
+50	2450
+-- the other one has not been attached again
+was lost and recovered as
+1
+50	2450
+100	4950
+-- only the recovered table is registered
+1

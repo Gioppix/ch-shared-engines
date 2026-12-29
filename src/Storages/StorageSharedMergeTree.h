@@ -9,9 +9,11 @@
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MergeTree/ReplicatedTableStatus.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeCleaner.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeHints.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergePredicate.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMergeTask.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeNewPartsLoader.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsCollector.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
@@ -86,7 +88,8 @@ public:
     void drop() override;
 
     /// `SYSTEM RESTORE REPLICA`: joins again after the name of this replica was removed.
-    void restoreReplica();
+    /// If Keeper has lost the table, recovers it from the object storage first. `is_forced`: also if it seems to be in use under another Keeper.
+    void restoreReplica(bool is_forced, const ZooKeeperRetriesInfo & retries_info);
 
     void checkTableCanBeRenamed(const StorageID & new_name) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
@@ -367,6 +370,12 @@ private:
     /// The path of an object in the object storage of the table.
     String getObjectPath(const String & key) const;
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
+    /// Other Keepers can see from now on that the tables of this root are in use.
+    void showSignOfLife() const;
+    /// Where the tables of this root have their data.
+    SharedMergeTreeDroppedTablesCleaner::Location getLocation() const;
+    /// The objects of all tables below this root in Keeper.
+    SharedMergeTreeRecoveryObjects getRootObjects(const String & root_id) const;
     /// The present one, for `SharedMergeTree::TableState::definition`.
     String getDefinitionWithoutSecrets() const;
     /// One object for each table with recovery that has ever had this path in Keeper, and maybe for others.
@@ -402,7 +411,9 @@ private:
     /// Makes a part of the table usable on this server. Without the small files from the log entry, one request reads them from
     /// object storage. For a part with full storage they are its manifest. Each projection of a packed part needs a request of its own.
     /// The caller has compared the small files with the hash in the record.
-    MutableDataPartPtr openPart(const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files);
+    /// With `load_archive`, the whole archive is loaded into the filesystem cache before that, see `SharedMergeTreeNewPartsLoader`.
+    MutableDataPartPtr openPart(
+        const SharedMergeTree::PartRecord & record, const std::optional<String> & small_files, bool load_archive = false);
     /// Reads the beginning of a mounted file and compares it with its hash. The files that it has are not compressed and have no
     /// checksums of their own, so nothing may parse them before that.
     PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
@@ -666,6 +677,8 @@ private:
     /// Declared first: the updater tells it about new deduplication tokens.
     std::unique_ptr<SharedMergeTreeCleaner> cleaner;
     std::unique_ptr<SharedMergeTreeRecovery> recovery;
+    /// The updater gives it the new parts.
+    std::unique_ptr<SharedMergeTreeNewPartsLoader> new_parts_loader;
     std::unique_ptr<SharedMergeTreePartsUpdater> updater;
     /// Declared last: its task calls the updater and `checkTable`.
     std::unique_ptr<SharedMergeTreeSession> session;

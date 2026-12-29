@@ -3216,6 +3216,18 @@ contain none of them.
 `0` never writes these files to Keeper.
 )", 0, \
         {"27.1", 16384, 16384, "New setting"}) \
+    DECLARE(UInt64, shared_merge_tree_max_bytes_of_new_part_to_load, 4 * 1024 * 1024, R"(
+For `SharedMergeTree` only. A part that another server has inserted is visible as soon as this server knows it, but its data is only in
+object storage. So the first query that needs it waits for a request. If the part has packed storage and at most this many bytes, it
+is loaded into the filesystem cache in the background as soon as it is visible.
+
+This costs one request to object storage for each new part and server, so with many small inserts one for each insert and server. So it is
+only done if a query has read the table on this server in the last five minutes, and only if the disk has a filesystem cache. Parts that
+merges have made are not loaded.
+
+`0` loads no parts.
+)", 0, \
+        {"27.1", 0, 4 * 1024 * 1024, "New setting. New parts of other servers are loaded into the filesystem cache in the background."}) \
     DECLARE(UInt64, shared_merge_tree_recovery_period_seconds, 0, R"(
 For `SharedMergeTree` only. If it is not `0` when a table is created, the table writes its state to the object storage at least this
 often, in seconds, so that it can be recovered if ClickHouse Keeper loses all of its data. The object storage has to support conditional
@@ -3229,8 +3241,11 @@ must be created with it.
 Statements like `DROP PARTITION` return only after the object storage has got them, so a recovery does not undo them. Inserts do not
 wait. If Keeper has lost entries that the object storage has, the table is readonly, because it has to be recovered.
 
-This is not finished. There is no statement yet that recovers a table. A table that is created with it can only be used by this version:
-later ones refuse it. Drop it before you update the server.
+`SYSTEM RESTORE REPLICA` recovers the table. `system.shared_merge_tree_recoverable` shows what it would find.
+
+This is not finished. Inserts of about the last period before the loss are not recovered, and nothing deletes the objects that a recovered
+table does not use. A table that is created with it can only be used by this version: later ones refuse it. Drop it before you update the
+server.
 )", 0, \
         {"27.1", 0, 0, "New setting"}) \
     \
