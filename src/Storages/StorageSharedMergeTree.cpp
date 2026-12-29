@@ -1581,6 +1581,19 @@ bool StorageSharedMergeTree::removeUnusedParts()
     return !getDataPartsStateRange(DataPartState::Outdated).empty();
 }
 
+namespace
+{
+
+/// Only a plain `SELECT` may leave out inserts that are still being loaded, as if it had come a moment earlier. A statement like
+/// `INSERT SELECT` writes down what it has read. A replica that reads for another one has to know the parts that the other one names.
+bool needsAllInserts(const Context & context)
+{
+    const auto query_status = context.getProcessListElementSafe();
+    return !query_status || query_status->getQueryKind() != IAST::QueryKind::Select || context.canUseParallelReplicasOnFollower();
+}
+
+}
+
 static std::function<void()> getCheckOfTimeLimit(const ContextPtr & local_context)
 {
     return [query_status = local_context->getProcessListElementSafe()]
@@ -1595,7 +1608,7 @@ void StorageSharedMergeTree::waitForStateOfQuery(const ContextPtr & local_contex
     const bool is_sequential = local_context->getSettingsRef()[Setting::select_sequential_consistency];
     /// With the reason, if there is no state to read or if only the newest one is allowed.
     const auto joined = is_sequential || !updater->isReadable() ? session->getJoined() : nullptr;
-    updater->waitForQuery(is_sequential, joined, check_cancelled);
+    updater->waitForQuery(is_sequential, needsAllInserts(*local_context), joined, check_cancelled);
 }
 
 MergeTreeData::DataPartsVector StorageSharedMergeTree::getDataPartsVectorForIntrospection(DataPartsKinds kinds, ContextPtr local_context) const
@@ -1633,7 +1646,7 @@ StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) con
         }
     }
 
-    auto parts = updater->getOpenedParts(check_cancelled);
+    auto parts = updater->getVisibleParts(check_cancelled);
     updater->checkReadable();
     auto ranges = std::make_shared<const RangesInDataParts>(parts);
     return {std::move(ranges), std::make_shared<const DataPartsVector>(std::move(parts)), std::move(mutations)};
@@ -1757,7 +1770,10 @@ bool StorageSharedMergeTree::waitForProcessingQueue(UInt64 max_wait_milliseconds
 {
     /// All modes are the same here: there is no queue between the log and the parts, and which replica has written an entry
     /// makes no difference.
-    return updater->waitForHead(session->getJoined(), getCheckCancelled(), max_wait_milliseconds);
+    if (!updater->waitForHead(session->getJoined(), getCheckCancelled(), max_wait_milliseconds))
+        return false;
+    updater->show(updater->getPosition());
+    return true;
 }
 
 PartitionIdToMaxBlock StorageSharedMergeTree::getMaxAddedBlocks() const
