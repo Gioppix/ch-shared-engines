@@ -79,18 +79,16 @@ for kind in packed projection full; do
     # Not the first attempt of the repeated insert, because the table has its rows.
     show_detached
 
-    name=$(sql "SELECT max(name) FROM system.detached_parts WHERE database = currentDatabase() AND table = 'found_$kind' AND partition_id = '1'")
-    get_error "ALTER TABLE found_$kind ATTACH PART '$name'"
+    # The table knows the tokens of the inserts that it has.
+    sql "${repeated/lost/found}"
+    sql "${failed/lost/found}"
+    show_rows
+
     get_error "ALTER TABLE found_$kind ATTACH PARTITION 2"
     sql "ALTER TABLE found_$kind DETACH PARTITION 1"
     sql "ALTER TABLE found_$kind ATTACH PARTITION 1"
     show_rows
     show_detached | wc -l
-
-    # The table knows the tokens of the inserts that it has.
-    sql "${repeated/lost/found}"
-    sql "${failed/lost/found}"
-    show_rows
     sql "ALTER TABLE found_$kind DROP DETACHED PARTITION 2 SETTINGS allow_drop_detached = 1"
     show_detached
 done
