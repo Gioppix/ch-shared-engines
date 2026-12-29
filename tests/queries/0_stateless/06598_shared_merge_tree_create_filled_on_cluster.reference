@@ -1,0 +1,27 @@
+-- ON CLUSTER
+EMPTY AS SELECT
+EMPTY AS SELECT
+EMPTY AS SELECT
+EXCHANGE TABLES
+EXCHANGE TABLES
+without POPULATE
+without POPULATE
+-- Replicated database
+without POPULATE
+without POPULATE
+-- nothing was created or changed
+old
+source
+target
+old
+replicated
+target
+100
+0
+-- the way in the message
+10
+10
+-- one server, and another engine
+10
+10
+10
