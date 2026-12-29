@@ -1977,14 +1977,6 @@ MapWithMemoryTracking<String, Int64> SharedMergeTreeKeeper::readFirstOpenBlocks(
     return result;
 }
 
-Int64 SharedMergeTreeKeeper::getCreationTime(zkutil::ZooKeeper & keeper) const
-{
-    /// The first request for a table creates this node, and the last one removes it.
-    Coordination::Stat stat;
-    keeper.get(tablePath() + "/format", &stat);
-    return stat.ctime;
-}
-
 SharedMergeTreeKeeper::MutationsView SharedMergeTreeKeeper::readMutations(zkutil::ZooKeeper & keeper) const
 {
     /// A Keeper node that lags would give a version that is refused again and again.

@@ -222,9 +222,11 @@ private:
     void checkTableEngine(const ASTCreateQuery & query, ASTStorage & storage, ContextPtr query_context) const;
 
     /// Writes an error if no replica of the shard has executed these entries, and one of the tables would have needed them, see
-    /// `IStorage::needsReplicatedQuery`. `created_tables` were just made from the newest definition.
+    /// `IStorage::getReplicatedQueryState`.
     void reportEntriesRemovedFromLog(
-        const ZooKeeperPtr & current_zookeeper, UInt32 first_entry, UInt32 last_entry, const NameSet & created_tables) const;
+        const ZooKeeperPtr & current_zookeeper, UInt32 first_entry, const ReplicatedDatabaseEntry & last_entry) const;
+    /// The names of the tables that were created before this entry of the log, and whose engine needs each query.
+    Strings getTablesThatNeedEntry(const ReplicatedDatabaseEntry & entry) const;
 
     /// `expected_max_log_ptr_czxid` lets the caller pin the database identity it observed in the
     /// pre-read of `/max_log_ptr` (in `DatabaseReplicatedWorker`) so that a `DROP`+recreate at the

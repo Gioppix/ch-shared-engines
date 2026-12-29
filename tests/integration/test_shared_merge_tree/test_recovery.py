@@ -308,20 +308,21 @@ def test_shards_with_one_table():
     """The path of the table is the same in both shards, because a macro has the same value on both servers. Each shard would execute a statement."""
     for shard, node in enumerate((node1, node2), start=1):
         node.query(f"CREATE DATABASE one_table ENGINE = Replicated('/clickhouse/databases/one_table', 's{shard}', '{{replica}}')")
+    sync_database(node2, "one_table")
+    node2.query("DETACH DATABASE one_table")
     node1.query(
         "CREATE TABLE one_table.t (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{one}', '{replica}') ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
-        settings={"database_replicated_allow_replicated_engine_arguments": 1},
+        settings={"database_replicated_allow_replicated_engine_arguments": 1, "distributed_ddl_task_timeout": 0},
     )
     node1.query("INSERT INTO one_table.t VALUES (1, 0)")
-    # The second shard is late. It would remove the rows that were inserted in the meantime.
-    node2.query("DETACH DATABASE one_table")
-    node1.query("TRUNCATE TABLE one_table.t", settings={"distributed_ddl_task_timeout": 0}, ignore_error=True)
+    node1.query("TRUNCATE TABLE one_table.t", settings={"distributed_ddl_task_timeout": 0})
     node1.query("INSERT INTO one_table.t VALUES (2, 0)")
+    # The second shard is late. It would remove the new row.
     node2.query("ATTACH DATABASE one_table")
     sync_database(node2, "one_table")
     node1.query("SYSTEM SYNC REPLICA one_table.t")
-    assert "2\t0\n" in node1.query("SELECT * FROM one_table.t")
+    assert node1.query("SELECT * FROM one_table.t") == "2\t0\n"
 
     for statement in (
         "ALTER TABLE one_table.t UPDATE v = v + 1 WHERE 1",
@@ -334,8 +335,116 @@ def test_shards_with_one_table():
     node1.query("ALTER TABLE one_table.t MODIFY COMMENT 'one table'")
     for node in (node1, node2):
         sync_database(node, "one_table")
-        wait_for(node, "SELECT * FROM one_table.t ORDER BY k", "1\t0\n2\t0\n")
+        wait_for(node, "SELECT * FROM one_table.t ORDER BY k", "2\t0\n")
         assert node.query("SELECT count() FROM system.mutations WHERE database = 'one_table'") == "0\n"
+
+
+def test_replica_repeats_statements_that_are_older_than_the_table():
+    """A new replica of the shard has made the tables from the newest definition. The old one was down and comes back with the log from before that."""
+    path = "/clickhouse/databases/older"
+    database = f"ENGINE = Replicated('{path}', '{{shard}}', '{{replica}}')"
+    for shard, node in enumerate((node1, node2), start=1):
+        node.query(f"CREATE DATABASE older {database.replace('{shard}', f's{shard}')}")
+    sync_database(node2, "older")
+    node2.stop_clickhouse()
+
+    statements = {
+        "truncated": "TRUNCATE TABLE older.truncated",
+        "deleted": "DELETE FROM older.deleted WHERE 1",
+        "updated": "ALTER TABLE older.updated UPDATE v = v + 1 WHERE 1",
+        "altered": "ALTER TABLE older.altered ADD COLUMN c UInt64 DEFAULT 5",
+    }
+    settings = {"distributed_ddl_task_timeout": 0}
+    for table, statement in statements.items():
+        node1.query(
+            f"CREATE TABLE older.{table} (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k "
+            "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
+            settings=settings,
+        )
+        node1.query(statement, settings=settings)
+
+    # The same server becomes the second replica of the other shard. It is the first one there that has the tables.
+    node1.query("DROP DATABASE older SYNC")
+    node1.query(f"CREATE DATABASE older {database.replace('{shard}', 's2')}")
+    sync_database(node1, "older")
+    for table in statements:
+        node1.query(f"INSERT INTO older.{table} (k, v) VALUES (1, 0)")
+
+    node2.start_clickhouse()
+    sync_database(node2, "older")
+    for table in statements:
+        expected = "1\t0\t5\n" if table == "altered" else "1\t0\n"
+        for node in (node1, node2):
+            node.query(f"SYSTEM SYNC REPLICA older.{table}")
+            assert node.query(f"SELECT * FROM older.{table}") == expected, table
+
+    # Statements from after that are executed.
+    node2.query("TRUNCATE TABLE older.truncated")
+    node1.query("ALTER TABLE older.updated UPDATE v = v + 1 WHERE 1", settings={"mutations_sync": 2})
+    assert node1.query("SELECT count() FROM older.truncated") == "0\n"
+    assert node2.query("SELECT * FROM older.updated") == "1\t1\n"
+
+
+def test_new_replicas_of_a_shard_read_different_definitions():
+    """The one with the older definitions comes later to the table that the other one has made, and then to the statements between the two."""
+    database = "ENGINE = Replicated('/clickhouse/databases/definitions', '{}', '{{replica}}')"
+    settings = {"distributed_ddl_task_timeout": 0}
+    node1.query(f"CREATE DATABASE definitions {database.format('s1')}")
+    node1.query(
+        "CREATE TABLE definitions.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000"
+    )
+    node2.query("SYSTEM ENABLE FAILPOINT database_replicated_pause_before_creating_tables")
+    try:
+        node2.query(f"CREATE DATABASE definitions {database.format('s2')}")
+        node2.query("SYSTEM WAIT FAILPOINT database_replicated_pause_before_creating_tables PAUSE")
+        node1.query("ALTER TABLE definitions.t ADD COLUMN c UInt64 DEFAULT 5", settings=settings)
+        node1.query("TRUNCATE TABLE definitions.t", settings=settings)
+        node1.query("DROP DATABASE definitions SYNC")
+        node1.query(f"CREATE DATABASE definitions {database.format('s2')}")
+        sync_database(node1, "definitions")
+        node1.query("INSERT INTO definitions.t (k, v) VALUES (1, 0)")
+    finally:
+        node2.query("SYSTEM DISABLE FAILPOINT database_replicated_pause_before_creating_tables")
+    sync_database(node2, "definitions")
+    for node in (node1, node2):
+        node.query("SYSTEM SYNC REPLICA definitions.t")
+        assert node.query("SELECT * FROM definitions.t") == "1\t0\t5\n"
+
+
+def test_statement_after_the_database_was_restored():
+    """The log starts from the beginning again, so a new statement has a smaller number than the one from which the table was created."""
+    path = "/clickhouse/databases/restored"
+    for shard, node in enumerate((node1, node2), start=1):
+        node.query(f"CREATE DATABASE restored ENGINE = Replicated('{path}', 's{shard}', '{{replica}}')")
+    for _ in range(5):
+        node1.query("CREATE TABLE restored.other (k UInt64) ENGINE = Memory")
+        node1.query("DROP TABLE restored.other SYNC")
+    node1.query(
+        "CREATE TABLE restored.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000"
+    )
+    for node in (node1, node2):
+        node.query("INSERT INTO restored.t VALUES (1)")
+
+    keeper = cluster.get_kazoo_client("zoo1")
+    keeper.delete(path, recursive=True)
+    keeper.stop()
+    for node in (node1, node2):
+        node.query("SYSTEM RESTORE DATABASE REPLICA restored")
+    for node in (node1, node2):
+        sync_database(node, "restored")
+
+    node1.query("TRUNCATE TABLE restored.t")
+    table = node2.query("SELECT zookeeper_path FROM system.replicas WHERE database = 'restored'").strip()
+    created = node2.query(
+        "SELECT extract(value, 'x-database entry: [^0-9]+[0-9]+[^0-9]+([0-9]+)') FROM system.zookeeper "
+        f"WHERE path = '{table}' AND name LIKE 'table-%'"
+    )
+    statement = node2.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{path}/log'").strip()
+    assert int(statement.removeprefix("query-")) < int(created)
+    for node in (node1, node2):
+        assert node.query("SELECT count() FROM restored.t") == "0\n"
 
 
 def test_replica_executes_the_create_after_an_alter():

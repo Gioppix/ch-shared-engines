@@ -36,7 +36,7 @@ public:
     {
         getNested()->waitForDurability(timeout_ms, check_stopped);
     }
-    bool needsReplicatedQuery(Int64 query_time_ms, bool is_new) const override { return getNested()->needsReplicatedQuery(query_time_ms, is_new); }
+    ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const override { return getNested()->getReplicatedQueryState(query); }
     bool supportsSampling() const override { return getNested()->supportsSampling(); }
     bool supportsFinal() const override { return getNested()->supportsFinal(); }
     bool supportsStreaming() const override { return getNested()->supportsStreaming(); }

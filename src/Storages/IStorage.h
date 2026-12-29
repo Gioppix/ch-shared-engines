@@ -2,6 +2,7 @@
 
 #include <Core/Names.h>
 #include <Core/QueryProcessingStage.h>
+#include <Databases/ReplicatedDatabaseEntry.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <Interpreters/CancellationCode.h>
 #include <Interpreters/Context_fwd.h>
@@ -768,10 +769,9 @@ public:
     /// `check_stopped` throws.
     virtual void waitForDurability(UInt64 /*timeout_ms*/, const std::function<void()> & /*check_stopped*/) {}
 
-    /// Whether a `Replicated` database must not skip a query that one replica of each shard executes, as long as no replica of the shard has
-    /// done it. The definition in Keeper, from which a replica of the database recovers, cannot replace such a query. `is_new`: this replica has
-    /// just created the table from the newest definition. If the table of the shard is as new, it needs no query from before that.
-    virtual bool needsReplicatedQuery(Int64 /*query_time_ms*/, bool /*is_new*/) const { return false; }
+    /// For a query in the log of a `Replicated` database that one replica of each shard executes, if no replica of the shard has done it. The
+    /// definition in Keeper, from which a replica of the database recovers, cannot replace such a query.
+    virtual ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & /*query*/) const { return ReplicatedQueryState::NotTracked; }
 
     virtual void setMutationCSN(const String & /*mutation_id*/, UInt64 /*csn*/);
 

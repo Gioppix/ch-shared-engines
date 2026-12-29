@@ -139,6 +139,12 @@ void expectInvalidRecord(const T & record)
 TEST(SharedMergeTreeRecords, Identity)
 {
     auto m = checkFixture<TableMarker>(marker);
+    EXPECT_FALSE(m.database_entry);
+    m.database_entry = {.zookeeper_path = "/db", .czxid = 12, .number = 0};
+    const String with_entry = serializeRecord(m);
+    EXPECT_TRUE(with_entry.ends_with("\nx-database entry: /db\t12\t0\n"));
+    EXPECT_EQ(serializeRecord(parseRecord<TableMarker>(with_entry)), with_entry);
+    EXPECT_THROW(parseRecord<TableMarker>(with_entry + "x-database entry: /db\t12\t0\n"), Exception);
     auto t = checkFixture<TableObject>(table);
     auto r = checkFixture<RegistryEntry>(registry);
     auto ref = checkFixture<Reference>(reference);

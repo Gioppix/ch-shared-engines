@@ -191,7 +191,8 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     const MergingParams & merging_params_,
     std::unique_ptr<MergeTreeSettings> settings_,
     const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
-    const String & create_query_without_secrets_)
+    const String & create_query_without_secrets_,
+    const ZooKeeperMetadataTransactionPtr & database_transaction)
     : MergeTreeData(
         table_id_,
         metadata_,
@@ -287,7 +288,12 @@ StorageSharedMergeTree::StorageSharedMergeTree(
 
     /// Before the definition is written on this server: `ATTACH` never takes a name that it does not find.
     if (!expectsExistingState(mode))
-        session->create(getDefinition(), create_query_zookeeper_retries_info);
+    {
+        auto definition = getDefinition();
+        if (database_transaction)
+            definition.database_entry = database_transaction->getEntryOfDefinition();
+        session->create(definition, create_query_zookeeper_retries_info);
+    }
 }
 
 DatabasePtr StorageSharedMergeTree::getReplicatedDatabase() const
@@ -1117,14 +1123,17 @@ void StorageSharedMergeTree::commitBeforeReport(const ZooKeeperMetadataTransacti
         transaction->getZooKeeper()->multi(ops, /*check_session_valid=*/ true);
 }
 
-bool StorageSharedMergeTree::needsReplicatedQuery(Int64 query_time_ms, bool is_new) const
+ReplicatedQueryState StorageSharedMergeTree::getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const
 {
-    if (!is_new)
-        return true;
-    /// This replica is new, but it can be the successor of others. Their table has missed the query if it was there already. Without a session,
-    /// nobody knows it.
     const auto joined = session->tryGetJoined();
-    return !joined || joined->table->getCreationTime(*joined->keeper) <= query_time_ms;
+    if (!joined)
+        return ReplicatedQueryState::Unknown;
+    /// The table can be newer than the query, although this replica has executed an old `CREATE`: another one was faster, and it had a newer
+    /// definition.
+    const auto & created = joined->table->getMarker().database_entry;
+    if (created && created->zookeeper_path == query.zookeeper_path && created->czxid == query.czxid && query.number <= created->number)
+        return ReplicatedQueryState::Contained;
+    return SharedMergeTreeDatabaseEntry::isExecutedByAnyShard(query, *joined) ? ReplicatedQueryState::Contained : ReplicatedQueryState::Needed;
 }
 
 void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped)

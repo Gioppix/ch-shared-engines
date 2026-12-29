@@ -140,10 +140,10 @@ public:
     {
         getTargetTable()->waitForDurability(timeout_ms, check_stopped);
     }
-    bool needsReplicatedQuery(Int64 query_time_ms, bool is_new) const override
+    ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const override
     {
         auto target = hasInnerTable() ? tryGetTargetTable() : nullptr;
-        return target && target->needsReplicatedQuery(query_time_ms, is_new);
+        return target ? target->getReplicatedQueryState(query) : ReplicatedQueryState::NotTracked;
     }
 
     StorageMetadataHandle getInMemoryMetadataPtr(ContextPtr context, bool bypass_metadata_cache) const override;

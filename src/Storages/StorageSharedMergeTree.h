@@ -70,7 +70,8 @@ public:
         const MergingParams & merging_params_,
         std::unique_ptr<MergeTreeSettings> settings_,
         const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
-        const String & create_query_without_secrets_);
+        const String & create_query_without_secrets_,
+        const ZooKeeperMetadataTransactionPtr & database_transaction);
 
     ~StorageSharedMergeTree() override;
 
@@ -156,7 +157,7 @@ public:
     void onActionLockRemove(StorageActionBlockType action_type) override;
     /// Also waits until this replica has applied the entries of the statement, so that the next query of the database finds the new structure.
     void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override;
-    bool needsReplicatedQuery(Int64 query_time_ms, bool is_new) const override;
+    ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
