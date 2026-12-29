@@ -341,6 +341,9 @@ private:
     /// A mutation is done if no part and no open block below its numbers is left. Returns true if it has to look again although
     /// nothing changes in the log, because an open block can disappear without an entry.
     bool findDoneMutations(const SharedMergeTreeSession::JoinedPtr & joined);
+    /// Whether a statement with `mutations_sync = 2` on another replica can wait for the position of this one: a mutation is not done, or has
+    /// been done for less than a minute. The other replica may wait for a later entry than the one for which this one writes its position at once.
+    bool canStatementsWaitForPosition() const;
     void runMutationsTask();
     /// Removes them for all replicas, whether they are done or not. Returns false if one of them is gone already.
     bool forgetMutations(const Strings & ids, const CheckCancelled & check_cancelled);
