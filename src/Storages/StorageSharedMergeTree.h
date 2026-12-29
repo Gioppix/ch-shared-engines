@@ -567,6 +567,13 @@ private:
     std::unique_ptr<MergeTreeSettings> getDefaultSettings() const override;
     CursorPromotersMap buildPromoters() override;
 
+    /// The ones of `MergeTreeData` add up the open parts. Here not all parts are open, and right after the start none is.
+    void checkTableSizeBelowDropLimit(ContextPtr query_context) const override;
+    void checkPartitionCanBeDropped(const ASTPtr & partition, ContextPtr query_context) override;
+    void checkPartCanBeDropped(const String & part_name, ContextPtr query_context) override;
+    /// Throws if this replica has not read the parts of the table since it was loaded.
+    void checkHasReadParts() const;
+
     void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
