@@ -1,0 +1,13 @@
+-- a round loses its lease after it has released the last reference
+1
+1
+0
+-- a replica releases it and leaves, and the other one has seen the reference before
+1
+1
+0
+-- a replica joins and cannot read the newest entry, and the one that uses its parts is lost
+0
+2	2
+1	1
+1	2
