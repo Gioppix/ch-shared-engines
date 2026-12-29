@@ -20,6 +20,7 @@ trap '
 # ATTACH PART needs a confirmation. It brings the deduplication tokens of the insert with it, and is refused if the table has one of them.
 
 confirmed="SETTINGS allow_attach_unconfirmed_parts = 1"
+not_deduplicated="SETTINGS deduplicate_insert = 'disable'"
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 
@@ -116,14 +117,16 @@ for kind in packed full; do
     insert found repeated "3, 300"
     show_rows
 
-    echo "-- without deduplication"
-    sql "$(attach 1 0) SETTINGS deduplicate_insert = 'disable'"
+    echo "-- without deduplication, which can be off in a profile, the confirmation is needed, too"
+    get_error "$(attach 1 0) $not_deduplicated"
+    get_error "$(attach 4 0) $not_deduplicated"
+    sql "$(attach 1 0) $confirmed, deduplicate_insert = 'disable'"
     show_rows
 
     echo "-- only one of the two clients has repeated its insert before the ATTACH"
     insert_together found 700
     sql "$(attach 7 0) $confirmed" | grep -oE "knows [0-9]+ of its [0-9]+ deduplication tokens|so do not drop it" | sort -u
-    sql "$(attach 7 0) SETTINGS deduplicate_insert = 'disable'"
+    sql "$(attach 7 0) $confirmed, deduplicate_insert = 'disable'"
     insert_together found 701
     show_rows
 
@@ -138,7 +141,7 @@ for kind in packed full; do
     done
     get_error "$(attach 6 0)"
     get_error "$(attach 4 0) $confirmed"
-    sql "$(attach 4 0) SETTINGS deduplicate_insert = 'disable'"
+    sql "$(attach 4 0) $confirmed, deduplicate_insert = 'disable'"
     show_rows
     sql "SELECT partition_id, count() FROM system.detached_parts WHERE database = currentDatabase() AND table = 'found_$kind' GROUP BY ALL"
 done

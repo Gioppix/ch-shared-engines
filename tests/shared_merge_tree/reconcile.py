@@ -1284,9 +1284,14 @@ class Audit:
             return kind, part.name, sorted(deps.items()), content
 
         expected = []
+        statuses = {}
         for uid, (kind, part) in lost.items():
             own = {uid: (inc, part.count, part.size)} if part.count else {}
-            expected.append(describe(kind, part, part.deps | own))
+            deps = part.deps | own
+            expected.append(describe(kind, part, deps))
+            if "unconfirmed" in part.metadata:
+                # Its objects belong to one owner, see read_part.
+                statuses[next(iter(deps))] = part.metadata["unconfirmed"][0]
         found = []
         newest = defaultdict(lambda: -1)
         for _, part in lost.values():
@@ -1304,6 +1309,10 @@ class Audit:
                 continue
             if uid[33] != "c" or part.count:
                 self.errors.append(f"{uid} in the first state of {successor} is no clone")
+            if "unconfirmed" in part.metadata:
+                status, before = part.metadata["unconfirmed"][0], statuses.get(next(iter(part.deps), None))
+                if status not in ("duplicate", before):
+                    self.errors.append(f"unconfirmed {part.name} was {before} in {inc}, but is {status} in the first state of {successor}")
             found.append(describe(kind, part, part.deps))
         for missing in sorted(part for part in expected if part not in found):
             self.errors.append(f"{missing[1]} was in {missing[0]} of {inc}, but the first state of {successor} does not have it")
