@@ -245,6 +245,7 @@ class ZooKeeperMetadataTransaction
     bool is_initial_query;
     String task_path;
     String active_node_path;
+    String executed_table_path;
     std::optional<ReplicatedDatabaseEntry> entry_of_definition;
     Coordination::Requests ops;
     /// The operations at these paths report the query to others, see `moveOpsBeforeReportTo`.
@@ -290,10 +291,12 @@ public:
     /// As long as this ephemeral node exists, no other replica executes the task. Empty if there is no task.
     String getActiveNodePath() const { return active_node_path; }
 
-    /// As soon as this node exists, no replica of the shard executes the task any more.
-    String getExecutedNodePath(const String & shard) const { return zkutil::joinZooKeeperPath(task_path, "shards", shard, "executed"); }
-    /// For a query that is executed once for several shards. If another shard is faster, the commit fails, and the task is found executed.
-    void markAsExecutedInShard(const String & shard);
+    /// Each shard executes the query. For an engine whose table can be the same in several shards, this adds a node for the table to the task, which
+    /// is created together with the change. If another shard is faster, the commit fails. A second call for the same table does nothing.
+    void markAsExecutedInTable(const String & table);
+    static String getExecutedTablePath(const String & task_path, const String & table) { return zkutil::joinZooKeeperPath(task_path, "executed_tables", table); }
+    /// Empty before `markAsExecutedInTable`.
+    const String & getExecutedTablePath() const { return executed_table_path; }
 
     ZooKeeperPtr getZooKeeper() const { return current_zookeeper; }
 

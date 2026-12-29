@@ -158,21 +158,28 @@ one_shard_db="${CLICKHOUSE_DATABASE}_one_shard"
 sql "CREATE DATABASE $one_shard_db ENGINE = Replicated('$one_shard_path', 's1', 'r1')"
 sql "CREATE TABLE outside (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/outside', '1')
     ORDER BY k SETTINGS storage_policy = 's3_cache'"
-sql "INSERT INTO outside VALUES (1, 10)"
-# With several shards, each of them would execute the statement in the same table.
+# With several shards, each of them executes the statement in the same table. So the commit creates a node for the table in the entry.
+i=0
 for name in "$db" "$one_shard_db"; do
+    ((++i))
+    path=$([[ $i == 1 ]] && echo "$db_path" || echo "$one_shard_path")
     sql "CREATE TABLE $name.outside ENGINE = Alias('$CLICKHOUSE_DATABASE', 'outside')"
-    for command in "MODIFY COMMENT 'of the table'" "ADD COLUMN c UInt64 DEFAULT v" "UPDATE v = v + 1 WHERE 1"; do
-        echo "$command $(sql "ALTER TABLE $name.outside $command" --mutations_sync 1 | grep -o -m1 'SUPPORT_IS_DISABLED\|LOGICAL_ERROR')"
+    sql "INSERT INTO outside (k, v) VALUES (1, 10)"
+    sql "ALTER TABLE $name.outside MODIFY COMMENT 'through the database $i'"
+    for statement in "ALTER TABLE $name.outside ADD COLUMN c$i UInt64 DEFAULT $i" "ALTER TABLE $name.outside UPDATE v = v + 1 WHERE 1" \
+        "TRUNCATE TABLE $name.outside"; do
+        sql "SELECT * FROM outside"
+        sql "$statement" --mutations_sync 1
+        entry=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
+        sql "WITH (SELECT czxid FROM system.zookeeper WHERE path = '$path/log/$entry/shards/s1' AND name = 'executed') AS commit
+            SELECT 'tables that contain it', countIf(czxid = commit) FROM system.zookeeper WHERE path = '$path/log/$entry/executed_tables'"
     done
-    sql "SELECT * FROM outside"
-    echo "TRUNCATE $(sql "TRUNCATE TABLE $name.outside" | grep -o -m1 'SUPPORT_IS_DISABLED\|LOGICAL_ERROR')"
     sql "SELECT count() FROM outside"
+    sql "SELECT comment FROM system.tables WHERE database = currentDatabase() AND name = 'outside'"
 done
 # Under the same name, the database has the definition of the alias. It must not get the one of the table.
 sql "SELECT path = '$one_shard_path/metadata', extract(value, 'ENGINE = (\\w+)') FROM system.zookeeper
     WHERE path IN ('$one_shard_path/metadata', '$db_path/metadata') AND name = 'outside' ORDER BY ALL"
-sql "SELECT comment FROM system.tables WHERE database = currentDatabase() AND name = 'outside'"
 sql "INSERT INTO outside (k, v) VALUES (2, 20)"
 sql "ALTER TABLE outside MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "DROP DATABASE $one_shard_db SYNC"
