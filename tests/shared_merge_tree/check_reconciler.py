@@ -2960,6 +2960,26 @@ class AuditTest(unittest.TestCase):
                 self.nodes["/t/parts/p_3_3_0"] = self.nodes.pop(f"/t/detached/{uid}")
                 with self.assertRaisesRegex(ValueError, "unconfirmed part /t/parts/p_3_3_0"):
                     self.audit_recovered()
+
+            # Another server has recovered the table too, and was slower.
+            slower = "e" * 32
+            for epoch, kind, order, is_expected in (
+                (slower, "c", {"closed": 1, "published": 2}, True),
+                # A server that had joined the table has died while it detached a part.
+                (slower, "c", {"closed": 2, "published": 1}, False),
+                # No recovery writes such an object.
+                (slower, "i", {"closed": 1, "published": 2}, False),
+                # The one whose state counts has copied something that is not in this state.
+                (WRITER, "c", {"closed": 1, "published": 2}, False),
+            ):
+                left = f"00/{NEXT}/{epoch}/{kind}7/0"
+                closed = f"/t/closed_epochs/{epoch}"
+                ids = {"/t/deduplication_hashes/p_7": 0, closed: order["closed"], f"/t/table-{NEXT}": order["published"]}
+                with self.subTest(epoch=epoch, kind=kind, order=order), patch.dict(self.nodes, {closed: "created: 5\n"}):
+                    with patch.dict(self.objects, {left: self.objects[BLOB]}):
+                        status, found = self.audit(creation_ids=ids)
+                    self.assertEqual((status, f"orphan {left}" in found), (0, False) if is_expected else (1, True), found)
+                    self.assertEqual(f"pending copy of a slower recovery {left}" in self.output.getvalue(), is_expected)
         old = part.replace("p_3_3_0", "p_1_1_0")
         with patch.dict(self.objects, add(old, "p_1_1_0")), patch.dict(self.nodes, {f"/t/detached/{uid}": old}):
             self.assertIn(f"unconfirmed p_1_1_0 is in detached of the first state of {NEXT}", self.audit_recovered()[1])
