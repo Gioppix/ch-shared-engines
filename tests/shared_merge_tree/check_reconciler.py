@@ -2870,6 +2870,7 @@ class AuditTest(unittest.TestCase):
         lost, first = self.recover()
         self.assertEqual(self.audit_recovered(), (0, ""))
         self.assertNotIn("not compared", self.output.getvalue())
+        self.assertNotIn("sign of life", self.output.getvalue())
         segment = first.replace("first-", "segment-") + "-0"
         clone = f"{WRITER}-c0"
 
@@ -3303,7 +3304,13 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
         for path in (start, end):
             self.assertIn(f"permanent {path}", self.output.getvalue())
+        alive = f"recovery_cross/{EPOCH}/alive"
+        with patch.dict(self.objects, {alive: b""}):
+            self.assertEqual(self.audit(), (0, ""))
+            self.assertIn(f"sign of life {alive}", self.output.getvalue())
         for changes in (
+            {alive: b"x"},
+            {f"recovery_cross/{'9' * 32}/alive": b""},
             {start: None},
             {end: None},
             {end: encode(f"decision: successor\nroot id: {EPOCH}\nsuccessor: {'9' * 32}\n")},
