@@ -77,7 +77,6 @@ namespace DB
     ONCE(smt_commit_alter_zk_fail_before_op) \
     ONCE(smt_commit_merge_mutate_zk_fail_after_op) \
     ONCE(smt_commit_merge_mutate_zk_fail_before_op) \
-    ONCE(smt_commit_mutation_zk_fail_after_op) \
     ONCE(smt_commit_partition_zk_fail_after_op) \
     ONCE(smt_commit_partition_zk_fail_before_op) \
     ONCE(smt_commit_write_zk_fail_after_op) \

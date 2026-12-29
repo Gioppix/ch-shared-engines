@@ -57,7 +57,6 @@ namespace FailPoints
     extern const char smt_commit_alter_zk_fail_before_op[];
     extern const char smt_commit_merge_mutate_zk_fail_after_op[];
     extern const char smt_commit_partition_zk_fail_before_op[];
-    extern const char smt_commit_mutation_zk_fail_after_op[];
     extern const char smt_commit_partition_zk_fail_after_op[];
 }
 
@@ -2549,10 +2548,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         else if (kind == Kind::Drop || kind == Kind::Replace)
             fiu_do_on(FailPoints::smt_commit_partition_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
         else if (kind == Kind::Mutation || entry.type == "alter")
-        {
-            fiu_do_on(FailPoints::smt_commit_mutation_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
             fiu_do_on(FailPoints::smt_commit_alter_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
-        }
 
         if (code != Error::ZOK)
         {

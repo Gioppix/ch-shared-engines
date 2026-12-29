@@ -15,7 +15,9 @@ namespace DB
   *
   * Not in a `Replicated` database: there the commit finishes the entry of the database too, so its worker may repeat the statement, and has to.
   *
-  * Not covered: a server that dies between the commit and the report to `DDLWorker`. Another replica executes the statement again then.
+  * Not covered: a server that dies between the commit and the report to `DDLWorker`. Another replica executes the statement again then. And an
+  * `ALTER` with several kinds of commands, such as `UPDATE` and `DROP PARTITION`, if the interpreter refuses a later one after the first was
+  * committed: this error does not come from the table.
   */
 class SharedMergeTreeOnClusterStatement
 {

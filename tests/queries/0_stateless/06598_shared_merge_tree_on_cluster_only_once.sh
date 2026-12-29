@@ -27,7 +27,7 @@ function get_error()
 
 function disable_failpoints()
 {
-    for name in smt_on_cluster_fail_after_commit smt_commit_mutation_zk_fail_after_op; do
+    for name in smt_on_cluster_fail_after_commit smt_commit_alter_zk_fail_after_op; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -87,9 +87,9 @@ sql "SELECT v FROM killed"
 
 echo "-- Keeper does not answer to the commit of the mutation"
 create reply
-sql "SYSTEM ENABLE FAILPOINT smt_commit_mutation_zk_fail_after_op"
+sql "SYSTEM ENABLE FAILPOINT smt_commit_alter_zk_fail_after_op"
 sql "ALTER TABLE reply $on_cluster UPDATE v = v + 1 WHERE 1 FORMAT Null"
-sql "SYSTEM DISABLE FAILPOINT smt_commit_mutation_zk_fail_after_op"
+sql "SYSTEM DISABLE FAILPOINT smt_commit_alter_zk_fail_after_op"
 count_mutations reply
 sql "SELECT v FROM reply"
 

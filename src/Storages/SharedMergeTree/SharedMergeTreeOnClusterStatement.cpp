@@ -79,7 +79,7 @@ void SharedMergeTreeOnClusterStatement::run(const ContextPtr & query_context, co
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
         throw Exception(ErrorCodes::ABORTED, "{}: {}",
             state.has_committed
-                ? "The statement has changed the table before this error, completely or in part, so it is not executed again. Do not repeat it"
+                ? "The statement has changed the table before this error, completely or in part, so it is not executed again. Look at the table before you repeat it"
                 : "It is not known whether the statement has changed the table before this error, so it is not executed again. Look at the table first",
             getCurrentExceptionMessage(/*with_stacktrace=*/ false));
     }
