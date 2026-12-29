@@ -84,3 +84,25 @@ for window in before_block_number after_block_number before_commit; do
         echo "$window $state: $outcome $before $(sql "SELECT sum(b) FROM t${number}_2; SYSTEM STOP MERGES t${number}_1; SYSTEM STOP MERGES t${number}_2")"
     done
 done
+
+# The `ALTER` drops another column. The UPDATE begins again with the new structure, and the client notices nothing.
+for window in before_block_number after_block_number; do
+    number=$((number + 1))
+    create=""
+    for replica in 1 2; do
+        create+="CREATE TABLE t${number}_$replica (k UInt64, a UInt64, c UInt64)
+            ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t$number', '$replica') ORDER BY k
+            SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1,
+                shared_merge_tree_disable_merges_and_mutations_assignment = 1;"
+    done
+    sql "$create
+        INSERT INTO t${number}_1 SELECT number, 1, 1 FROM numbers(10);
+        SYSTEM ENABLE FAILPOINT smt_update_pause_$window"
+    sql "UPDATE t${number}_1 SET a = 100 WHERE k < 5" 2>&1 &
+    update=$!
+    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_update_pause_$window PAUSE" || echo "timeout: update"
+    sql "ALTER TABLE t${number}_2 DROP COLUMN c SETTINGS alter_sync = 0, mutations_sync = 0;
+        SYSTEM DISABLE FAILPOINT smt_update_pause_$window"
+    wait "$update" || echo "the update has failed"
+    echo "$window, another column: $(sql "SYSTEM SYNC REPLICA t${number}_2; SELECT sum(a) FROM t${number}_2")"
+done

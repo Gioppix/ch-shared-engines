@@ -246,18 +246,9 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
 
     /// All earlier updates of these columns are committed, because this one has the lock. So their patches are read.
     updater->waitForHead(joined, check_cancelled);
-    /// The mutation of an `ALTER` can have a lower number than the update, although it was committed later. Readers would take the patch for
-    /// newer than a `RENAME COLUMN` that it does not know. An `ALTER` that comes after this look is found by the commit, which checks the
-    /// version of the structure.
+    /// And all mutations with a lower number are known now, except those of an `ALTER` that is committed later. The commit refuses the patch then.
     const auto snapshot = updater->getSnapshot(NameSet(partitions.begin(), partitions.end()));
     const auto & mutations = snapshot.mutations;
-    if (mutations->getAltered() != view.mutations.altered.value_or(0))
-    {
-        LOG_DEBUG(log, "The table was altered while the update {} got its block numbers, trying again", holder.id);
-        return {};
-    }
-
-    /// All mutations with a lower number are known now.
     for (const auto & [partition_id, block_number] : *block_numbers)
     {
         const auto in_partition = mutations->getByPartition().find(partition_id);
@@ -296,6 +287,8 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     discardSharedStorageSnapshot(update_context);
 
     auto [pipeline, patch_metadata] = updateLightweightImpl(commands, update_context);
+    /// The mutation of an `ALTER` can have a lower number than the update, although it was committed later. Readers would take the patch for
+    /// newer than a `RENAME COLUMN` that it does not know. The commit checks the version of the structure, so this only saves the client an error.
     if (patch_metadata.metadata->getMetadataVersion() != holder.metadata_snapshot->getMetadataVersion())
     {
         LOG_DEBUG(log, "The table was altered before the update {} has read it, trying again", holder.id);
