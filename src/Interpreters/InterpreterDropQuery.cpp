@@ -1348,6 +1348,31 @@ static bool isSharedMergeTree(const StorageID & table_id, ContextPtr context)
     return isTableWithEngine(create) && is_shared(create.storage->engine->name);
 }
 
+/// For `DROP`, which must not fail because nobody can read the definition. Then only a table in the catalog is dropped.
+static bool isSharedMergeTreeToDrop(const StorageID & table_id, ContextPtr context)
+{
+    try
+    {
+        return isSharedMergeTree(table_id, context);
+    }
+    catch (...)
+    {
+        tryLogCurrentException(getLogger("InterpreterDropQuery"), "The table is only dropped if it is in the catalog", LogsLevel::warning);
+        return false;
+    }
+}
+
+StoragePtr InterpreterDropQuery::tryGetOwnedTableToDrop(const StorageID & table_id, ContextPtr current_context)
+{
+    auto & catalog = DatabaseCatalog::instance();
+    if (auto table = catalog.tryGetTable(table_id, current_context))
+        return table;
+    if (!isSharedMergeTreeToDrop(table_id, current_context))
+        return nullptr;
+    const auto ddl_guard = catalog.getDDLGuard(table_id.database_name, table_id.table_name, nullptr);
+    return catalog.tryGetTable(table_id, current_context);
+}
+
 void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr current_context,
                                             const StorageID & target_table_id, bool sync, bool ignore_sync_setting, bool need_ddl_guard,
                                             bool propagate_metadata_transaction)
@@ -1375,21 +1400,8 @@ void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr 
     /// `TRUNCATE` would be confirmed with all rows still there, and a `DROP` would leave the table behind. If the table does not come back,
     /// `TRUNCATE` throws. `DROP` does not, because one must be able to drop a view without its table.
     const bool is_drop = kind == ASTDropQuery::Kind::Drop;
-    auto is_shared_merge_tree = [&]
-    {
-        try
-        {
-            return isSharedMergeTree(target_table_id, current_context);
-        }
-        catch (...)
-        {
-            if (!is_drop)
-                throw;
-            tryLogCurrentException(getLogger("InterpreterDropQuery"), "The table is only dropped if it is in the catalog", LogsLevel::warning);
-            return false;
-        }
-    };
-    const bool is_shared = (is_drop || kind == ASTDropQuery::Kind::Truncate) && is_shared_merge_tree();
+    const bool is_shared = is_drop ? isSharedMergeTreeToDrop(target_table_id, current_context)
+                                   : kind == ASTDropQuery::Kind::Truncate && isSharedMergeTree(target_table_id, current_context);
     if (is_shared || catalog.tryGetTable(target_table_id, current_context))
     {
         /// We create and execute `drop` query for internal table.
@@ -1431,10 +1443,10 @@ void InterpreterDropQuery::executeDropQuery(ASTDropQuery::Kind kind, ContextPtr 
         InterpreterDropQuery drop_interpreter(ast_drop_query, drop_context);
         drop_interpreter.execute();
 
-        if (is_drop && is_shared && is_shared_merge_tree())
+        if (is_drop && is_shared && isSharedMergeTreeToDrop(target_table_id, current_context))
             LOG_WARNING(getLogger("InterpreterDropQuery"),
                 "The table {} was not dropped together with the table or view it belongs to, because it is detached or its restart has failed. "
-                "If nobody needs its data, attach it and drop it", target_table_id.getNameForLogs());
+                "Its data stays until somebody attaches and drops it", target_table_id.getNameForLogs());
     }
 }
 

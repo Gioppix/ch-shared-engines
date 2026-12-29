@@ -16,3 +16,7 @@ was not dropped together
 0
 -- DROP SYNC during a restart
 0
+-- CREATE OR REPLACE during a restart checks the size of the inner table that it would drop
+(TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT)
+1
+10

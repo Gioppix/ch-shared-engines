@@ -40,11 +40,12 @@ function create_and_restart()
     while kill -0 "$restart" 2> /dev/null && [[ $(count_inner) == 1 ]]; do sleep 0.1; done
 }
 
-# Runs the statement while the inner table is not in the catalog, and lets the restart succeed when the statement has started.
+# Runs the statement, with the settings of the second argument, while the inner table is not in the catalog. Lets the restart succeed when
+# the statement has started.
 function run_during_restart()
 {
     local query_id="${CLICKHOUSE_TEST_UNIQUE_NAME}_$RANDOM"
-    $CLICKHOUSE_CURL -sS "$CLICKHOUSE_URL&query_id=$query_id" -d "$1" &
+    $CLICKHOUSE_CURL -sS "$CLICKHOUSE_URL&query_id=$query_id$2" -d "$1" | grep -oE "\([A-Z_]+\)" | tail -n 1 &
     local query=$!
     while kill -0 "$query" 2> /dev/null && [[ $(http "SELECT count() FROM system.processes WHERE query_id = '$query_id'") == 0 ]]; do
         sleep 0.1
@@ -92,3 +93,10 @@ echo "-- DROP SYNC during a restart"
 create_and_restart y
 run_during_restart "DROP TABLE y SYNC"
 count_inner
+
+echo "-- CREATE OR REPLACE during a restart checks the size of the inner table that it would drop"
+create_and_restart z
+run_during_restart "CREATE OR REPLACE MATERIALIZED VIEW z ENGINE = SharedMergeTree ORDER BY n SETTINGS storage_policy = 's3_cache'
+    AS SELECT n FROM source" "&max_table_size_to_drop=1"
+count_inner
+sql "SELECT count() FROM z"
