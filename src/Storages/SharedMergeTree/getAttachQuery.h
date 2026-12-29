@@ -19,8 +19,8 @@ String getDefinition(const ASTCreateQuery & query);
 
 /// The statement with which an operator can attach the table if all its definitions are lost, see "The definition after a total loss" in
 /// `RECOVERY.md`. What all replicas share is from `metadata` and `columns` of the state, the rest is from `definition`. It is a proposal:
-/// secrets are hidden, and the settings and the name can be older than the last `ALTER TABLE ... MODIFY SETTING` and `RENAME`. Empty if
-/// the state has no `definition`.
+/// the settings and the name can be older than the last `ALTER TABLE ... MODIFY SETTING` and `RENAME`. Secrets in `definition` are always
+/// hidden, the others as in `SHOW CREATE TABLE`, by the rights of the user of `context`. Empty if the state has no `definition`.
 String getAttachQuery(const TableState & state, ContextPtr context);
 
 }

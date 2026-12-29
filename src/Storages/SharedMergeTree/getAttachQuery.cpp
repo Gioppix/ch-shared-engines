@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/getAttachQuery.h>
 
 #include <Databases/DatabasesCommon.h>
+#include <Interpreters/formatWithPossiblyHidingSecrets.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
@@ -80,7 +81,8 @@ String getAttachQuery(const TableState & state, ContextPtr context)
     applyMetadataChangesToCreateQuery(query, metadata, context, /*validate_new_create_query=*/ false);
     create.attach = true;
     create.if_not_exists = false;
-    return query->formatWithSecretsMultiLine();
+    /// The state has the secrets in expressions, for example the key of `encrypt` in a `DEFAULT`, in clear text.
+    return format({context, *query, /*max_length=*/ 0, /*one_line=*/ false});
 }
 
 }

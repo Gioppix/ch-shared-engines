@@ -40,10 +40,13 @@ echo "-- the tables with recovery"
 show
 
 echo "-- the statement has the present structure, although the state has the definition from the beginning"
-sql "ALTER TABLE t ADD COLUMN s String, MODIFY ORDER BY (k, s), ADD INDEX j s TYPE bloom_filter, DROP INDEX i,
+sql "ALTER TABLE t ADD COLUMN s String, ADD COLUMN e String DEFAULT encrypt('aes-128-ecb', s, 'the_secret_key_1'), MODIFY ORDER BY (k, s), ADD INDEX j s TYPE bloom_filter, DROP INDEX i,
     ADD CONSTRAINT c CHECK k < 1000, ADD PROJECTION q (SELECT p, sum(k) GROUP BY p), MODIFY TTL d + INTERVAL 100 YEAR"
 sql "SELECT attach_query FROM system.shared_merge_tree_recoverable WHERE path = '$path/t' FORMAT TSVRaw" > "$CLICKHOUSE_TMP/attach_$CLICKHOUSE_DATABASE.sql"
 sql "SHOW CREATE TABLE t FORMAT TSVRaw SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1" | sed '1s/^CREATE/ATTACH/' > "$CLICKHOUSE_TMP/create_$CLICKHOUSE_DATABASE.sql"
 diff "$CLICKHOUSE_TMP/create_$CLICKHOUSE_DATABASE.sql" "$CLICKHOUSE_TMP/attach_$CLICKHOUSE_DATABASE.sql" && echo "the same"
 grep -c "PROJECTION q" "$CLICKHOUSE_TMP/attach_$CLICKHOUSE_DATABASE.sql"
+echo "-- it hides the key of the encryption"
+grep -c "'\[HIDDEN\]'" "$CLICKHOUSE_TMP/attach_$CLICKHOUSE_DATABASE.sql"
+grep -c "the_secret_key" "$CLICKHOUSE_TMP/attach_$CLICKHOUSE_DATABASE.sql"
 rm "$CLICKHOUSE_TMP/create_$CLICKHOUSE_DATABASE.sql" "$CLICKHOUSE_TMP/attach_$CLICKHOUSE_DATABASE.sql"
