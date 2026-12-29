@@ -91,6 +91,8 @@ An insert adds one block at level 0 or 1. A lightweight update adds one patch bl
 
 An attach, replacement or move into a table gives each added regular part a single block with no mutation suffix. The audit checks this shape for live clones and removals from the live set. A detach pairs distinct source names with clones in order. A detached part keeps its original name even in retirement, so it may span several blocks or have a mutation suffix.
 
+A detached part with the key `unconfirmed` was made by a recovery from an insert that was not in the recovered state. Only a table with `predecessors` may have one, only below `detached` and in the detached parts of a state, and never in the log. The checker requires a name with one block, above the blocks of all parts that the lost table had in this partition, and either objects of its own or exactly one dependency.
+
 The prefix `patch-` identifies a patch part. In every part record, including removal and retirement summaries, a uid of kind `u` requires this prefix and kind `i` excludes it. A merge or mutation (`m`) may produce either kind of part. A detached part cannot be a patch. Only recovery can give a patch a new uid of kind `c`, and this audit requires recovery to be off.
 
 Each list of closed epochs, cleaned identifiers, features, job inputs, pinned entries, tokens or forgotten mutations must have distinct members in its own record. Void ranges can repeat or overlap. Extension keys must match `x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?` and their fields follow the same escaping rules as known fields.

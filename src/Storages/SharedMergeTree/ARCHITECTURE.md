@@ -301,7 +301,7 @@ A `uid` has one life. `DETACH` and `ATTACH` create a new uid that refers to the 
 
 **`DETACH` and `ATTACH` in detail:**
 
-- A detached record has no blobs of its own. It has the blobs of the old part as they are, also its manifest, and the old uid in `deps`.
+- A detached record has no blobs of its own, except for a part that a recovery has made from an insert that nobody knows to be confirmed (`RECOVERY.md`, "Uncertain inserts"). It has the blobs of the old part as they are, also its manifest, and the old uid in `deps`.
 - `DETACH PARTITION` takes at most 1,000 parts in one transaction, `DROP PARTITION` 10,000, because each detached part needs at least four requests and its whole record is in the entry. Each transaction voids the blocks up to its last part, so a failure in between leaves a state from which the statement can be repeated.
 - `ATTACH` makes one commit for each part, with a block number that looks like the one of an insert: a drop of the partition takes it away, and the attach gets a new one. The part keeps its level, because it was merged by the rules of this table.
 - The block numbers that are stored in the part do not count any more. A packed part says so in its record (`invalidated columns`). A part with full storage gets a new manifest, its only own blob. `deps` then names only the owners whose blobs the new manifest uses, so a part that is attached for the second time does not keep the manifest from the first time.
@@ -1430,6 +1430,7 @@ A part never changes its name, and every rewrite gets a new uid, so the kind als
 | `manifest` | object key, size; instead of `blob`. Format below |
 | `own bytes` | total size of the blobs of this uid |
 | `dep` | repeated: uid, incarnation, `own blobs` and `own bytes` of another owner |
+| `unconfirmed` | optional, only in `detached` of a table with `predecessors`: an insert that was not in the state from which the table was recovered. `open` or `closed`, which is the state that its epoch had there, and the Unix time of its newest object. The uid has the kind `c`, the name has one block, level 0 and no mutation. The part has either blobs of its own and no `dep`, or no blobs of its own and one `dep` (`RECOVERY.md`, "Uncertain inserts"). It is never in the log, and `ATTACH` drops the key |
 
 Required: all except `partition` and `minmax` (both absent without a partition key), `projection` (absent without a projection and for `full`), `blob` and `manifest` (exactly one kind of them), and `dep`.
 

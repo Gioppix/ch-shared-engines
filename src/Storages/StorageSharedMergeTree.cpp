@@ -1357,6 +1357,7 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
     const DataLocation target{storage, getObjectPath(""), reservation.incarnation, reservation.shards};
     const auto inserts = findUncertainInserts(source, lost, check_cancelled);
 
+    /// Without those whose rows were dropped, because the state forgets them together with the rows.
     UnorderedSetWithMemoryTracking<std::string_view> known_tokens;
     for (const auto & token : lost.tokens)
         known_tokens.insert(token.hash);

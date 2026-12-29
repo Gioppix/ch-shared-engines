@@ -59,13 +59,17 @@ for kind in packed projection full; do
     sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
     get_error "$repeated"
     sql "$repeated"
+    dropped="INSERT INTO lost_$kind SETTINGS insert_deduplication_token = 'dropped' VALUES (3, 400, 'e')"
+    sql "$dropped"
     # It returns when the object storage has everything before it.
-    sql "ALTER TABLE lost_$kind MODIFY COMMENT 'a comment'"
+    sql "ALTER TABLE lost_$kind DROP PARTITION 3"
 
     failed="INSERT INTO lost_$kind SETTINGS insert_deduplication_token = 'failed' VALUES (1, 200, 'c')"
     sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
     get_error "$failed"
     sql "INSERT INTO lost_$kind SELECT number % 2 + 1, number + 300, 'd' FROM numbers(10)"
+    # The same token as before, but its rows were dropped. So this is another insert, and nobody else has its rows.
+    sql "$dropped"
 
     sql "ATTACH TABLE found_$kind UUID '$(sql "SELECT generateUUIDv4()")' ($columns)
         ENGINE = SharedMergeTree('zookeeper2:$path/$kind', '1') PARTITION BY p ORDER BY k SETTINGS $settings"
