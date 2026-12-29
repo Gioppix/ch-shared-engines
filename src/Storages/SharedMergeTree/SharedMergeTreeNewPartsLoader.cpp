@@ -6,6 +6,7 @@
 #include <Interpreters/Context.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
+#include <Common/FailPoint.h>
 #include <Common/ProfileEvents.h>
 #include <Common/Stopwatch.h>
 #include <Common/ThreadPool.h>
@@ -24,6 +25,17 @@ namespace ProfileEvents
 
 namespace DB
 {
+
+namespace ErrorCodes
+{
+    extern const int FAULT_INJECTED;
+}
+
+namespace FailPoints
+{
+    extern const char smt_load_new_part_fail[];
+    extern const char smt_load_new_part_pause[];
+}
 
 namespace MergeTreeSetting
 {
@@ -74,16 +86,20 @@ bool SharedMergeTreeNewPartsLoader::shouldLoad(const PartRecord & record) const
     return archive != record.blobs.end() && archive->size <= max_bytes && record.metadata_end < archive->size;
 }
 
-void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & part) noexcept
+void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & part, std::function<void()> on_end) noexcept
 {
+    bool is_full = false;
     {
         std::lock_guard lock(mutex);
-        if (jobs >= max_jobs_of_table)
-        {
-            ProfileEvents::increment(ProfileEvents::SharedMergeTreeNewPartsNotLoaded);
-            return;
-        }
-        ++jobs;
+        is_full = jobs >= max_jobs_of_table;
+        if (!is_full)
+            ++jobs;
+    }
+    if (is_full)
+    {
+        ProfileEvents::increment(ProfileEvents::SharedMergeTreeNewPartsNotLoaded);
+        on_end();
+        return;
     }
 
     auto end_job = [this]
@@ -97,14 +113,17 @@ void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & 
     bool is_scheduled = false;
     try
     {
-        is_scheduled = getSharedMergeTreeCacheHintsThreadPool().get().trySchedule([this, end_job, weak_part = std::weak_ptr(part)]
+        is_scheduled = getSharedMergeTreeCacheHintsThreadPool().get().trySchedule([this, end_job, on_end, weak_part = std::weak_ptr(part)]
         {
             /// The part goes before the job ends, because it uses the table.
-            SCOPE_EXIT({ end_job(); });
+            SCOPE_EXIT({
+                on_end();
+                end_job();
+            });
             setThreadName(ThreadName::MERGETREE_PREWARM_CACHE);
-            /// It can be merged by now.
+            /// It can be merged by now. The state is `Temporary` as long as the table does not have it.
             const auto locked_part = weak_part.lock();
-            if (!locked_part || locked_part->getState() != MergeTreeDataPartState::Active)
+            if (!locked_part || (locked_part->getState() != MergeTreeDataPartState::Active && locked_part->getState() != MergeTreeDataPartState::Temporary))
                 return;
             const auto path = std::filesystem::path(locked_part->getDataPartStorage().getRelativePath()) / DataPartStorageOnDiskPacked::DATA_FILE_NAME;
             load(path, disk->getFileSize(path));
@@ -118,6 +137,7 @@ void SharedMergeTreeNewPartsLoader::schedule(const MergeTreeData::DataPartPtr & 
     if (!is_scheduled)
     {
         ProfileEvents::increment(ProfileEvents::SharedMergeTreeNewPartsNotLoaded);
+        on_end();
         end_job();
     }
 }
@@ -126,6 +146,12 @@ void SharedMergeTreeNewPartsLoader::load(const String & path, size_t size) const
 {
     try
     {
+        FailPointInjection::pauseFailPoint(FailPoints::smt_load_new_part_pause);
+        fiu_do_on(FailPoints::smt_load_new_part_fail,
+        {
+            throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure while a new part is loaded");
+        });
+
         auto settings = storage.getContext()->getReadSettings();
         if (!settings.enable_filesystem_cache)
             return;

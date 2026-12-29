@@ -590,9 +590,6 @@ void StorageSharedMergeTree::shutdown(bool is_drop)
         session->stop();
     if (updater)
         updater->stop();
-    /// Afterwards, because the updater gives it new parts until it stops.
-    if (new_parts_loader)
-        new_parts_loader->wait();
     /// Leaving the table closes the epoch too, and while it is open, nobody can take the name in between.
     if (session)
         session->disconnect(/*close_epoch=*/ !is_drop && updater && !updater->isAnyPartInUse());
@@ -1330,6 +1327,19 @@ bool StorageSharedMergeTree::removeUnusedParts()
     return !getDataPartsStateRange(DataPartState::Outdated).empty();
 }
 
+namespace
+{
+
+/// Only a plain `SELECT` may leave out inserts that are still being loaded, as if it had come a moment earlier. A statement like
+/// `INSERT SELECT` writes down what it has read. A replica that reads for another one has to know the parts that the other one names.
+bool needsAllInserts(const Context & context)
+{
+    const auto query_status = context.getProcessListElementSafe();
+    return !query_status || query_status->getQueryKind() != IAST::QueryKind::Select || context.canUseParallelReplicasOnFollower();
+}
+
+}
+
 std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
 StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
 {
@@ -1344,7 +1354,7 @@ StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) con
     const bool is_sequential = local_context->getSettingsRef()[Setting::select_sequential_consistency];
     /// With the reason, if there is no state to read or if only the newest one is allowed.
     const auto joined = is_sequential || !updater->isReadable() ? session->getJoined() : nullptr;
-    updater->waitForQuery(is_sequential, joined, check_cancelled);
+    updater->waitForQuery(is_sequential, needsAllInserts(*local_context), joined, check_cancelled);
 
     /// After the wait, so that no mutation that the client knows is missing, and before the parts: a mutation that is added later is newer
     /// than this query, but one that is removed later can be needed for the parts.
@@ -1469,7 +1479,10 @@ bool StorageSharedMergeTree::waitForProcessingQueue(UInt64 max_wait_milliseconds
 {
     /// All modes are the same here: there is no queue between the log and the parts, and which replica has written an entry
     /// makes no difference.
-    return updater->waitForHead(session->getJoined(), getCheckCancelled(), max_wait_milliseconds);
+    if (!updater->waitForHead(session->getJoined(), getCheckCancelled(), max_wait_milliseconds))
+        return false;
+    updater->show(updater->getPosition());
+    return true;
 }
 
 PartitionIdToMaxBlock StorageSharedMergeTree::getMaxAddedBlocks() const

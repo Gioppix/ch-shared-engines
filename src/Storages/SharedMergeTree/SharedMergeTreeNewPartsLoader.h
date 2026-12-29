@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 
 
@@ -17,8 +18,9 @@ namespace DB
   * A part that another server has inserted is visible here as soon as its log entry is applied. But its data is only in object storage, so the
   * first query that meets it waits for a request. While somebody inserts all the time, that is nearly every query.
   *
-  * Nothing depends on this class. It holds back neither the log nor the visibility of a part, and if it fails, the query reads the
-  * part itself. A query that comes while a part is being loaded waits for that request in the filesystem cache and sends no other one.
+  * The parts are visible to queries when they are loaded, but at the latest after `shared_merge_tree_max_loading_delay_ms`, see
+  * `SharedMergeTreePartsUpdater::DelayedInsert`. If this class fails, the query reads the part itself. A query that comes while a part is
+  * being loaded waits for that request in the filesystem cache and sends no other one.
   *
   * One request for each new part costs money, so only the parts of tables are loaded that somebody queries on this server.
   */
@@ -34,7 +36,8 @@ public:
     bool shouldLoad(const SharedMergeTree::PartRecord & record) const;
 
     /// Loads the archive of an open part. Returns at once. If too many parts of the table are waiting already, the part is left out.
-    void schedule(const MergeTreeData::DataPartPtr & part) noexcept;
+    /// `on_end` runs in any case, here or in another thread: when the part is loaded, when that has failed, and when it is left out.
+    void schedule(const MergeTreeData::DataPartPtr & part, std::function<void()> on_end) noexcept;
 
     /// The same in this thread, for a part that is not open yet. `path` is on the disk of the table.
     void load(const String & path, size_t size) const noexcept;
