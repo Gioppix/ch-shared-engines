@@ -148,7 +148,7 @@ protected:
     void updateMaxDDLEntryID(const String & entry_name);
 
     /// Check that query should be executed on leader replica only
-    static bool taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage);
+    static bool taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage, const ContextPtr & context);
     /// Whether that depends on the table at all.
     static bool canBeExecutedOnLeader(const ASTPtr & ast_ddl);
 
