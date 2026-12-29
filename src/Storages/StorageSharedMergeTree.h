@@ -172,6 +172,8 @@ public:
         const Settings & settings,
         ContextPtr query_context) const override;
 
+    Pipe alterPartition(const StorageMetadataPtr & metadata_snapshot, const PartitionCommands & commands, ContextPtr query_context) override;
+
     void mutate(const MutationCommands & commands, ContextPtr query_context) override;
     std::expected<void, PreformattedMessage> supportsLightweightUpdate() const override;
     QueryPipeline updateLightweight(const MutationCommands & commands, ContextPtr query_context) override;
@@ -347,6 +349,7 @@ private:
     Int64 commitMutation(
         ReplicatedMergeTreeMutationEntry & mutation, const Schema * schema, std::optional<Int32> only_version, const WaitForMutations & wait_for_mutations,
         const ContextPtr & query_context, const CheckCancelled & check_cancelled);
+    void mutateOnce(const MutationCommands & commands, const ContextPtr & query_context);
     /// For `mutations_sync`. Throws if the mutation was killed, or if a part of it has failed on this server.
     void waitForDoneMutation(const String & id, UInt64 mutations_sync, const CheckCancelled & check_cancelled);
     /// Throws if an earlier mutation fails for a part that this one has to change too. This one never gets its turn there, so it has no error

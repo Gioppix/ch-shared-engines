@@ -23,6 +23,7 @@
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier_fwd.h>
 #include <Parsers/ASTPartition.h>
+#include <QueryPipeline/Pipe.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskBase.h>
 #include <Storages/MergeTree/DataPartStorageOnDiskPacked.h>
 #include <Storages/MergeTree/MergeTreeIndices.h>
@@ -31,6 +32,7 @@
 #include <Storages/MutationCommands.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeOnClusterStatement.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
@@ -838,7 +840,15 @@ void StorageSharedMergeTree::truncate(const ASTPtr &, const StorageMetadataPtr &
 {
     /// The other replicas do not have it anyway.
     table_lock.release();
-    dropPartitions({}, /*detach=*/ false, query_context);
+    SharedMergeTreeOnClusterStatement::run(query_context, [&] { dropPartitions({}, /*detach=*/ false, query_context); });
+}
+
+Pipe StorageSharedMergeTree::alterPartition(
+    const StorageMetadataPtr & metadata_snapshot, const PartitionCommands & commands, ContextPtr query_context)
+{
+    Pipe res;
+    SharedMergeTreeOnClusterStatement::run(query_context, [&] { res = MergeTreeData::alterPartition(metadata_snapshot, commands, query_context); });
+    return res;
 }
 
 void StorageSharedMergeTree::dropPart(const String & part_name, bool detach, ContextPtr query_context)

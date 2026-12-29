@@ -75,6 +75,7 @@ namespace DB
     REGULAR(rocksdb_rename_fail_reopen) \
     ONCE(smt_commit_merge_mutate_zk_fail_after_op) \
     ONCE(smt_commit_merge_mutate_zk_fail_before_op) \
+    ONCE(smt_commit_mutation_zk_fail_after_op) \
     ONCE(smt_commit_partition_zk_fail_after_op) \
     ONCE(smt_commit_partition_zk_fail_before_op) \
     ONCE(smt_commit_write_zk_fail_after_op) \
@@ -108,6 +109,7 @@ namespace DB
     REGULAR(smt_keep_unknown_outcome) \
     REGULAR(smt_log_limit_for_small_files_is_three) \
     REGULAR(smt_insert_memory_limit_after_commit) \
+    REGULAR(smt_on_cluster_fail_after_commit) \
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_session_pause_before_joined) \
     REGULAR(smt_updater_fail_at_request) \

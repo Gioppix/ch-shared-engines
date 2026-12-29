@@ -81,7 +81,7 @@ The statements work as for [other engines](/reference/statements/alter/partition
 
 `ALTER TABLE` changes the table on all replicas. If existing parts have to be rewritten, for example for `MODIFY COLUMN` with another type, a mutation does that in the background, see `system.mutations`. Queries see the new structure at once.
 
-The mutations of a partition run one after the other. If one fails, the later ones wait behind it. A statement that waits for its mutation (`mutations_sync`, `alter_sync`) then ends with `UNFINISHED` and the error of the earlier one. Its own mutation is accepted nevertheless, so do not repeat the statement: it goes on when the earlier one is done, or after `KILL MUTATION`. The column `latest_fail_reason` of `system.mutations` is only filled on the server that has tried the mutation, so read it from all servers with `clusterAllReplicas`.
+The mutations of a partition run one after the other. If one fails, the later ones wait behind it. A statement that waits for its mutation (`mutations_sync`, `alter_sync`) then ends with `UNFINISHED` and the error of the earlier one. Its own mutation is accepted nevertheless, so do not repeat the statement: it goes on when the earlier one is done, or after `KILL MUTATION`. With `ON CLUSTER`, the code of such an error is `ABORTED`, and the statement is executed only once. The column `latest_fail_reason` of `system.mutations` is only filled on the server that has tried the mutation, so read it from all servers with `clusterAllReplicas`.
 
 ### What an ALTER waits for {#what-an-alter-waits-for}
 

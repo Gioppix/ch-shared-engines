@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeOnClusterStatement.h>
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -54,6 +55,7 @@ namespace FailPoints
     extern const char smt_commit_merge_mutate_zk_fail_before_op[];
     extern const char smt_commit_merge_mutate_zk_fail_after_op[];
     extern const char smt_commit_partition_zk_fail_before_op[];
+    extern const char smt_commit_mutation_zk_fail_after_op[];
     extern const char smt_commit_partition_zk_fail_after_op[];
 }
 
@@ -2521,6 +2523,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     }
     Responses responses;
     state = State::Unknown;
+    SharedMergeTreeOnClusterStatement::setSent();
     try
     {
         if (kind == Kind::Block || kind == Kind::Update)
@@ -2538,11 +2541,14 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
             fiu_do_on(FailPoints::smt_commit_merge_mutate_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
         else if (kind == Kind::Drop || kind == Kind::Replace)
             fiu_do_on(FailPoints::smt_commit_partition_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
+        else if (kind == Kind::Mutation)
+            fiu_do_on(FailPoints::smt_commit_mutation_zk_fail_after_op, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
 
         if (code != Error::ZOK)
         {
             /// `tryMulti` returns only definite user errors. The multi rolled back.
             state = State::Rejected;
+            SharedMergeTreeOnClusterStatement::setNotCommitted();
             floor.pin.reset();
             const auto index = zkutil::getFailedOpIndex(code, responses);
             const bool is_in_source = index < layout.epoch;
@@ -2563,6 +2569,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         };
         const Committed result{get_sequence(layout.log), source ? std::optional(get_sequence(source_layout.log)) : std::nullopt};
         state = State::Committed;
+        SharedMergeTreeOnClusterStatement::setCommitted();
         floor.pin.reset();
         if (source)
         {
@@ -2583,7 +2590,13 @@ std::optional<Int64> SharedMergeTreeKeeper::Commit::resolve(zkutil::ZooKeeper & 
 {
     const bool is_source_unknown = source && source->state == State::Unknown;
     if (state == State::Unknown)
+    {
         resolved_sequence = resolveOwn(live_session);
+        if (resolved_sequence)
+            SharedMergeTreeOnClusterStatement::setCommitted();
+        else
+            SharedMergeTreeOnClusterStatement::setNotCommitted();
+    }
     else if (!is_source_unknown)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "An unresolved SharedMergeTree commit is required");
     if (!is_source_unknown)
