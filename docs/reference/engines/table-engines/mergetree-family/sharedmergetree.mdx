@@ -32,13 +32,13 @@ SETTINGS storage_policy = 's3';
 - The table needs a disk that is backed by object storage. All replicas have to use the same bucket and prefix.
 - The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
 - The database has to be `Atomic` or `Replicated`.
-- **All replicas of a table have to be in one shard of the cluster that you name in `ON CLUSTER`.** Each shard of this cluster executes a statement such as `TRUNCATE`, `UPDATE` or `DELETE` once. With the replicas in two shards, `UPDATE v = v + 1 ON CLUSTER` adds twice, and a server that was down executes an old `TRUNCATE` when it comes back, and removes rows that were inserted since. For groups of servers with different tasks, define several clusters, but keep these replicas in one shard in each of them.
-- **Do not use `CREATE TABLE ... AS SELECT`, `CREATE OR REPLACE TABLE ... AS SELECT` or `CREATE MATERIALIZED VIEW ... POPULATE` with `ON CLUSTER`.** Each server inserts the rows into the same table, so they are there several times. Create the empty table with `ON CLUSTER`, and run `INSERT INTO ... SELECT` on one server, or on each server if each one reads rows of its own.
 - If the rows cannot be loaded again, create the table with `shared_merge_tree_recovery_period_seconds = 30`. Only such a table can be recovered if ClickHouse Keeper loses its data, and this cannot be turned on later. See [Recover tables after ClickHouse Keeper has lost its data](#recover-tables).
 
 The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower.
 
 The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough.
+
+`CREATE TABLE ... AS SELECT`, `CREATE OR REPLACE TABLE ... AS SELECT` and `CREATE MATERIALIZED VIEW ... POPULATE` are refused with `ON CLUSTER`, and `POPULATE` also in a `Replicated` database, because each server would insert the rows into the same table. Create the table empty, for example with `EMPTY AS SELECT`, and then run `INSERT INTO ... SELECT` on one server, or on each server if each one has rows of its own. Instead of `CREATE OR REPLACE`, fill a second table and use `EXCHANGE TABLES ... ON CLUSTER`.
 
 ## Remove a replica {#remove-a-replica}
 
@@ -91,7 +91,7 @@ The mutations of a partition run one after the other. If one fails, it is tried 
 
 ### What an ALTER waits for {#what-an-alter-waits-for}
 
-An `ALTER` that rewrites parts waits until all earlier mutations of the table are done, also an `UPDATE` or `DELETE`. It waits for at most `lock_acquire_timeout`, 120 seconds by default, and then ends with `CANNOT_ASSIGN_ALTER` and changes nothing. So a long `UPDATE` holds it up, and with a steady stream of them it can fail. Meanwhile, other `ALTER` statements of the structure on the same server wait too, and can end with `TIMEOUT_EXCEEDED`:
+An `ALTER` that rewrites parts waits until all earlier mutations of the table are done, also an `UPDATE` or `DELETE`. So does every `ALTER` that changes an existing column, for example its `DEFAULT` or the values of an `Enum`, because the earlier mutations still need the old definition. Only a change of the comment, the codec, the statistics, the settings or the `TTL` of a column does not wait for them, and `ADD COLUMN` does not either. It waits for at most `lock_acquire_timeout`, 120 seconds by default, and then ends with `CANNOT_ASSIGN_ALTER` and changes nothing. So a long `UPDATE` holds it up, and with a steady stream of them it can fail. Meanwhile, other `ALTER` statements of the structure on the same server wait too, and can end with `TIMEOUT_EXCEEDED`:
 
 ```sql
 ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout = 3600;
@@ -124,6 +124,16 @@ If no replica of a shard has executed a statement when it is skipped, the shard 
 ALTER TABLE events ADD COLUMN IF NOT EXISTS source String;
 ALTER TABLE events DROP COLUMN IF EXISTS message;
 ```
+
+### With ON CLUSTER {#changes-with-on-cluster}
+
+One replica of each shard executes the statement, and never twice, even if its server stops before it can report that. If the replicas of a table are in several shards of the cluster, the statement is executed once for all of them. If the server stops while the statement waits for its mutation (`mutations_sync`, `alter_sync`), the statement ends without waiting any more, so look at `system.mutations` then. The replicas of a shard share the data, so with one shard you do not need `ON CLUSTER` for `TRUNCATE`, `DELETE`, `UPDATE` and an `ALTER` of the structure or of partitions. Settings and comments belong to each server, so an `ALTER` for these needs it.
+
+These statements are refused with `ON CLUSTER` (`SUPPORT_IS_DISABLED`). Run them on one server of each shard instead:
+
+- an `ALTER` with several commands of different kinds, for example `UPDATE` and `DROP PARTITION`, or with several commands for partitions. Several `UPDATE` and `DELETE` commands are allowed;
+- `ATTACH PARTITION ALL FROM`;
+- all statements above for a table that is in another Keeper cluster than the queue of `ON CLUSTER`.
 
 ### One change for each column {#one-change-for-each-column}
 

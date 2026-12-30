@@ -295,6 +295,7 @@ public:
     /// is created together with the change. If another shard is faster, the commit fails. A second call for the same table does nothing.
     void markAsExecutedInTable(const String & table);
     static String getExecutedTablePath(const String & task_path, const String & table) { return zkutil::joinZooKeeperPath(task_path, "executed_tables", table); }
+    static Coordination::Requests makeExecutedTableRequests(const String & task_path, const String & table);
     /// Empty before `markAsExecutedInTable`.
     const String & getExecutedTablePath() const { return executed_table_path; }
 

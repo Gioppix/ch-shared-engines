@@ -119,6 +119,23 @@ AlterCommands getCommandsToValidate(AlterCommands commands)
     return commands;
 }
 
+/// Whether an `ALTER` of an existing column can change which values a mutation reads from it. Only what is listed here cannot, so that
+/// nothing is forgotten.
+bool canChangeValues(ColumnDescription before, ColumnDescription after)
+{
+    for (auto * column : {&before, &after})
+    {
+        column->comment.clear();
+        column->codec = nullptr;
+        column->subcolumn_codecs = {};
+        column->settings.clear();
+        column->statistics.clear();
+        column->ttl = nullptr;
+    }
+    /// Two types can be equal and have different names, for example with another time zone.
+    return before != after || before.type->getName() != after.type->getName();
+}
+
 /// In an `ALTER` that also changes the structure. The comments of columns are a part of what it commits.
 bool isLocal(const AlterCommand & command)
 {
@@ -310,7 +327,8 @@ void StorageSharedMergeTree::alterSchema(
 
     const auto joined = session->getJoined();
     /// Here, so that it is also in the entry if there is nothing to do.
-    SharedMergeTreeDatabaseEntry::begin(query_context->getZooKeeperMetadataTransaction(), *joined);
+    if (!beginStatement(joined, query_context, check_cancelled))
+        return;
     updater->waitForHead(joined, check_cancelled);
 
     /// The interpreter has checked the commands against the metadata that the query saw first. They must not be applied to another one.
@@ -408,8 +426,22 @@ void StorageSharedMergeTree::alterSchema(
         };
         if (mutation.commands.empty())
         {
-            waitForMutationsBeforeAlter(/*only_of_alters=*/ true, deadline, check_cancelled);
-            entry = commitAlter(joined, schema, check_mutations, database_entry, check_cancelled);
+            /// A part that is older than a column has no values for it, and each job calculates them with the expression of its own time. So a
+            /// `DELETE WHERE c = 5` would keep its rows if the default of `c` changed before it ran. This can also happen through another column
+            /// whose expression reads this one, so no mutation is left out. The same with a type that changes without a mutation: the default of
+            /// an `Enum` is its lowest value, and `toHour` depends on the time zone.
+            const bool changes_values = std::ranges::any_of(old_metadata->columns, [&](const auto & column)
+            {
+                const auto * changed = change.metadata.columns.tryGet(column.name);
+                return changed && canChangeValues(column, *changed);
+            });
+            /// Again if there is a new mutation.
+            auto wait_and_check = [&]
+            {
+                waitForMutationsBeforeAlter(/*only_of_alters=*/ !changes_values, deadline, check_cancelled);
+                check_mutations();
+            };
+            entry = commitAlter(joined, schema, wait_and_check, database_entry, check_cancelled);
         }
         else
         {
@@ -462,6 +494,7 @@ void StorageSharedMergeTree::alterSchema(
         ddl_guard.reset();
         if (!entry)
         {
+            SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *session);
             /// An earlier statement can have done everything without being confirmed.
             if (const auto transaction = query_context->getZooKeeperMetadataTransaction())
                 commitBeforeReport(transaction);

@@ -36,7 +36,11 @@ public:
     {
         getNested()->waitForDurability(timeout_ms, check_stopped);
     }
-    ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const override { return getNested()->getReplicatedQueryState(query); }
+    ReplicatedQueryState getReplicatedQueryState(const DistributedQueryEntry & query) const override { return getNested()->getReplicatedQueryState(query); }
+    void checkSeveralAlterCommandsArePossible(const ContextPtr & query_context) const override
+    {
+        getNested()->checkSeveralAlterCommandsArePossible(query_context);
+    }
     bool supportsSampling() const override { return getNested()->supportsSampling(); }
     bool supportsFinal() const override { return getNested()->supportsFinal(); }
     bool supportsStreaming() const override { return getNested()->supportsStreaming(); }
@@ -45,6 +49,7 @@ public:
     std::optional<NameSet> supportedPrewhereColumns() const override { return getNested()->supportedPrewhereColumns(); }
     bool supportedPrewhereColumnsIncludeSubcolumns() const override { return getNested()->supportedPrewhereColumnsIncludeSubcolumns(); }
     bool supportsReplication() const override { return getNested()->supportsReplication(); }
+    bool isSharedStorage() const override { return getNested()->isSharedStorage(); }
     bool supportsParallelInsert() const override { return getNested()->supportsParallelInsert(); }
     bool locksTableUntilSinkFinishes() const override { return getNested()->locksTableUntilSinkFinishes(); }
     bool isInsertOrderSensitive() const override { return getNested()->isInsertOrderSensitive(); }
