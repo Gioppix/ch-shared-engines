@@ -288,7 +288,8 @@ echo "-- somebody recovers the table in another Keeper: the next statement finds
 close_generation t
 # Usually it has committed before it finds that out. But the session of the table can have looked a moment earlier, and then nothing is committed.
 output=$(sql "ALTER TABLE t_1 DROP PARTITION 5")
-grep -F "was recovered in another Keeper" <<< "$output" | grep -qE "\((UNKNOWN_STATUS_OF_TRANSACTION|TABLE_IS_READ_ONLY)\)" || echo "unexpected: $output"
+code=$(grep -F "was recovered in another Keeper" <<< "$output" | grep -oE "\((UNKNOWN_STATUS_OF_TRANSACTION|TABLE_IS_READ_ONLY)\)")
+echo "$code $(sql "SELECT count() FROM t_1 WHERE k = 5")" | grep -vxE "\(UNKNOWN_STATUS_OF_TRANSACTION\) 0|\(TABLE_IS_READ_ONLY\) 1"
 sql "SELECT value FROM system.zookeeper WHERE path = '$root/t' AND name = 'replaced'"
 wait_for "SELECT countIf(is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%') = 2
     FROM system.replicas WHERE database = currentDatabase() AND table LIKE 't\_%'"

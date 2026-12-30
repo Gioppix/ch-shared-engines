@@ -64,7 +64,8 @@ function is_registered()
 sql "CREATE TABLE somewhere (k UInt64) ENGINE = SharedMergeTree('$path/somewhere', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
 bucket=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
     FROM system.zookeeper WHERE path = '$root/tables' AND name = '$(get_incarnation somewhere)'")
-place="$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")$CLICKHOUSE_TEST_UNIQUE_NAME/"
+bucket=$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")
+place="$bucket$CLICKHOUSE_TEST_UNIQUE_NAME/"
 
 for table in last released dropped; do create $table 1 1; done
 create last_without_recovery 1 0
@@ -123,3 +124,21 @@ sql "SELECT count() FROM released SETTINGS enable_filesystem_cache = 0"
 for incarnation in $dropped $lost; do wait_for "SELECT count() = 0 FROM $(objects "recovery/$incarnation/tabl*")"; done
 sql "SELECT count() FROM $(objects "*/$dropped/*/*/*")"
 sql "SELECT count() > 0 FROM $(objects "*/$lost/*/*/*")"
+
+echo "-- a table that was dropped and cleaned, but this Keeper still has it, so only \`end\` is left"
+create cleaned 1 1
+cleaned=$(get_incarnation cleaned)
+sql "SYSTEM STOP CLEANUP cleaned"
+sql "INSERT INTO FUNCTION s3('${place}recovery/$cleaned/end', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+    SELECT 'format version: 1\ndecision: dropped\nroot id: $root_id\n'"
+sql "DETACH TABLE cleaned"
+for object in $(sql "SELECT DISTINCT substring(_path, position(_path, '/') + 1)
+    FROM $(objects "{recovery/$cleaned/*,recovery_index/*/$cleaned}") WHERE _file != 'end'"); do
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$bucket$object"
+done
+sql "ATTACH TABLE cleaned"
+wait_for "SELECT zookeeper_exception LIKE '%was dropped or recovered, but Keeper still has it%' FROM system.replicas
+    WHERE database = currentDatabase() AND table = 'cleaned'"
+sql "DROP TABLE cleaned SYNC"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/cleaned' AND name = 'table-$cleaned'"
+$CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/cleaned'; rm '$root/tables/$cleaned'"

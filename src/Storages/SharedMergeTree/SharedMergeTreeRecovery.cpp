@@ -190,19 +190,21 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::compare
         }
 
         const auto chain = readRecoveryChainEnd(objects, read.recovery.generation, read.recovery.position);
-        if (!chain)
+        /// If the table was not only dropped but also cleaned, nothing else is left.
+        const bool has_end = chain ? chain->has_end : objects.tryRead<IncarnationEnd>(incarnation_end_name).has_value();
+        if (!chain && !has_end)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The object storage does not have the beginning of the generation {}, "
                 "although the recovery of the table is on", read.recovery.generation);
 
         /// Only what Keeper shows after the end of the chain was seen proves that something is missing.
         keeper.sync(table.tablePath());
-        const auto last_entry = chain->entries.empty() ? read.recovery.position : chain->entries.back().number;
+        const auto last_entry = !chain || chain->entries.empty() ? read.recovery.position : chain->entries.back().number;
         const auto found = table.readRecoveryLog(keeper, marker_czxid, max_bytes_in_delta, last_entry);
         if (found.is_replaced || found.version != read.version)
             continue;
 
         /// In the Keeper in which it was dropped, the table was not there any more before `end` was written.
-        if (chain->has_end)
+        if (has_end)
             return Problem{.reason = fmt::format(
                 "The object storage says that the table {} was dropped or recovered, but Keeper still has it, for example because it was "
                 "restored from an older snapshot. Whatever is written now would be lost, because the table cannot be recovered again",
