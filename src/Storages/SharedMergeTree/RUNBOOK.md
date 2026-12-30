@@ -39,6 +39,7 @@ SELECT metric, toFloat64(value) FROM system.metrics WHERE metric = 'ReadonlyRepl
 | `ReplicasMaxAbsoluteDelay` above 300 | 5 minutes | the server does not follow the others, its queries miss new rows | "A replica is behind" |
 | `SharedMergeTreeMaxUnopenedParts` above 0 | 15 minutes | parts cannot be read from the object storage | "Object storage is away or slow" |
 | `SharedMergeTreeMaxLogEntries` above 10,000 | 15 minutes | something holds back the cleaning. Inserts are delayed at 100,000 and refused at 200,000 | "The log grows" |
+| `SharedMergeTreeMaxRecoveryDelay` above 300 | 5 minutes | the object storage does not get the state of a table. If Keeper is lost now, everything since then is lost or uncertain | "Object storage is away or slow" |
 | `SharedMergeTreeMaxTimeSinceCleaning` above 86,400 | at once | nothing was deleted for a day, the bucket grows | "The bucket grows" |
 | `SharedMergeTreeMaxObjectsDeletedInHour` far above the usual | at once | a large partition was dropped, or something deletes too much | "Too much is deleted" |
 | `SharedMergeTreeMaxUnresolvedAttempts` above 0 | 30 minutes | it is not known whether some inserts were committed | "Keeper is away" |

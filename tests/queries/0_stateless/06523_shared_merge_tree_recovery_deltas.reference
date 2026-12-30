@@ -17,6 +17,7 @@
 1
 -- Keeper does not have an entry that the object storage has, and no process remembers it
 (TABLE_IS_READ_ONLY)
+(BAD_ARGUMENTS)
 2
 3
 5
