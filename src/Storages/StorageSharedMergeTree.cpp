@@ -1855,6 +1855,7 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
         }
         catch (...)
         {
+            /// Ok: the explanation needs a current exception, because it quotes its message.
             explainFailedCheck(*part);
         }
     }
