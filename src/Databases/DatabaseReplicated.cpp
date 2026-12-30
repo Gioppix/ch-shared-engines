@@ -1876,7 +1876,8 @@ void DatabaseReplicated::updateTableAfterRecovery(const ZooKeeperPtr & current_z
         check_stopped();
         /// The table can be used as it is, and the recovery has to go on.
         tryLogCurrentException(log, fmt::format(
-            "Cannot bring the table {} in line with the definition in the database. It can have old settings and comments", backQuote(table_name)));
+            "Cannot bring the table {} in line with the definition in the database. It can have old settings and comments, "
+            "and it is not known whether the shard has missed an ALTER", backQuote(table_name)));
     }
 }
 

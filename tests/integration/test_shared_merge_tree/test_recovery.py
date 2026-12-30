@@ -281,6 +281,7 @@ def test_shard_is_down_for_too_many_statements():
         "CREATE TABLE missed.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000"
     )
+    node1.query("CREATE TABLE missed.unchanged (k UInt64, e Decimal(10,2) EPHEMERAL) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3'")
     for node in (node1, node2):
         node.query("INSERT INTO missed.t VALUES (1, 0)")
     sync_database(node2, "missed")
@@ -310,11 +311,12 @@ def test_shard_is_down_for_too_many_statements():
     for entry in entries[4:]:
         assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
     assert node2.contains_in_log("The table missed.t .* has another structure in the shard s2 than in the definition of the database")
+    assert not node2.contains_in_log("The table missed.unchanged .* has another structure")
     # Every replica changes these for itself, so it takes them from the definition.
     local_changes = """
         SELECT create_table_query LIKE '%old_parts_lifetime = 600%', comment,
             (SELECT groupArray((name, comment)) FROM system.columns WHERE database = 'missed' AND comment != '')
-        FROM system.tables WHERE database = 'missed'
+        FROM system.tables WHERE database = 'missed' AND name = 't'
     """
     assert node2.query(local_changes) == node1.query(local_changes) == "1\tnew comment\t[('v','a value')]\n"
     # Each of them would write the definition of this shard into the database.
