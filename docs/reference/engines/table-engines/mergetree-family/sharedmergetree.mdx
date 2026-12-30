@@ -128,7 +128,7 @@ One replica of each shard executes the statement, and never twice, even if its s
 
 These statements are refused with `ON CLUSTER` (`SUPPORT_IS_DISABLED`). Run them on one server of each shard instead:
 
-- an `ALTER` with several commands of different kinds, for example `UPDATE` and `DROP PARTITION`, or with several commands for partitions. Several `UPDATE` and `DELETE` commands are allowed;
+- an `ALTER` with several commands of different kinds, for example `ADD INDEX ..., MATERIALIZE INDEX ...`, or with several commands for partitions, for example `DROP PARTITION 1, DROP PARTITION 2`. Several `UPDATE` and `DELETE` commands are allowed;
 - `ATTACH PARTITION ALL FROM`;
 - all statements above for a table that is in another Keeper cluster than the queue of `ON CLUSTER`.
 
