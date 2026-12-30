@@ -21,7 +21,8 @@ RETAINED = {
     "test_truncate_of_a_view_while_its_inner_table_restarts": (17, 50),
     "test_partition_commands_of_a_view": (20, 76),
     "test_another_server_executes_the_statement_meanwhile": (21, 79),
-    "test_objects_of_dropped_tables_are_deleted": (23, 24),
+    "test_replicas_in_two_shards_of_a_cluster": (22, 84),
+    "test_objects_of_dropped_tables_are_deleted": (24, 25),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -721,6 +722,32 @@ def test_another_server_executes_the_statement_meanwhile():
     node1.query("DROP TABLE taken ON CLUSTER both SYNC")
 
 
+def test_replicas_in_two_shards_of_a_cluster():
+    """The two servers have the same table, but the cluster lists them as two shards, so each one gets every statement. The first one executes it
+    for both. The other one was down, and must not execute the old statements when it comes back."""
+    node1.query(
+        "CREATE TABLE sharded ON CLUSTER shards (p UInt8, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') "
+        "PARTITION BY p ORDER BY p SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
+    )
+    node1.query("INSERT INTO sharded VALUES (1, 0), (2, 0)")
+    node2.stop_clickhouse()
+    rows = "SELECT p, v FROM sharded ORDER BY p"
+    for command, expected in (("DROP PARTITION 2", "1\t0\n"), ("UPDATE v = v + 1 WHERE 1", "1\t1\n")):
+        node1.query(f"ALTER TABLE sharded ON CLUSTER shards {command}", settings={"distributed_ddl_task_timeout": 0})
+        assert node1.query_with_retry(rows, retry_count=300, sleep_time=0.2, check_callback=lambda result: result == expected) == expected
+    node1.query("INSERT INTO sharded VALUES (2, 5)")
+    node2.start_clickhouse()
+
+    # The queue executes one entry after the other, so this waits for the statements on both servers.
+    node1.query("DROP TABLE IF EXISTS nothing ON CLUSTER both")
+    node1.query("SYSTEM SYNC REPLICA sharded")
+    assert node1.query("SELECT count() FROM system.mutations WHERE table = 'sharded'") == "1\n"
+    for node in (node1, node2):
+        node.query("SYSTEM SYNC REPLICA sharded")
+        assert node.query(rows) == "1\t1\n2\t5\n"
+    node1.query("DROP TABLE sharded ON CLUSTER shards SYNC")
+
+
 def test_objects_of_dropped_tables_are_deleted():
     """The server that drops the last replica is killed in the middle, and the one that goes on is killed before it deletes the first
     objects. Tables that the tests above have dropped go, too. The table `t` stays, the audit after the test reads all of it."""
@@ -750,7 +777,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 22
+        assert len(incarnations) == 23
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
