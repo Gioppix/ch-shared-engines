@@ -171,6 +171,10 @@ protected:
 
     bool tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, bool internal);
 
+    /// This host ends a query with an error, but another replica of the shard, or this one before a restart of the worker, can have executed it.
+    /// Then the error has to say so, because whoever repeats `UPDATE v = v + 1` would add 2.
+    static void addOutcomeToError(DDLTaskBase & task, zkutil::ZooKeeper & zookeeper);
+
     /// For a task of a `Replicated` database that was executed, but is not reported yet, see `IStorage::waitForDurability`. A table that
     /// cannot get there must not block the queue of the database for ever, because `DROP TABLE` has to get through it, too. So after some
     /// time the worker goes on without a report, and the initiator of the query does not count this host as finished.

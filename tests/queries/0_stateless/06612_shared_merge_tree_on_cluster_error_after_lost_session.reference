@@ -1,0 +1,12 @@
+-- the statement is committed, then the server forgets it and the table loses its session
+The statement has changed the table before|maximum retries exceeded
+1
+-- another server executes the statement after an attempt of this one
+no error
+0
+-- another server has tried it too, and nobody knows how far it came
+It is not known whether the statement has changed the table before|maximum retries exceeded
+0
+-- nobody else has tried it
+|maximum retries exceeded
+0

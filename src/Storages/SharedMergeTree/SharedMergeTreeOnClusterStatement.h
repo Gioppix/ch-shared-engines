@@ -24,13 +24,18 @@ namespace DB
   * `KILL MUTATION` counts too, although it could be repeated: after the first mutation is killed, an error ends it.
   *
   * Not covered: a server that dies after the commit, while it waits for the mutation. Another one finds the mark, and reports the statement
-  * without an error and without waiting.
+  * without an error and without waiting. If it cannot look, because its table has no session, it ends with an error, and
+  * `DDLWorker::addOutcomeToError` finds the mark in the queue.
   */
 class SharedMergeTreeOnClusterStatement
 {
 public:
-    /// Only for `DDLWorker`. The statement has to be committed in this thread.
-    static void run(const ContextPtr & query_context, const std::function<void()> & execute);
+    /// Only for `DDLWorker`. The statement has to be committed in this thread. `error_names_outcome` becomes true if the error that this throws
+    /// comes from `describeError`.
+    static void run(const ContextPtr & query_context, const std::function<void()> & execute, bool & error_names_outcome);
+
+    /// The text for an error after which nobody may simply repeat the statement. Without `has_changed`, nobody knows what has happened.
+    static String describeError(bool has_changed, const String & error);
 
     /// For `SharedMergeTreeKeeper::Commit`, except for the results of merges and mutations, which may be repeated. They only matter in the thread
     /// of such a statement.

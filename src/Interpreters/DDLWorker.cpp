@@ -86,6 +86,7 @@ namespace Setting
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int LOGICAL_ERROR;
     extern const int TIMEOUT_EXCEEDED;
     extern const int UNFINISHED;
@@ -105,6 +106,7 @@ namespace FailPoints
 {
     extern const char ddl_worker_does_not_ask_the_table[];
     extern const char ddl_worker_forgets_on_cluster_query[];
+    extern const char ddl_worker_pause_before_attempt[];
     extern const char ddl_worker_short_wait_for_durability[];
 }
 
@@ -687,7 +689,7 @@ bool DDLWorker::tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeep
                     .internal = internal,
                     .distributed_backup_restore = task.entry.is_backup_restore,
                     .parse_server_formatted_query_text = true });
-        });
+        }, task.error_names_outcome);
 
         if (auto txn = query_context->getZooKeeperMetadataTransaction())
         {
@@ -917,8 +919,7 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
             }
 
             /// task.ops where not executed by table or database engine, so DDLWorker is responsible for
-            /// writing query execution status into ZooKeeper.
-            task.ops.emplace_back(zkutil::makeSetRequest(finished_node_path, task.execution_status.serializeText(), -1));
+            /// writing query execution status into ZooKeeper. Step 3 does that.
         }
 
         {
@@ -942,7 +943,14 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
     bool status_written = task.ops.empty();
     if (!status_written)
     {
-        zookeeper->multi(task.ops);
+        auto ops = task.ops;
+        if (task.execution_status.code != 0)
+        {
+            /// Not in step 2: there, an error of Keeper would make the worker execute the query again.
+            addOutcomeToError(task, *zookeeper);
+            ops.emplace_back(zkutil::makeSetRequest(finished_node_path, task.execution_status.serializeText(), -1));
+        }
+        zookeeper->multi(ops);
         task.ops.clear();
     }
 
@@ -1143,6 +1151,7 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
 
     /// Node exists, or we will create or we will get an exception
     zookeeper->tryCreate(tries_to_execute_path, "0", zkutil::CreateMode::Persistent);
+    task.own_attempts = 0;
 
     static constexpr int MAX_EXECUTION_TIMEOUT_SEC = 3600;
 
@@ -1154,6 +1163,8 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
     if (zookeeper->existsWatch(is_executed_path, nullptr, Coordination::WatchCallbackPtrOrEventPtr{event, ProfileEvents::ZooKeeperWatchTriggeredDistributedDDL}))
     {
         LOG_DEBUG(log, "Task {} has already been executed by replica ({}) of the same shard.", task.entry_name, zookeeper->get(is_executed_path));
+        /// An own attempt can have failed before that, for example without a session. The replica that has executed the query reports how it ended.
+        task.execution_status = ExecutionStatus(0);
         if (auto op = task.getOpToUpdateLogPointer())
             task.ops.push_back(op);
         return true;
@@ -1191,6 +1202,9 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
             return false;
         }
 
+        if (!is_replicated_database_task)
+            FailPointInjection::pauseFailPoint(FailPoints::ddl_worker_pause_before_attempt);
+
         /// Any replica tries to take lock
         if (execute_on_single_replica_lock->tryLock())
         {
@@ -1209,7 +1223,10 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
             /// The initial query is newer than all definitions.
             auto state = ReplicatedQueryState::NotTracked;
             if (!is_replicated_database_task)
+            {
                 state = storage->getReplicatedQueryState(OnClusterEntry{zookeeper->getArgs().zookeeper_name, task.entry_path});
+                task.is_marked_by_table = state != ReplicatedQueryState::NotTracked;
+            }
             else if (!task.is_initial_query)
                 state = storage->getReplicatedQueryState(*task.getDatabaseEntry(zookeeper));
             fiu_do_on(FailPoints::ddl_worker_does_not_ask_the_table, { state = ReplicatedQueryState::NotTracked; });
@@ -1263,6 +1280,7 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
             }
 
             zookeeper->set(tries_to_execute_path, toString(counter + 1));
+            ++task.own_attempts;
 
             task.ops.push_back(create_shard_flag);
             SCOPE_EXIT_MEMORY({ if (!executed_by_us && !task.ops.empty()) task.ops.pop_back(); });
@@ -1339,9 +1357,38 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
     if (executed_by_us)
         LOG_DEBUG(log, "Task {} executed by current replica", task.entry_name);
     else // if (executed_by_other_leader)
+    {
         LOG_DEBUG(log, "Task {} has already been executed by replica ({}) of the same shard.", task.entry_name, zookeeper->get(is_executed_path));
+        /// As above: the error of an own attempt before that says nothing about the query.
+        task.execution_status = ExecutionStatus(0);
+    }
 
     return true;
+}
+
+void DDLWorker::addOutcomeToError(DDLTaskBase & task, zkutil::ZooKeeper & zookeeper)
+{
+    if (task.error_names_outcome)
+        return;
+
+    String attempts;
+    const bool has_other_attempts = task.is_marked_by_table
+        && zookeeper.tryGet(zkutil::joinZooKeeperPath(task.getShardNodePath(), "tries_to_execute"), attempts)
+        && parse<UInt64>(attempts) > task.own_attempts;
+    /// A mark does not say which replica has executed the query, and other shards can have other tables or the same one. Each shard that has begun
+    /// is in the second list. If this host cannot see that its table is replicated, for example because the inner table of a view is away, it has not
+    /// added its shard.
+    Strings executed_tables;
+    Strings shards;
+    zookeeper.tryGetChildren(zkutil::joinZooKeeperPath(task.entry_path, "executed_tables"), executed_tables);
+    zookeeper.tryGetChildren(zkutil::joinZooKeeperPath(task.entry_path, "shards"), shards);
+    if (executed_tables.empty() && !has_other_attempts)
+        return;
+
+    const bool has_changed = !executed_tables.empty() && task.execute_on_single_replica && shards.size() == 1;
+    task.execution_status = ExecutionStatus(
+        ErrorCodes::ABORTED, SharedMergeTreeOnClusterStatement::describeError(has_changed, task.execution_status.message));
+    task.error_names_outcome = true;
 }
 
 
