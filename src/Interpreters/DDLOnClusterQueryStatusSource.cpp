@@ -176,7 +176,7 @@ void DDLOnClusterQueryStatusSource::handleNonZeroStatusCode(const ExecutionStatu
             = std::make_unique<Exception>(Exception(status.code, "There was an error on [{}:{}]: {}", host, port, status.message));
         has_error_of_host = true;
     }
-    else if (status.code == ErrorCodes::ABORTED && first_exception->code() != ErrorCodes::ABORTED && other_error_with_outcome.empty())
+    else if (status.code == ErrorCodes::ABORTED && other_error_with_outcome.empty())
         other_error_with_outcome = fmt::format("There was also an error on [{}:{}]: {}", host, port, status.message);
 }
 void DDLOnClusterQueryStatusSource::fillHostStatus(const String & host_id, const ExecutionStatus & status, MutableColumns & columns)
