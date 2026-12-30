@@ -19,7 +19,7 @@ function sql()
 
 function wait_for()
 {
-    local end=$((SECONDS + 120))
+    local end=$((SECONDS + 300))
     while ((SECONDS < end)); do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
@@ -59,6 +59,8 @@ settings="storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', m
 sql "CREATE TABLE r1 (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
     SETTINGS $settings, shared_merge_tree_sweep_period = 1, shared_merge_tree_orphaned_objects_lifetime = 86400"
 incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%'")
+prefix=$(sql "SELECT extract(value, 'prefix: ([^\\n]*)') FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$incarnation'")
+root_id=$(sql "SELECT extract(value, 'root id: ([0-9a-f]{32})') FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree' AND name = 'id'")
 url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
     FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$incarnation'")
 url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
@@ -80,10 +82,18 @@ count_objects
 echo "-- one of them is still young"
 sql "SYSTEM STOP CLEANUP r1"
 sql "CREATE TABLE r2 (k UInt64) ENGINE = SharedMergeTree('$path', '2') ORDER BY k
-    SETTINGS $settings, shared_merge_tree_sweep_period = 5, shared_merge_tree_orphaned_objects_lifetime = 10"
-end=$((SECONDS + 14))
-while ((SECONDS < end)); do put 1; done
-wait_for_sweep r2
+    SETTINGS $settings, shared_merge_tree_sweep_period = 5, shared_merge_tree_orphaned_objects_lifetime = 20"
+# If there are tables with recovery beside this one, the age counts from the newest mark and not from now.
+marks=$(sed -E 's|([^:])/+|\1/|g' <<< "$url$prefix/recovery_cross/$root_id/mark-*")
+is_old="SELECT (SELECT if(count() = 0, now(), max(_time)) FROM s3('$marks', 'clickhouse', 'clickhouse', 'One', 'x UInt8'))
+    > (SELECT max(_time) FROM s3('$url$directory/0', 'clickhouse', 'clickhouse', 'One', 'x UInt8')) + 20"
+wait_for "$is_old" &
+while kill -0 $! 2> /dev/null; do put 1; done
+wait
+# The sweep can come late on a slow machine, so the object has to stay young until it has ended.
+wait_for_sweep r2 &
+while kill -0 $! 2> /dev/null; do put 1; done
+wait
 count_objects
 
 echo "-- both are old"
