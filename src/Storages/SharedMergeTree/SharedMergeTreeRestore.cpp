@@ -116,7 +116,7 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
     registry.root_id = record.root_id;
     registry.shards = record.shards;
     const SharedMergeTreeKeeper table(
-        TableMarker{record.incarnation, record.root, record.root_id, record.shards, {}}, std::move(registry), /*has_recovery_=*/ true);
+        TableMarker{record.incarnation, record.root, record.root_id, record.shards, {}, {}}, std::move(registry), /*has_recovery_=*/ true);
 
     const auto source_objects = callbacks.get_recovery_objects(record.source);
     const IncarnationEnd own_end{.decision = "successor", .root_id = record.root_id, .successor = record.incarnation, .extensions = {}};
@@ -236,7 +236,7 @@ void SharedMergeTreeRestore::reserve(zkutil::ZooKeeper & keeper)
     registry.root_id = root_id;
     registry.shards = source.shards;
     const SharedMergeTreeKeeper table(
-        TableMarker{unfinished->incarnation(), target.root, root_id, source.shards, {}}, std::move(registry), /*has_recovery_=*/ true);
+        TableMarker{unfinished->incarnation(), target.root, root_id, source.shards, {}, {}}, std::move(registry), /*has_recovery_=*/ true);
     try
     {
         table.reserveRecovery(keeper, source.incarnation, *unfinished);

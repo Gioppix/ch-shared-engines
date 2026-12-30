@@ -50,7 +50,9 @@ ColumnsDescription StorageSystemSharedMergeTreeEpochs::getColumnsDescription()
         {"last_sign_time", nullable(make_intrusive<DataTypeDateTime>()),
             "The last write to ClickHouse Keeper that shows that the replica was alive. An active replica does not have to write. NULL if the epoch is closed."},
         {"applied", nullable(make_intrusive<DataTypeInt64>()),
-            "The number of the last log entry that the replica has published as applied. It does so at most every 10 seconds."},
+            "The number of the last log entry that the replica has published as applied. "
+            "Under writes, it does so every 30 to 60 seconds, and more often with an `old_parts_lifetime` below 8 minutes, with a mutation that is not "
+            "done, or after 1,000 entries."},
         {"entries_behind", nullable(make_intrusive<DataTypeUInt64>()), "How many entries of the log come after `applied`."},
         {"entries_in_use", nullable(make_intrusive<DataTypeUInt64>()),
             "The number of applied log entries that have removed parts which the replica still uses, for example in a long query."},
@@ -62,7 +64,7 @@ ColumnsDescription StorageSystemSharedMergeTreeEpochs::getColumnsDescription()
             "Whether this is the replica that has applied the fewest log entries, and the next entry waits for it. All later entries stay too. "
             "If it is 0 for all replicas, no replica holds back the cleaning of the log. NULL if it is not known. "
             "On a table with writes, 1 for a moment is normal for the slowest replica, because positions are published only now and then. "
-            "A replica is only a problem if it still has 1 after a minute, with the same `applied`. "
+            "A replica is only a problem if it still has 1 after three minutes, with the same `applied`. "
             "Entries in use do not count here, because each of them holds back only itself."},
         {"format_version", nullable(make_intrusive<DataTypeUInt64>()), "The latest version of the format of the table that the server of the replica supports."},
         {"last_cleaning_time", nullable(make_intrusive<DataTypeDateTime>()),

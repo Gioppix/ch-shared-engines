@@ -41,6 +41,7 @@
 #include <Storages/MergeTree/PatchParts/PatchPartsUtils.h>
 #include <Storages/MutationCommands.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
@@ -94,6 +95,7 @@ namespace ErrorCodes
     extern const int FAULT_INJECTED;
     extern const int INSERT_WAS_DEDUPLICATED;
     extern const int LIMIT_EXCEEDED;
+    extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
     extern const int NO_SUCH_DATA_PART;
     extern const int NOT_IMPLEMENTED;
@@ -246,19 +248,6 @@ AcceptedMutations getAcceptedMutations(const MergeTreeData & table, bool with_do
             result.push_back({status.id, status.block_numbers, status.command, status.latest_fail_reason});
     }
     return result;
-}
-
-/// A statement with several commits calls it before the first of them, because only the last one contains the operations of the database.
-void checkKeeperOfDatabase(const ZooKeeperMetadataTransactionPtr & database_transaction, const SharedMergeTreeSession::Joined & joined)
-{
-    if (!database_transaction || database_transaction->isExecuted())
-        return;
-    const auto & database_cluster = database_transaction->getZooKeeper()->getArgs().zookeeper_name;
-    const auto & table_cluster = joined.keeper->getArgs().zookeeper_name;
-    if (database_cluster != table_cluster)
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
-            "The table is in the Keeper cluster '{}', but its Replicated database is in '{}', so the statement cannot be one transaction",
-            table_cluster, database_cluster);
 }
 
 [[noreturn]] void throwHasForeignRows(const StorageID & table_id)
@@ -563,11 +552,16 @@ public:
                 }
                 if (is_last && finishes_entry)
                 {
-                    takeDatabaseOperations(joined);
+                    takeDatabaseOperations();
                     extra.insert(extra.end(), database_ops.begin(), database_ops.end());
                 }
                 else if (!active_node_path.empty())
+                {
                     extra.push_back(zkutil::makeCheckRequest(active_node_path, -1));
+                    /// Another shard with the same table does not wait for this one. If it has finished the statement, new rows stay.
+                    if (const auto & path = database_transaction->getExecutedTablePath(); !path.empty())
+                        extra.push_back(zkutil::makeCheckRequest(path, -1, /*not_exists=*/ true));
+                }
                 /// Whoever has to clean up after a RESTORE that has ended half-way needs the names, also if the outcome is not known.
                 if (is_restore)
                 {
@@ -711,11 +705,13 @@ private:
     };
 
     /// They stay here until they are committed, because a request that was refused is sent again with them.
-    void takeDatabaseOperations(const SharedMergeTreeSession::Joined & joined)
+    void takeDatabaseOperations()
     {
         if (!database_transaction || database_transaction->isExecuted())
             return;
-        checkKeeperOfDatabase(database_transaction, joined);
+        /// Another shard with the same table would execute the statement once more.
+        if (database_transaction->getExecutedTablePath().empty())
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The commit does not mark the statement of the database as executed in the table");
         if (is_report_deferred)
             database_transaction->moveOpsBeforeReportTo(database_ops);
         else
@@ -857,7 +853,7 @@ void StorageSharedMergeTree::dropPartitions(const std::optional<String> & partit
     PartitionStatement search(*this, query_context);
     search.repeat("the search for partitions", [&](const JoinedPtr & joined)
     {
-        checkKeeperOfDatabase(query_context->getZooKeeperMetadataTransaction(), *joined);
+        SharedMergeTreeDatabaseEntry::begin(query_context->getZooKeeperMetadataTransaction(), *joined);
         partition_ids.clear();
         if (partition_id)
             partition_ids.push_back(*partition_id);
@@ -2174,8 +2170,6 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
     SCOPE_EXIT_MEMORY_SAFE({ statement.discardCopies(copies); });
     statement.run(command, [&](const JoinedPtr & joined)
     {
-        /// Before the parts are copied.
-        checkKeeperOfDatabase(query_context->getZooKeeperMetadataTransaction(), *joined);
         /// After the end of a session, one of the tables is faster than the other. This error is tried again.
         const auto source_joined = source.session->tryGetJoinedForInsert();
         if (!source_joined || source_joined->keeper != joined->keeper)
@@ -2184,6 +2178,8 @@ void StorageSharedMergeTree::movePartitionFrom(StorageSharedMergeTree & source, 
         if (source_joined->table->getMarker().incarnation == joined->table->getMarker().incarnation)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "{} and {} are replicas of the same table",
                 source.getStorageID().getNameForLogs(), getStorageID().getNameForLogs());
+        /// The statement names the source, so `DDLWorker` asks that one whether it is executed.
+        SharedMergeTreeDatabaseEntry::begin(query_context->getZooKeeperMetadataTransaction(), *source_joined);
         /// The state of each table in the object storage goes on separately, so after a recovery the rows could be in none of them or in both.
         /// The commit checks it again, but nothing has to be copied before that.
         if (source_joined->table->hasRecovery() || joined->table->hasRecovery())

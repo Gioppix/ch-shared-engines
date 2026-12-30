@@ -62,6 +62,17 @@ public:
 
     static constexpr const char * FORCE_AUTO_RECOVERY_DIGEST = "42";
 
+    /// A committed query that one replica of each shard executes, if no replica of our shard has done it, and the engine of its table needs every
+    /// such query, see `IStorage::getReplicatedQueryState`. If all replicas of the shard skip it, the shard never gets the change. An entry
+    /// names the table as it was called then, so nothing is found if the table was renamed since.
+    struct MissingQuery
+    {
+        String query;
+        StorageID table_id;
+    };
+    static std::optional<MissingQuery> tryGetQueryMissingInShard(
+        DatabaseReplicated & database, const ZooKeeperPtr & zookeeper, const String & entry_name);
+
 private:
     bool initializeMainThread() override;
     void initializeReplication() override;

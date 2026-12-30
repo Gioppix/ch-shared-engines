@@ -151,6 +151,9 @@ template <> struct Codec<TableMarker>
         checkPath(r.root, io.userInputError());
         checkUUID(r.root_id);
         checkShards(r.shards);
+        io.optionalRow("x-database entry", r.database_entry, [](auto & row, auto & value) { row(value.zookeeper_path, value.czxid, value.number); });
+        if (r.database_entry)
+            checkPath(r.database_entry->zookeeper_path, io.userInputError());
     }
 };
 
