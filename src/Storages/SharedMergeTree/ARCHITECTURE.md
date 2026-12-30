@@ -858,6 +858,8 @@ All in one session. If the session changes, start again.
    **The new epoch** is made for each join as `sipHash128` of the incarnation, the id of the Keeper session that sends the join, and a fresh random UUID, written as 32 hex digits like any other. **The session id makes sure that two processes never try the same epoch**, also if their random generators repeat, as in cloned virtual machines: Keeper gives out each id once, and the client never resumes a session. This matters because a process treats every epoch that it has tried to create as its own, and after a lost reply it cannot tell its own success from that of a copy. The random part covers two attempts in one session, and a Keeper that went back in time and gives out session ids again. The incarnation is part of it because `<root>/refs` is global and has no incarnation in its paths. So two tables get different epochs also if the random part repeats, as far as identifiers of 128 bits can be relied on at all. Within one table the following checks find a repetition. The multi also contains `CheckNotExists` for `closed_epochs/<e>`, the list that was read must not contain it, and the version of `closed_epochs` must be the one that was read. The last check is needed because the cleaner may move a node into the list in between, and then neither of the other two would see it. This is meant for a Keeper that went back in time. In that case the replica takes another UUID.
 
    So a join either comes before a `DROP TABLE` or a new format, and is seen by it, or fails.
+
+   **In a table with recovery, a name that is new appends an `empty` entry** in the same multi, with the fence 0 of the new epoch. A name that exists appends `close epoch` anyway, or its first join did. So the state in the object storage gets newer with each replica, and a Keeper that starts with an older copy of its data is found out, although it does not know the replica (`RECOVERY.md`, "If Keeper starts with an older copy of its data").
 2. Read `parts`, `detached`, `log`, `mutations`, `metadata`, `columns` and `epochs/<e>` in one multi-read. Keeper executes the reads of a multi-read under one lock, so they show one state.
 3. Read the records in batches and add the parts as unopened. Opening them runs in parallel, so a part that cannot be read does not stop the join.
 4. Apply the log to the head.
@@ -1534,7 +1536,7 @@ Required: all except `partition` and `minmax` (both absent without a partition k
 | `mutation` | `UPDATE`, `DELETE`, `MATERIALIZE` and similar | `mutation` |
 | `forget mutation` | `KILL MUTATION`, the cleaner | `forget mutation` |
 | `close epoch` | the cleaner, a join, a clean shutdown | `closed` |
-| `empty` | the cleaner | none |
+| `empty` | the cleaner, and the first join of a name in a table with recovery (section 8) | none |
 
 **Details of entries**
 

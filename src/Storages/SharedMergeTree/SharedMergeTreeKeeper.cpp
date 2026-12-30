@@ -1106,7 +1106,22 @@ Requests SharedMergeTreeKeeper::prepareJoin(
         ops.emplace_back(makeSetRequest(name, serializeRecord(updated), stat.version));
     }
     else
+    {
         persistent(ops, name, serializeRecord(owner));
+        if (table.has_recovery)
+        {
+            /// If Keeper starts with a copy from before this join, nothing else would show that it is too old. Then the only other replica
+            /// could take itself for the last one, and its `DROP TABLE` would delete the data.
+            LogEntry entry;
+            entry.type = "empty";
+            entry.epoch = owner.epoch;
+            entry.id = AttemptID{owner.epoch, 'f', 0}.toString();
+            entry.replica = record.replica;
+            entry.created = record.created;
+            checkNotReplaced(ops);
+            appendLog(ops, tablePath(), serializeRecord(entry));
+        }
+    }
 
     persistent(ops, path, serializeRecord(record));
     ops.emplace_back(makeCreateRequest(path + "/active", serializeRecord(Active{record.server, {}}), zkutil::CreateMode::Ephemeral));

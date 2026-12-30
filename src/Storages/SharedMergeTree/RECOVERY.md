@@ -334,9 +334,11 @@ It has the same `root id` as before, but it lacks what came later: entries, tabl
 | `SYSTEM RELEASE LOST TABLE` | This table has to be the last incarnation |
 | A `DROP TABLE` that is meant to remove one replica. The others can have joined after the copy, and then this one is the last one for Keeper | If the object storage has newer entries, the table is readonly and has not read its parts, so `DROP TABLE` is refused until somebody sets `max_table_size_to_drop = 0` (tried with two servers) |
 
+**A new replica counts as a write.** Otherwise Keeper could lack only its name, and nothing would show that. The first replica would take itself for the last one, and its `DROP TABLE` would delete the data of both. So the first join of a name appends an `empty` entry, which the object storage gets with the next delta.
+
 **A Keeper that knows the last incarnation at all has all references that it will ever need**, even if this copy is older than its newest state. A new reference to an object needs a record that uses it already. So after its publication, an incarnation can only give up objects of others, never get more of them. And as long as its own entries are missing in Keeper, it is readonly and gives up nothing.
 
-**What this does not protect:** entries of the last period that the object storage never got. Their objects look like orphans, and a sweep deletes them after `shared_merge_tree_orphaned_objects_lifetime`, which is at least one day. Tables without recovery: nothing knows a newer state of them, so the `DROP TABLE` in the last line of the table deletes all of their objects. The same holds for a table with recovery if nothing was written since the copy: then Keeper lacks only the names of the replicas that have joined since. So nobody should drop anything until all tables are compared, as `RUNBOOK.md` says.
+**What this does not protect:** entries of the last period that the object storage never got. Their objects look like orphans, and a sweep deletes them after `shared_merge_tree_orphaned_objects_lifetime`, which is at least one day. Tables without recovery: nothing knows a newer state of them, so the `DROP TABLE` in the last line of the table deletes all of their objects. So nobody should drop anything until all tables are compared, as `RUNBOOK.md` says.
 
 After a `DROP TABLE` under such a Keeper, `SYSTEM RESTORE REPLICA` cannot bring the newer table back there: the lost one is in `dropped_tables`, and the references that would prove its objects are missing. Nothing is deleted, and an empty Keeper can recover the table.
 
