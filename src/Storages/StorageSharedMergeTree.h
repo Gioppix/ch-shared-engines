@@ -88,6 +88,7 @@ public:
     /// For the asynchronous metrics.
     UInt64 getObjectsDeletedInLastHour() const;
     UInt64 getSecondsSinceCleaningIsDue() const;
+    UInt64 getRecoveryDelaySeconds() const;
 
     bool supportsReplication() const override { return true; }
     bool supportsDeduplication() const override { return true; }
@@ -170,6 +171,8 @@ public:
     /// Also waits until this replica has applied the entries of the statement, so that the next query of the database finds the new structure.
     void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override;
     ReplicatedQueryState getReplicatedQueryState(const DistributedQueryEntry & query) const override;
+    bool updateFromReplicatedDefinition(
+        const ASTPtr & create_query, const ContextPtr & query_context, UInt64 timeout_ms, const std::function<void()> & check_stopped) override;
     void checkSeveralAlterCommandsArePossible(const ContextPtr & query_context) const override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
@@ -226,6 +229,8 @@ public:
         /// Nothing if the epoch was closed in the meantime.
         std::optional<Int64> log_head;
         std::optional<SharedMergeTree::LastCleaning> last_cleaning;
+        /// For how many seconds the object storage lacks an entry of the log. Nothing for a table without recovery.
+        std::optional<UInt64> recovery_delay;
         /// Why there is nothing from Keeper. Then the only replica is the one of this server, without its state.
         String exception;
     };
@@ -315,6 +320,12 @@ private:
     /// For an `ALTER` that replaces the definition in the `Replicated` database by the one of this shard, which has the structure `metadata`.
     /// Throws if they differ, because the shard has missed another `ALTER`: nobody would get that one from the definition any more.
     void checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
+    void takeSettingsAndComments(const ASTPtr & create_query, const ContextPtr & query_context);
+    /// Calls `step` with the session, again after each error that can go away, like a lost connection. Throws after `timeout_ms`, or if
+    /// `check_stopped` throws. `step` gets a function that throws in these cases.
+    void repeatInSession(
+        UInt64 timeout_ms, const std::function<void()> & check_stopped,
+        const std::function<void(const SharedMergeTreeSession::JoinedPtr &, const std::function<void()> &)> & step);
     /// Settings and comments belong to this server only.
     void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);
     void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);
@@ -470,13 +481,14 @@ private:
     /// See `SharedMergeTreeRestore::Callbacks`.
     VectorWithMemoryTracking<SharedMergeTree::PartRecord> copyUncertainInserts(
         SharedMergeTree::FoldedState & folded, const SharedMergeTree::Recovering & reservation, const String & epoch,
-        const CheckCancelled & check_cancelled);
+        const CheckCancelled & check_cancelled, std::atomic<size_t> & damaged);
     /// For an insert that an earlier recovery has found.
     void markIfRepeated(SharedMergeTree::PartRecord & record, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens) const;
-    /// Returns nothing if there is nothing to offer, and says why in the log. The name in the record has no block number yet.
+    /// Returns nothing if there is nothing to offer, and says why in the log. The name in the record has no block number yet. `damaged` counts
+    /// the inserts that a client can take for successful all the same.
     std::optional<SharedMergeTree::PartRecord> copyUncertainInsert(
         const SharedMergeTree::DataLocation & source, const SharedMergeTree::UncertainInsert & insert, const SharedMergeTree::DataLocation & target,
-        const String & uid, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens);
+        const String & uid, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens, std::atomic<size_t> & damaged);
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
     /// The same for all parts that were removed from the table and are not used any more. The setting `old_parts_lifetime` has no

@@ -105,3 +105,33 @@ $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/insert'"
 sql "$(sql "SELECT attach_query FROM system.shared_merge_tree_recoverable WHERE incarnation = '$incarnation' FORMAT TSVRaw")"
 sql "SYSTEM RESTORE REPLICA insert_1 FORCE"
 sql "SELECT count(), sum(k) FROM insert_1 SETTINGS enable_filesystem_cache = 0"
+
+echo "-- Keeper does not know that the table was dropped"
+create gone_1 gone 1
+sql "INSERT INTO gone_1 VALUES (1)"
+find_objects gone
+# After the table was compared with the object storage. Rows that a client takes for saved must not get into a table that nobody can recover.
+sql "INSERT INTO FUNCTION s3('${url}recovery/$incarnation/end', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+    SELECT concat('format version: 1\ndecision: dropped\nroot id: ', extract(x, 'root id: ([0-9a-f]{32})'), '\n')
+    FROM s3('${url}recovery/$incarnation/table', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')"
+# Each time another row, because an insert that is deduplicated commits nothing.
+end=$((SECONDS + 60))
+k=2
+while ((SECONDS < end)) && [[ -z $(sql "INSERT INTO gone_1 VALUES ($k)") ]]; do ((++k)); done
+function show_refusal()
+{
+    wait_for "SELECT zookeeper_exception LIKE '%was dropped or recovered, but Keeper still has it%' FROM system.replicas
+        WHERE database = currentDatabase() AND table = 'gone_1'"
+    sql "INSERT INTO gone_1 VALUES (0)" | grep -oE "\([A-Z_]{4,}\)" | tail -n 1
+}
+show_refusal
+sql "DETACH TABLE gone_1"
+sql "ATTACH TABLE gone_1"
+show_refusal
+create gone_2 gone 1 | grep -oE "Cannot create a replica|was dropped or recovered, but Keeper still has it|\([A-Z_]{4,}\)" | sort -u
+# The audit after the test needs a table that is good.
+curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "${url}recovery/$incarnation/end"
+sql "DETACH TABLE gone_1"
+sql "ATTACH TABLE gone_1"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'gone_1'"
+sql "SELECT min(k) FROM gone_1"

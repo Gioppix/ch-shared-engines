@@ -1,7 +1,7 @@
 -- inserts do not wait, a statement does
-0
-0
+2
 1
+2
 -- a delta contains the entries as they are in Keeper
 1	0
 -- a writer stops after its delta: the next one goes on from there
@@ -17,6 +17,7 @@
 1
 -- Keeper does not have an entry that the object storage has, and no process remembers it
 (TABLE_IS_READ_ONLY)
+(BAD_ARGUMENTS)
 2
 3
 5

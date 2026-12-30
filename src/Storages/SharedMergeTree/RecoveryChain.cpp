@@ -10,6 +10,7 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/threadPoolCallbackRunner.h>
 
+#include <algorithm>
 #include <utility>
 
 
@@ -290,7 +291,10 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
             step = findNextStep(objects, *first, beginning, last_position, names);
         }
         if (step == Step::End)
+        {
+            result.has_end = std::ranges::contains(names, incarnation_end_name);
             return result;
+        }
     }
 }
 
@@ -527,9 +531,13 @@ void removeReplacedRecoveryObjects(
 FoldedState RecoveryChain::fold(UInt64 token_window) &&
 {
     StateFold result(std::move(state), token_window);
-    for (const auto & delta : deltas)
+    for (auto & next : deltas)
+    {
+        /// Free it as soon as it is applied, because the records in the result need as much memory again.
+        const auto delta = std::move(next);
         for (const auto & entry : delta.entries)
             result.apply(entry.number, parseRecord<LogEntry>(entry.text));
+    }
     return std::move(result).finish();
 }
 

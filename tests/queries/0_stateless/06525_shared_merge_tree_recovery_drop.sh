@@ -9,7 +9,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end"' EXIT
+trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end; SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup"' EXIT
 
 # When the last replica of a table with recovery is dropped, the object storage gets the rest of the log and the end of the table, before
 # anything is removed from Keeper.
@@ -86,6 +86,11 @@ sql "SELECT count() FROM system.zookeeper WHERE path = '$root' AND name = 'a'"
 echo "-- a drop that was interrupted is finished by the next CREATE, which writes the end first"
 create b 1
 incarnation=$(get_incarnation b)
+function get_node()
+{
+    sql "SELECT value FROM system.zookeeper WHERE path = '$root/b${2:-}' AND name = '$1'"
+}
+older=$(get_node recovery)
 sql "DETACH TABLE b_1; ATTACH TABLE b_1"
 sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_end"
 sql "DROP TABLE b_1 SYNC" &
@@ -97,13 +102,30 @@ sql "CREATE TABLE b_3 (k UInt64) ENGINE = SharedMergeTree('$root/b', '3') ORDER 
     grep -oE "while finishing the drop of the previous table|has its data in the bucket|\([A-Z_]{4,}\)" | sort -u
 echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
-# A delta that this Keeper does not know. Others can have the table then, so there is no end.
+# Keeper can have started with an older copy of its data. Others can have the table then, so there is no end. The DROP is repeated all the time,
+# so what it sees between two changes of the nodes must not look complete.
+function refuse_older()
+{
+    echo "$1"
+    create b 2 | grep -oE "is newer in the object storage than in Keeper|\([A-Z_]{4,}\)" | sort -u
+}
+recovery=$(get_node recovery)
+# The entry after it is the one of the `DROP` itself. An older copy has neither of them.
+last=log-$(printf %010d "$(sql "SELECT extract(value, 'position: ([0-9]+)') FROM system.zookeeper WHERE path = '$root/b' AND name = 'recovery'")")
+own=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$root/b/log'")
+[[ "$own" > "$last" ]] || echo "unexpected entries: $last, $own"
+entry=$(get_node "$last" /log)
+$CLICKHOUSE_KEEPER_CLIENT -q "rm '$root/b/log/$own'; rm '$root/b/log/$last'; set '$root/b/recovery' '$older'"
+refuse_older "the last entry is missing"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$root/b/recovery' '$(sed -E 's/id: [0-9a-f]{32}/id: 00000000000000000000000000000000/' <<< "$older")'; create '$root/b/log/$last' '$entry'"
+refuse_older "another entry at the position"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$root/b/recovery' '$recovery'"
 delta=$(sql "SELECT _file FROM s3('$prefix/recovery/$incarnation/delta-*', 'clickhouse', 'clickhouse', 'One')")
 position=$(sql "SELECT extract(value, 'position: ([0-9]+)') FROM system.zookeeper WHERE path = '$root/b' AND name = 'recovery'")
 newer="recovery/$incarnation/${delta%-*}-$(printf '%020d' "$position")"
 sql "INSERT INTO FUNCTION s3('$prefix/$newer', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
     SELECT x FROM s3('$prefix/recovery/$incarnation/$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')"
-create b 2 | grep -oE "is newer in the object storage than in Keeper|\([A-Z_]{4,}\)" | sort -u
+refuse_older "a delta after the last entry"
 delete_object "$newer"
 sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end"
 create b 2
@@ -135,12 +157,35 @@ sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/$start', 'clickhouse
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$root' AND name = 'e'"
 count_objects "recovery/$incarnation/end*"
 
+function write_successor()
+{
+    sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/end', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+        SELECT 'format version: 1\ndecision: successor\nroot id: $(printf 'a%.0s' {1..32})\nsuccessor: $(printf 'b%.0s' {1..32})\n'"
+}
+echo "-- the table was recovered in another place before the drop: only the local table goes"
+create f 1
+sql "INSERT INTO f_1 VALUES (1)"
+incarnation=$(get_incarnation f)
+write_successor
+sql "DROP TABLE f_1 SYNC"
+sql "SELECT count(), countIf(name LIKE 'dropping-%') FROM system.zookeeper
+    WHERE path = '$root/f' AND (name LIKE 'dropping-%' OR name LIKE 'table-%' OR name IN ('log', 'recovery'))"
+delete_object "recovery/$incarnation/end"
+create f 2
+sql "SELECT k FROM f_2"
+sql "SYSTEM DROP REPLICA '1' FROM TABLE f_2"
+sql "DROP TABLE f_2 SYNC"
+
 echo "-- the table was recovered in another place, so its nodes and objects stay"
 create c 1
 incarnation=$(get_incarnation c)
-sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/end', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
-    SELECT 'format version: 1\ndecision: successor\nroot id: $(printf 'a%.0s' {1..32})\nsuccessor: $(printf 'b%.0s' {1..32})\n'"
-sql "DROP TABLE c_1 SYNC"
+# Between the beginning of the drop and its first look at the object storage.
+sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_cleanup"
+sql "DROP TABLE c_1 SYNC" &
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$root/c' AND name LIKE 'dropping-%'"
+write_successor
+sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup"
+wait
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/c' AND (name LIKE 'dropping-%' OR name IN ('log', 'recovery'))"
 # The end was there first. Then the deltas can be deleted already, and nobody would delete another one.
 count_objects "recovery/$incarnation/delta-*"

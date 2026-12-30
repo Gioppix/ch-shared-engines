@@ -6,3 +6,10 @@ empty
 insert
 1	0
 2	3
+-- Keeper does not know that the table was dropped
+(TABLE_IS_READ_ONLY)
+(TABLE_IS_READ_ONLY)
+(TABLE_IS_READ_ONLY)
+Cannot create a replica
+was dropped or recovered, but Keeper still has it
+1

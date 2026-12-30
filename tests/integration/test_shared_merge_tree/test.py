@@ -22,7 +22,8 @@ RETAINED = {
     "test_partition_commands_of_a_view": (21, 77),
     "test_another_server_executes_the_statement_meanwhile": (22, 80),
     "test_replicas_in_two_shards_of_a_cluster": (23, 85),
-    "test_objects_of_dropped_tables_are_deleted": (25, 26),
+    "test_another_server_wants_the_name_of_a_table_without_a_session": (24, 86),
+    "test_objects_of_dropped_tables_are_deleted": (26, 27),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -749,6 +750,29 @@ def test_replicas_in_two_shards_of_a_cluster():
     node1.query("DROP TABLE sharded ON CLUSTER shards SYNC")
 
 
+def test_another_server_wants_the_name_of_a_table_without_a_session():
+    """Keeper has no memory for a new session of the table, but its server shows that it is alive. Another server that wants its name waits for
+    the next sign, and does not get it."""
+    path = "/clickhouse/tables/7b1d0a52-93c4-4e0f-8a56-2f6c1e9d3b70/s1"
+    create = f"CREATE TABLE {{}} (k UInt64) ENGINE = SharedMergeTree('{path}', '1') ORDER BY k SETTINGS storage_policy = 's3'"
+    node1.query(create.format("owner"))
+    get_epoch = f"SELECT extract(value, 'epoch: ([0-9a-f]+)') FROM system.zookeeper WHERE path = '{path}/members' AND name = '1'"
+    epoch = node1.query(get_epoch).strip()
+
+    def wait_for(query, expected):
+        node1.query_with_retry(query, retry_count=240, sleep_time=0.5, check_callback=lambda result: result.strip() == expected)
+        assert node1.query(query).strip() == expected
+
+    node1.query("SYSTEM ENABLE FAILPOINT smt_join_out_of_memory")
+    node1.query("SYSTEM RECONNECT ZOOKEEPER")
+    wait_for(f"SELECT version > 0 FROM system.zookeeper WHERE path = '{path}/epochs/{epoch}' AND name = 'alive'", "1")
+    assert "its owner has shown up again" in node2.query_and_get_error(create.format("another"))
+    node1.query("SYSTEM DISABLE FAILPOINT smt_join_out_of_memory")
+    wait_for("SELECT is_readonly FROM system.replicas WHERE table = 'owner'", "0")
+    assert node1.query(get_epoch).strip() == epoch
+    node1.query("DROP TABLE owner SYNC")
+
+
 def test_objects_of_dropped_tables_are_deleted():
     """The server that drops the last replica is killed in the middle, and the one that goes on is killed before it deletes the first
     objects. Tables that the tests above have dropped go, too. The table `t` stays, the audit after the test reads all of it."""
@@ -778,7 +802,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 24
+        assert len(incarnations) == 25
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
@@ -800,7 +824,7 @@ def test_objects_of_dropped_tables_are_deleted():
 
     create("x", path)
     incarnation = node1.query(incarnation_of()).strip()
-    dropped = f"SELECT state, last_error LIKE '%can be recovered%' FROM system.shared_merge_tree_dropped WHERE incarnation = '{incarnation}'"
+    dropped = f"SELECT state, last_error LIKE '%that says that it was dropped%' FROM system.shared_merge_tree_dropped WHERE incarnation = '{incarnation}'"
     for k in range(3):
         node1.query(f"INSERT INTO x VALUES ({k})")
     # A table that can be recovered has more objects here from the beginning.

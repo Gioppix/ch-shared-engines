@@ -776,6 +776,15 @@ public:
     /// For an `ALTER` whose commands reach the table one after the other. Throws if the engine cannot do that in this context.
     virtual void checkSeveralAlterCommandsArePossible(const ContextPtr & /*query_context*/) const {}
 
+    /// For a replica of a `Replicated` database that has skipped queries and keeps its table. Takes over from the definition in the database what
+    /// every replica changes for itself, such as settings and comments. Returns false if the structure is another one. An engine with its own copy
+    /// of the structure in Keeper waits until this replica has it. Throws if that is not the case after `timeout_ms`, or if `check_stopped` throws.
+    virtual bool updateFromReplicatedDefinition(
+        const ASTPtr & /*create_query*/, const ContextPtr & /*query_context*/, UInt64 /*timeout_ms*/, const std::function<void()> & /*check_stopped*/)
+    {
+        return true;
+    }
+
     virtual void setMutationCSN(const String & /*mutation_id*/, UInt64 /*csn*/);
 
     /// Cancel a part move to shard.

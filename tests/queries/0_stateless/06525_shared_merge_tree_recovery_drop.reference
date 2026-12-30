@@ -12,6 +12,13 @@ has its data in the bucket
 while finishing the drop of the previous table
 1 0
 1
+the last entry is missing
+(TABLE_IS_READ_ONLY)
+is newer in the object storage than in Keeper
+another entry at the position
+(TABLE_IS_READ_ONLY)
+is newer in the object storage than in Keeper
+a delta after the last entry
 (TABLE_IS_READ_ONLY)
 is newer in the object storage than in Keeper
 1 1
@@ -25,6 +32,9 @@ is newer in the object storage than in Keeper
 (CORRUPTED_DATA)
 it is not known whether there are others
 0
+1
+-- the table was recovered in another place before the drop: only the local table goes
+3	0
 1
 -- the table was recovered in another place, so its nodes and objects stay
 3

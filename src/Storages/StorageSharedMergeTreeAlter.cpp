@@ -14,7 +14,10 @@
 #include <Interpreters/MutationsInterpreter.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/ASTAlterQuery.h>
+#include <Parsers/ASTColumnDeclaration.h>
+#include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTIdentifier.h>
+#include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
@@ -53,6 +56,7 @@ namespace ErrorCodes
     extern const int READONLY_SETTING;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
@@ -678,6 +682,77 @@ StorageSharedMergeTree::SchemaChange StorageSharedMergeTree::getMetadataWithSche
     return result;
 }
 
+void StorageSharedMergeTree::takeSettingsAndComments(const ASTPtr & create_query, const ContextPtr & query_context)
+{
+    const auto & create = create_query->as<const ASTCreateQuery &>();
+    const auto current = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    const auto get_text = [](const IAST * comment) { return comment ? comment->as<const ASTLiteral &>().value.safeGet<String>() : String{}; };
+
+    AlterCommands commands;
+    if (const auto comment = get_text(create.comment); comment != current->comment)
+    {
+        auto & command = commands.emplace_back();
+        command.type = AlterCommand::COMMENT_TABLE;
+        command.comment = comment;
+    }
+    for (const auto & child : create.columns_list->columns->children)
+    {
+        const auto & declaration = child->as<const ASTColumnDeclaration &>();
+        const auto comment = get_text(declaration.getComment().get());
+        const auto * column = current->columns.tryGet(declaration.name);
+        if (!column || column->comment == comment)
+            continue;
+        auto & command = commands.emplace_back();
+        command.type = AlterCommand::COMMENT_COLUMN;
+        command.column_name = declaration.name;
+        command.comment = comment;
+    }
+
+    /// No `ALTER` can change these, see `checkAlterIsPossible`.
+    const std::array<std::string_view, 5> fixed{
+        "storage_policy", "disk", "index_granularity", "index_granularity_bytes", recovery_setting_name};
+    const auto own_settings = current->getSettingsChanges();
+    const auto & own = own_settings ? own_settings->as<const ASTSetQuery &>().changes : SettingsChanges{};
+    const auto & stored = create.storage && create.storage->settings ? create.storage->settings->changes : SettingsChanges{};
+    AlterCommand modify;
+    modify.type = AlterCommand::MODIFY_SETTING;
+    for (const auto & change : stored)
+        if (const auto * value = own.tryGet(change.name); !std::ranges::contains(fixed, change.name) && (!value || *value != change.value))
+            modify.settings_changes.push_back(change);
+    if (!modify.settings_changes.empty())
+        commands.push_back(std::move(modify));
+    AlterCommand reset;
+    reset.type = AlterCommand::RESET_SETTING;
+    for (const auto & change : own)
+        if (!std::ranges::contains(fixed, change.name) && !stored.tryGet(change.name))
+            reset.settings_resets.insert(change.name);
+    if (!reset.settings_resets.empty())
+        commands.push_back(std::move(reset));
+
+    if (commands.empty())
+        return;
+    LOG_INFO(log, "Takes {} changes of settings and comments from the definition in the database, because this replica has skipped them", commands.size());
+    const auto timeout = query_context->getSettingsRef()[Setting::lock_acquire_timeout];
+    const auto ddl_guard = DatabaseCatalog::instance().getDDLGuardForStorage(shared_from_this(), timeout);
+    if (!ddl_guard)
+        throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Another statement is changing the table for too long");
+    auto table_lock_holder = lockForAlter(timeout);
+    commands.prepare(*current, (*getSettings())[MergeTreeSetting::share_nested_offsets]);
+    checkAlterIsPossible(commands, query_context);
+    alterLocally(commands, query_context, table_lock_holder);
+}
+
+bool StorageSharedMergeTree::updateFromReplicatedDefinition(
+    const ASTPtr & create_query, const ContextPtr & query_context, UInt64 timeout_ms, const std::function<void()> & check_stopped)
+{
+    const auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::updateFromReplicatedDefinition");
+    /// Right after a start, the table can still have the structure of its file. The comment of a column that it does not know yet would be lost.
+    repeatInSession(timeout_ms, check_stopped, [&](const auto & joined, const auto & check) { updater->waitForHead(joined, check); });
+    takeSettingsAndComments(create_query, query_context);
+    const auto current = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    return hasStructure(create_query, *current);
+}
+
 void StorageSharedMergeTree::checkSchema(const Schema & schema) const
 {
     const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
@@ -710,8 +785,11 @@ void StorageSharedMergeTree::applySchema(const Schema & schema, bool is_new)
             return;
         }
 
-        /// It was checked by whoever has written it. A replica must not refuse it because of its own settings.
-        setPropertiesAndResetSerializationHints(change.metadata, *current, /*attach=*/ true);
+        /// It was checked by whoever has written it. A replica must not refuse it because of its own settings. Or because the sorting key has
+        /// got a column that is not new: a recovered table is back at the key before the `ALTER` that was lost.
+        auto previous = *current;
+        previous.sorting_key = change.metadata.sorting_key;
+        setPropertiesAndResetSerializationHints(change.metadata, previous, /*attach=*/ true);
         ++schema_generation;
         LOG_INFO(log, "Changed the metadata version from {} to {}", version, schema.version);
     }
