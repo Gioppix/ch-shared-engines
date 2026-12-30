@@ -3,6 +3,7 @@
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 #include <Interpreters/Context_fwd.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMarks.h>
 #include <Common/Logger_fwd.h>
 #include <base/types.h>
 
@@ -22,14 +23,16 @@ namespace DB
 
 /** Shows in the object storage that the tables of a root are in use: one of its servers writes the object `recovery_cross/<root id>/alive`
   * in each period, right after it has written to Keeper. Only its age matters. A server with the wrong Keeper configuration sees it, and
-  * does not recover these tables by mistake, see "Is the old side alive?" in `RECOVERY.md`.
+  * does not recover these tables by mistake, see "Is the old side alive?" in `RECOVERY.md`. The same server writes the next of the
+  * `SharedMergeTreeMarks` then.
   */
 class SharedMergeTreeSignOfLife : private boost::noncopyable
 {
 public:
     /// `prefix` is the key prefix of the disk. Each place in the object storage needs its own sign, because a recovery sees only one.
     SharedMergeTreeSignOfLife(
-        const ContextPtr & context_, String zookeeper_name_, String root_, const String & place, ObjectStoragePtr storage_, String prefix_);
+        const ContextPtr & context_, String zookeeper_name_, String root_, const String & place, const String & bucket, ObjectStoragePtr storage_,
+        String prefix_);
 
     void stop();
 
@@ -62,6 +65,7 @@ private:
     const LoggerPtr log;
     /// Only for the task.
     Turn turn;
+    SharedMergeTreeMarks marks;
     BackgroundSchedulePoolTaskHolder task;
 };
 

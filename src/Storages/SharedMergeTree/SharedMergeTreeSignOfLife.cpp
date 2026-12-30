@@ -75,7 +75,8 @@ void SharedMergeTreeSignOfLife::Turn::look(zkutil::ZooKeeper & keeper, const std
 }
 
 SharedMergeTreeSignOfLife::SharedMergeTreeSignOfLife(
-    const ContextPtr & context_, String zookeeper_name_, String root_, const String & place, ObjectStoragePtr storage_, String prefix_)
+    const ContextPtr & context_, String zookeeper_name_, String root_, const String & place, const String & bucket, ObjectStoragePtr storage_,
+    String prefix_)
     : context(context_->getGlobalContext())
     , zookeeper_name(std::move(zookeeper_name_))
     , root(std::move(root_))
@@ -83,6 +84,7 @@ SharedMergeTreeSignOfLife::SharedMergeTreeSignOfLife(
     , prefix(std::move(prefix_))
     , log(getLogger("SharedMergeTreeSignOfLife"))
     , turn(root, sipHash128String(place))
+    , marks(root, bucket, prefix)
 {
     task = context->getSchedulePool()->createTask(StorageID::createEmpty(), "SharedMergeTreeSignOfLife", [this] { run(); });
     task->activateAndSchedule();
@@ -105,6 +107,7 @@ void SharedMergeTreeSignOfLife::run()
             const SharedMergeTreeRecoveryObjects objects(
                 storage, fmt::format("{}recovery_cross/{}/", prefix, root_id), context->getReadSettings(), context->getWriteSettings());
             objects.touch("alive");
+            marks.write(*keeper, objects);
         });
     }
     catch (...)

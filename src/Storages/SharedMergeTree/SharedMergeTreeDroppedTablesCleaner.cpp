@@ -659,7 +659,7 @@ void SharedMergeTreeDroppedTablesCleaner::addSignOfLife(
     if (!is_shut_down && !signs_of_life.contains(location))
         signs_of_life.emplace(location, std::make_shared<SharedMergeTreeSignOfLife>(
             context, location.zookeeper_name, location.root, location.endpoint + "\n" + location.bucket + "\n" + location.prefix,
-            object_storage, (std::filesystem::path(location.prefix) / "").string()));
+            location.bucket, object_storage, (std::filesystem::path(location.prefix) / "").string()));
 }
 
 void SharedMergeTreeDroppedTablesCleaner::wakeup()
