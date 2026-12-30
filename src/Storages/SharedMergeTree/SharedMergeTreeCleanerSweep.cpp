@@ -5,7 +5,6 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
-#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -171,7 +170,6 @@ bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
     }
     if (!sweep->orphans.empty())
     {
-        storage.recovery->compareBeforeSweep(*joined);
         const auto lease = takeLease(*joined);
         if (!lease)
             return go_on_later();

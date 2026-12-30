@@ -15,7 +15,6 @@ trap '
         SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op;
         SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome;
         SYSTEM DISABLE FAILPOINT smt_session_pause;
-        SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime;
     "
     ' EXIT
 
@@ -108,9 +107,14 @@ function remove_object()
 }
 
 # Without the state of the table.
+function select_data_objects()
+{
+    sql "SELECT $2 FROM s3('$(get_directory "$1" | sed 's|/recovery/|/*/|')/**', 'clickhouse', 'clickhouse', 'One') WHERE _path NOT LIKE '%/recovery/%'"
+}
+
 function count_data_objects()
 {
-    sql "SELECT count() FROM s3('$(get_directory "$1" | sed 's|/recovery/|/*/|')/**', 'clickhouse', 'clickhouse', 'One') WHERE _path NOT LIKE '%/recovery/%'"
+    select_data_objects "$1" "count()"
 }
 
 function close_generation()
@@ -224,6 +228,7 @@ sql "ALTER TABLE u_1 DROP PARTITION 1"
 # Without the request, Keeper looks as if it had lost the entry, and with another delta, the object storage has it.
 sql "SYSTEM ENABLE FAILPOINT smt_keep_unknown_outcome"
 sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_before_op"
+objects=$(select_data_objects u _path | sort)
 expect UNKNOWN_STATUS_OF_INSERT "" "INSERT INTO u_1 SETTINGS insert_keeper_max_retries = 0 VALUES (3)"
 position=$(get_position u)
 write_other_delta u "$position"
@@ -239,7 +244,7 @@ for _ in {1..20}; do
     [[ $(count_data_objects u) == "$before" ]] || { echo "objects were deleted"; break; }
     sleep 0.1
 done
-# Now Keeper is right, and the insert has failed. But the session that has sent it is over, so only a sweep deletes the objects.
+# Now Keeper is right, and the insert has failed. But the session that has sent it is over, so its objects stay.
 remove_object "$delta"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
 # It waits for the outcome of the insert.
@@ -247,15 +252,12 @@ sql "DETACH TABLE u_1 SYNC"
 [[ $(count_data_objects u) == "$before" ]] || echo "objects were deleted"
 sql "ATTACH TABLE u_1"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
-sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
-sql "SYSTEM START CLEANUP u_1"
-for _ in {1..300}; do
-    [[ $(count_data_objects u) -lt $before ]] && break
-    sleep 0.1
-done
-[[ $(count_data_objects u) -lt $before ]] || echo "the objects are still there"
-sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
 sql "SELECT k FROM u_1"
+# No sweep looks at a table with recovery yet, and the audit after the test must not find them.
+endpoint=$(sql "SELECT extract(value, 'endpoint: ([^\\n]*)') FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' LIMIT 1 FORMAT TSV")
+for object in $(comm -13 <(echo "$objects") <(select_data_objects u _path | sort)); do
+    remove_object "${endpoint%/}/$object"
+done
 
 echo "-- somebody recovers the table in another Keeper: nothing is deleted any more"
 create c 1 10000

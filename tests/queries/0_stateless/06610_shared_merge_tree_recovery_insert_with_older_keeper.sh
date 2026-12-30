@@ -11,7 +11,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # An insert is committed, and its reply is lost. Then Keeper starts with a copy of its data from before the insert, so the next session says
 # that the insert has failed. But another replica has read the entry before, and its delta arrives in the object storage after that. A
-# recovery takes the part from the delta, so its objects must still be there. Neither the insert nor a sweep may delete them.
+# recovery takes the part from the delta, so its objects must still be there.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 root="/clickhouse/shared_merge_tree"
@@ -25,7 +25,7 @@ function sql()
 function disable_failpoints()
 {
     for name in smt_commit_write_zk_fail_after_op smt_keep_unknown_outcome smt_insert_pause_before_resolve smt_insert_pause_before_send \
-        smt_updater_pause smt_session_pause smt_orphans_have_no_lifetime; do
+        smt_updater_pause smt_session_pause; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -48,7 +48,7 @@ function keeper()
 
 function get_nodes()
 {
-    sql "SELECT path || '/' || name FROM system.zookeeper WHERE path IN ('$path/$t/parts', '$path/$t/tokens') ORDER BY 1"
+    sql "SELECT path || '/' || name FROM system.zookeeper WHERE path IN ('$path/$t/parts', '$path/$t/deduplication_hashes') ORDER BY 1"
 }
 
 for t in given_up refused; do
@@ -57,7 +57,7 @@ for t in given_up refused; do
         # The period is long, so only the statements write deltas.
         sql "CREATE TABLE ${t}_$i (k UInt64) ENGINE = SharedMergeTree('$path/$t', '$i') ORDER BY k
             SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000,
-                shared_merge_tree_disable_merges_and_mutations_assignment = 1, shared_merge_tree_sweep_period = 1"
+                shared_merge_tree_disable_merges_and_mutations_assignment = 1"
     done
     incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$t' AND name LIKE 'table-%'")
     url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/')
@@ -65,8 +65,8 @@ for t in given_up refused; do
     url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
     sql "INSERT INTO ${t}_1 VALUES (1)"
     sql "SYSTEM SYNC REPLICA ${t}_2"
-    # An ALTER waits until the object storage has everything before it.
-    sql "ALTER TABLE ${t}_2 MODIFY COMMENT 'x'"
+    # An ALTER of the structure waits until the object storage has its entry, and with it everything before.
+    sql "ALTER TABLE ${t}_2 COMMENT COLUMN k 'x'"
     nodes=$(get_nodes)
     last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$path/$t/log'")
     recovery="FROM system.zookeeper WHERE path = '$path/$t' AND name = 'recovery'"
@@ -129,13 +129,6 @@ for t in given_up refused; do
 
     # Now the delta of the other server arrives.
     sql "INSERT INTO FUNCTION s3('${url}recovery/$incarnation/$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT base64Decode('$content')"
-    if [[ $t == given_up ]]; then
-        # For this Keeper, the objects of the part belong to nobody. The other replica has compared the log before the delta was there. In the
-        # second case, its own insert is another entry with the same number, so it stops anyway.
-        sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
-        wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '${t}_2'"
-        sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
-    fi
     keeper "rmr '$path/$t' 1000"
     sql "DETACH TABLE ${t}_2"
     sql "ATTACH TABLE ${t}_2"

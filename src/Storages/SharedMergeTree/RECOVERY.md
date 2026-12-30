@@ -330,7 +330,7 @@ It has the same `root id` as before, but it lacks what came later: entries, tabl
 
 | What deletes | What stops it |
 |---|---|
-| The cleaner and the sweeps of a table in use | Each new session compares the log in Keeper with the chain in the object storage. If that one is newer, or the generation is closed, the table is readonly. Before each deletion, `lookBeforeDeletion` reads the end of the generation again. A sweep compares the whole chain again before it deletes: a delta that was sent under the previous Keeper can arrive after the session has compared, and name an insert that this Keeper does not know. An orphan is at least one day old, and no request takes so long |
+| The cleaner and the sweeps of a table in use | Each new session compares the log in Keeper with the chain in the object storage. If that one is newer, or the generation is closed, the table is readonly. Before each deletion, `lookBeforeDeletion` reads the end of the generation again. **A sweep leaves a table with recovery alone until its proof covers the chain** (section 10 of `ARCHITECTURE.md`, step 2): a delta that was sent under the previous Keeper can arrive after the session has compared, and name an insert that this Keeper does not know. Until then the objects of a commit whose reply was lost stay |
 | Old bases and deltas | The same look |
 | The end of a `DROP TABLE` that was cut off | `end` is written once. If it names a successor, the nodes and the objects stay. The same if a delta has entries that this Keeper does not have. Then `end` is not written |
 | The cleaner of dropped tables | `end`, `after-drop`, the `root id`, and rule 5 of "Who may delete": Keeper has to know the last incarnation |
