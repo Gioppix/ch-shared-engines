@@ -43,6 +43,8 @@ public:
     bool hasProblem() const { return has_problem; }
     /// Of the table that was checked last.
     bool isOn() const { return generation != 0; }
+    /// Before that, nobody knows whether the table has recovery.
+    bool wasChecked() const { return was_checked; }
     /// For how many seconds the object storage lacks an entry of the log. `run` finds that out, so it can be some seconds old.
     UInt64 getDelaySeconds() const;
     /// The same for an entry that was committed at this moment, by the clock of Keeper.
@@ -94,6 +96,7 @@ private:
 
     /// Of the table that was checked last. The generation is 0 before that, and for a table without recovery.
     std::atomic<UInt64> generation = 0;
+    std::atomic<bool> was_checked = false;
     /// The object storage has all entries up to this one, and Keeper knows that.
     std::atomic<Int64> position = -1;
     /// The first entry that the object storage lacks, and when it was committed.

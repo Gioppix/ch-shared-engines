@@ -365,7 +365,7 @@ def read_delta(data):
     return fields["from id"], entries
 
 
-FEATURES = {"recovery draft"}
+FEATURES = {"recovery"}
 
 
 def read_state(data):

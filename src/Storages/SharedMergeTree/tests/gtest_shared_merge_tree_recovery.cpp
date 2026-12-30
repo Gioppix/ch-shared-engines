@@ -1198,7 +1198,7 @@ TEST(SharedMergeTreeRecoveryState, Formats)
     const auto state = withSegment(std::move(folded));
     const auto text = serializeRecord(state);
     EXPECT_EQ(text,
-        "format version: 1\nincarnation: " + root_a + "\nfeature: recovery draft\ngeneration: 1\nposition: 2\nid: " + epoch_a + "-i1\n"
+        "format version: 1\nincarnation: " + root_a + "\nfeature: recovery\ngeneration: 1\nposition: 2\nid: " + epoch_a + "-i1\n"
         "metadata version: 0\nmetadata: metadata 0\ncolumns: columns 0\nnext: 0\ntoken window: 100\nsegments: 1\n"
         "partition: all\t1\npart: all_0_0_0\t" + epoch_a + "-i0\t0\npart: all_1_1_0\t" + epoch_a + "-i1\t0\n"
         "token: x\tall_0_0_0\t" + epoch_a + "-i0\t0\ntoken: y\tall_1_1_0\t" + epoch_a + "-i1\t1\n"
@@ -1212,7 +1212,7 @@ TEST(SharedMergeTreeRecoveryState, Formats)
     EXPECT_THROW(parseRecord<TableState>(change(text, "partition: all\t1", "partition: all\t0")), Exception);
     EXPECT_THROW(parseRecord<TableState>(change(text, "\topen\t0", "\topen\t1")), Exception);
     /// Without the list, the recovered table would not have its features.
-    EXPECT_THROW(parseRecord<TableState>(change(text, "feature: recovery draft\n", "")), Exception);
+    EXPECT_THROW(parseRecord<TableState>(change(text, "feature: recovery\n", "")), Exception);
     /// This says that a newer server can read it, whatever else the feature changes.
     try
     {

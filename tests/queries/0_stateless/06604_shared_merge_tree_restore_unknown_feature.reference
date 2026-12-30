@@ -1,6 +1,6 @@
-recovery draft
+recovery
 -- a feature that this version does not know
-recovery draft, future
+recovery, future
 Unknown required SharedMergeTree feature 'future'
 Unknown required SharedMergeTree feature \'future\'
 the objects are the same
@@ -9,6 +9,6 @@ the objects are the same
 1	10
 2	20
 recovered
-['recovery draft']
-recovery draft
+['recovery']
+recovery
 3	60

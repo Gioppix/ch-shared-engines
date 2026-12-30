@@ -389,7 +389,7 @@ class Audit:
         self.refs = {}
         self.epochs = {}
         self.root_ids = {}
-        # The tables with the feature `recovery draft`, and what their first state has to contain.
+        # The tables with the feature `recovery`, and what their first state has to contain.
         self.recovery = {}
         self.recovery_objects = defaultdict(dict)
         # The entries in the index by path, each with its hash, and the sizes of the blobs of dropped tables.
@@ -969,7 +969,7 @@ class Audit:
         layout = self.k.fields(f"{table}/format", {"layout version": 1}, repeated={"feature": 1})
         features = [name for (name,) in layout["feature"]]
         require(
-            layout["layout version"] == "1" and features in ([], ["recovery draft"]), f"unsupported table format {table}"
+            layout["layout version"] == "1" and features in ([], ["recovery"]), f"unsupported table format {table}"
         )
         cleaning = self.k.fields(f"{table}/cleaning", {}, repeated={"uid": 1})
         for (uid,) in cleaning["uid"]:
@@ -1683,7 +1683,7 @@ class Audit:
             "metadata version": "0",
             "next": "0",
             "epoch": [[creator, "closed", "0"]],
-            "feature": [["recovery draft"]],
+            "feature": [["recovery"]],
         }
         expected |= {key: [] for key in ("mutation", "partition", "part", "detached", "token", "committed")}
         fields = {

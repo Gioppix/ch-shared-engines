@@ -62,7 +62,7 @@ function change_state()
 }
 
 echo "-- a feature that this version does not know"
-change_state "feature: recovery draft\n" "feature: recovery draft\nfeature: future\n"
+change_state "feature: recovery\n" "feature: recovery\nfeature: future\n"
 get_features "$incarnation/$first"
 before=$(list)
 sql "SYSTEM RESTORE REPLICA t FORCE" | grep -oE "Unknown required SharedMergeTree feature '[a-z ]*'" | uniq

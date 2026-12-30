@@ -395,10 +395,10 @@ TEST(SharedMergeTreeRecords, RecoverableTable)
     Format format;
     EXPECT_FALSE(format.has(Format::recovery));
     format.features.emplace_back(Format::recovery);
-    const String format_text = "format version: 1\nlayout version: 1\nfeature: recovery draft\n";
+    const String format_text = "format version: 1\nlayout version: 1\nfeature: recovery\n";
     EXPECT_EQ(serializeRecord(format), format_text);
     EXPECT_TRUE(parseRecord<Format>(format_text).has(Format::recovery));
-    EXPECT_THROW(parseRecord<Format>(format_text + "feature: recovery draft\n"), Exception);
+    EXPECT_THROW(parseRecord<Format>(format_text + "feature: recovery\n"), Exception);
 
     const auto id = AttemptID{epoch, 'f', 0}.toString();
     auto text = [&](const String & generation, const String & state, const String & last, const String & id_line)

@@ -164,7 +164,10 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
     zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid)
 {
     if (!table.hasRecovery())
+    {
+        was_checked = true;
         return {};
+    }
 
     auto find_problem = [&] -> std::optional<Problem>
     {
@@ -218,6 +221,7 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             deltas_after_base = chain->deltas;
             position = read.recovery.position;
             generation = read.recovery.generation;
+            was_checked = true;
             storage.showSignOfLife();
             return {};
         }
