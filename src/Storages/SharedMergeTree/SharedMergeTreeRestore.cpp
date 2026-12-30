@@ -152,6 +152,9 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
         if (!source || source->incarnation != record.source || source->table_path != target.table_path || source->shards != record.shards)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The object storage has no matching description of the table {}", record.source);
 
+        /// Somebody else can have reserved the path.
+        checkCanRead(*source);
+        callbacks.check_cancelled();
         const auto generation = closeGeneration(keeper, *source);
         if (!generation)
             giveUp(keeper, *reservation, ErrorCodes::TABLE_IS_READ_ONLY,
@@ -196,7 +199,7 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
             std::ranges::count_if(first->folded.records, [](const auto & part) { return part.unconfirmed.has_value(); }));
         callbacks.check_cancelled();
     }
-    table.publishRecoveredTable(keeper, *reservation);
+    table.publishRecoveredTable(keeper, *reservation, tree);
     return false;
 }
 
@@ -213,6 +216,7 @@ void SharedMergeTreeRestore::reserve(zkutil::ZooKeeper & keeper)
         source = findSource();
         if (!target.is_forced)
             checkNotInUse(keeper, source);
+        checkCanRead(source);
     }
     catch (...)
     {
@@ -297,6 +301,21 @@ void SharedMergeTreeRestore::checkNotInUse(zkutil::ZooKeeper & keeper, const Tab
         for (const auto * prefix : {"first-", "start-", "base-", "delta-"})
             if (object.name.starts_with(prefix))
                 check(object, object.name);
+}
+
+void SharedMergeTreeRestore::checkCanRead(const TableObject & source)
+{
+    if (readable_source == source.incarnation)
+        return;
+    const auto objects = callbacks.get_recovery_objects(source.incarnation);
+    const auto generation = findRecoverableGeneration(objects);
+    auto chain = generation ? readRecoveryChain(objects, *generation) : std::nullopt;
+    /// The table has just turned its recovery off, and `closeGeneration` finds that, too.
+    if (!chain)
+        return;
+    const auto token_window = chain->state.token_window;
+    std::move(*chain).fold(token_window);
+    readable_source = source.incarnation;
 }
 
 std::optional<UInt64> SharedMergeTreeRestore::closeGeneration(zkutil::ZooKeeper & keeper, const TableObject & source) const

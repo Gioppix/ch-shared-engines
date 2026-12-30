@@ -40,6 +40,9 @@ PART = (
     f"name: p_1_1_1\nuid: {UID}\nrows: 1\nbytes: 4\nuncompressed bytes: 4\nmetadata version: 0\n"
     f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nmetadata hash: {HASH}\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata.packed\n"
 )
+# When all objects were written, if a test says nothing else.
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+WRITTEN = int(NOW.timestamp())
 SCHEMA = b"metadata format version: 1\nmode: 0\nsign column: \nprimary key: a\n"
 
 
@@ -707,8 +710,9 @@ class AuditTest(unittest.TestCase):
         rewritten_objects=(),
         repeat=None,
         pause=lambda: None,
+        times=None,
     ):
-        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        now = NOW
         stat = SimpleNamespace(
             czxid=1,
             mzxid=1,
@@ -772,8 +776,10 @@ class AuditTest(unittest.TestCase):
                 meanwhile()
                 gone.update(before - self.nodes.keys())
             later = modified + timedelta(seconds=30 * (bucket.inventory.call_count - 1))
+            seconds = times or {}
             return {
-                k: (len(v), later if k in rewritten_objects else modified, "etag") for k, v in self.objects.items()
+                k: (len(v), later if k in rewritten_objects else modified + timedelta(seconds=seconds.get(k, 0)), "etag")
+                for k, v in self.objects.items()
             }, uploads
 
         client = Mock()
@@ -2585,7 +2591,7 @@ class AuditTest(unittest.TestCase):
             f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}": encode("path: /t\nend\n"),
             f"recovery/{INC}/start-0000000001": encode(f"first: {first}\n"),
             f"recovery/{INC}/{first}": encode(
-                f"incarnation: {INC}\ngeneration: 1\nposition: 0\nid: {CREATOR}-f0\nmetadata version: 0\n"
+                f"incarnation: {INC}\nfeature: recovery draft\ngeneration: 1\nposition: 0\nid: {CREATOR}-f0\nmetadata version: 0\n"
                 f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\nepoch: {CREATOR}\tclosed\t0\nend\n"
             ),
         }
@@ -2644,6 +2650,7 @@ class AuditTest(unittest.TestCase):
             ("next: 0", "next: 1", "next"),
             ("next: 0\n", f"next: 0\ncommitted: {UID}\n", "committed"),
             ("next: 0\n", f"next: 0\nsegments: 1\npart: p_1_1_1\t{UID}\t0\n", "part"),
+            ("feature: recovery draft\n", "", "feature"),
         ):
             changed = state.replace(before, after)
             self.assertNotEqual(state, changed)
@@ -2654,6 +2661,7 @@ class AuditTest(unittest.TestCase):
         for key, data in (
             (start, encode("first: base\n")),
             (directory + first, state.replace("columns", "x").encode()),
+            (directory + first, state.replace("recovery draft", "future").encode()),
         ):
             with self.subTest(data=data), patch.dict(self.objects, {key: data}), self.assertRaises(ValueError):
                 self.audit()
@@ -2843,7 +2851,7 @@ class AuditTest(unittest.TestCase):
         path = f"recovery/{INC}/base-{name}"
         self.objects[path] = encode(
             change(
-                f"incarnation: {INC}\ngeneration: 1\nposition: {position}\nid: {last_id}\nmetadata version: 0\n"
+                f"incarnation: {INC}\nfeature: recovery draft\ngeneration: 1\nposition: {position}\nid: {last_id}\nmetadata version: 0\n"
                 f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\n"
                 + (f"segments: {len(records)}\n" if records else "")
                 + f"partition: p\t2\n{rows}epoch: {CREATOR}\tclosed\t0\nepoch: {EPOCH}\topen\t1\nend\n"
@@ -2876,7 +2884,8 @@ class AuditTest(unittest.TestCase):
             f"{own}start-0000000001": encode(f"first: {name}\n"),
             f"{own}segment-{name.removeprefix('first-')}-0": encode(f"part: {clone}\n{part}\nend\n"),
             f"{own}{name}": encode(
-                f"incarnation: {NEXT}\ngeneration: 1\nposition: 0\nid: {AUTHOR}-f0\n{common}next: 0\ntoken window: 10000\n"
+                f"incarnation: {NEXT}\nfeature: recovery draft\ngeneration: 1\nposition: 0\nid: {AUTHOR}-f0\n{common}next: 0\n"
+                "token window: 10000\n"
                 f"segments: 1\npartition: p\t2\npart: p_1_1_1\t{clone}\t0\ntoken: p_7\tp_1_1_1\t{UID}\t1\n"
                 f"epoch: {AUTHOR}\tclosed\t0\nepoch: {WRITER}\tclosed\t0\nend\n"
             ),
@@ -2906,9 +2915,10 @@ class AuditTest(unittest.TestCase):
         }
         return lost, own + name
 
-    def audit_recovered(self):
-        # The tokens are there before the table.
-        return self.audit(creation_ids={"/t/deduplication_hashes/p_7": 0})
+    def audit_recovered(self, times=None):
+        # The tokens are there before the table, and the objects of the lost one before the recovery.
+        times = {f"recovery/{INC}/generation-0000000001": 10} | (times or {})
+        return self.audit(creation_ids={"/t/deduplication_hashes/p_7": 0}, times=times)
 
     def test_recovered_table(self):
         lost, first = self.recover()
@@ -2936,6 +2946,7 @@ class AuditTest(unittest.TestCase):
             (f"{lost}end", f"root id: {NEXT_ROOT}", f"root id: {EPOCH}", "says something else"),
             (first, "created: 5", "created: 6", f"entry 0 of {NEXT} is not the one of"),
             (first, "next: 0", "next: 1", f"other next in the first state of {NEXT}"),
+            (first, "feature: recovery draft\n", "", f"other features in the first state of {NEXT}"),
             (segment, "rows: 1", "rows: 2", f"p_1_1_1 was in parts of {INC}, but the first state of {NEXT} does not have it"),
         ):
             changed = self.objects[key].replace(before.encode(), after.encode())
@@ -2994,6 +3005,46 @@ class AuditTest(unittest.TestCase):
         with patch.dict(self.nodes, {f"/root/refs/{UID}/{clone}": f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"}):
             self.assertIn("reference mismatch", self.audit_recovered()[1])
 
+    def test_inserts_that_are_not_offered(self):
+        """A confirmed insert that is newer than the state would be gone, and nobody would notice it."""
+        self.recover()
+        uid = UID.replace("-i0", "-i1")
+        blob = BLOB.replace("/i0/", "/i1/")
+        archive = self.objects[BLOB]
+        data = blob.removesuffix("0") + "1"
+
+        def manifest(size=4, files=(("a.bin", 0),), owner=uid):
+            blobs = "".join(f"blob: {blob.removesuffix('0')}{index}\t{size}\t{path}\n" for path, index in files)
+            return {data: encode(f"uid: {owner}\n{blobs}file: insert_tokens.txt\t0\n\n")}
+
+        message = f"{INC} had 1 finished inserts with {{}} objects and {{}} bytes of {WRITTEN} that are not in its chain, but the first state of {NEXT} offers only 0: {uid}"
+        for name, objects, expected in (
+            ("packed", {blob: archive}, message.format(1, len(archive))),
+            ("full", {blob: b"data"} | manifest(), message.format(2, 4)),
+            ("packed with a manifest", {blob: archive} | manifest(len(archive), (("data.packed", 0),)), message.format(2, len(archive))),
+            # The client has no answer to these.
+            ("cut archive", {blob: archive[:20]}, ""),
+            ("archive without its end", {blob: pack({"insert_tokens.txt": b"", "data.bin": b"data"})[:-1]}, ""),
+            ("archive with something behind its end", {blob: archive + b"x"}, ""),
+            ("no manifest", {blob: b"data"}, ""),
+            ("archive of a projection", {blob: pack({"data.bin": b"x"})}, ""),
+            # The server names these as damaged.
+            ("missing object", manifest(), ""),
+            ("wrong size", {blob: b"data"} | manifest(size=5), ""),
+            ("wrong owner", {blob: b"data"} | manifest(owner=UID), ""),
+            ("object of another insert", {blob: b"data", data: manifest()[data].replace(blob.encode(), BLOB.encode())}, ""),
+        ):
+            with self.subTest(name=name), patch.dict(self.objects, objects):
+                status, found = self.audit_recovered()
+                self.assertEqual((status, found), (1, expected) if expected else (0, ""))
+                self.assertEqual("which has not finished or is damaged" in self.output.getvalue(), not expected)
+        # Of two inserts, one is offered.
+        with patch.dict(self.objects, {blob: archive, blob.replace("/i1/", "/i2/"): archive}):
+            self.assertIn(f"{INC} had 2 finished inserts", self.audit_recovered()[1])
+            # The recovery had closed the table before.
+            self.assertIn(f"{INC} had 1 finished inserts", self.audit_recovered(times={blob: 10})[1])
+            self.assertIn("which has finished after the recovery began", self.output.getvalue())
+
     def test_unconfirmed_parts(self):
         """An insert was newer than the state of the lost table."""
         _, first = self.recover()
@@ -3002,7 +3053,7 @@ class AuditTest(unittest.TestCase):
         size = len(self.objects[BLOB])
         part = self.nodes["/t/parts/p_1_1_1"].split("dep: ")[0].replace(f"{WRITER}-c0", uid).replace("p_1_1_1", "p_3_3_0")
         part = part.replace("own blobs: 0", "own blobs: 1").replace("own bytes: 0", f"own bytes: {size}").replace(BLOB, copy)
-        part += "unconfirmed: open\t5\n"
+        part += f"unconfirmed: open\t{WRITTEN}\n"
         self.nodes[f"/t/detached/{uid}"] = part
         self.nodes["/t/block_numbers/p"] = self.nodes["/t/block_numbers/p"].replace("base: 3", "base: 4")
         segment = first.replace("first-", "segment-") + "-0"
@@ -3015,14 +3066,17 @@ class AuditTest(unittest.TestCase):
             }
 
         # Written after an `ALTER` that was lost.
-        newer = part.replace("metadata version: 0", "metadata version: 9").replace("open\t5\n", "open\t5\t0\n")
+        newer = part.replace("metadata version: 0", "metadata version: 9").replace(f"open\t{WRITTEN}\n", f"open\t{WRITTEN}\t0\n")
         with patch.dict(self.objects, add(newer)), patch.dict(self.nodes, {f"/t/detached/{uid}": newer}):
             self.assertEqual(self.audit_recovered(), (0, ""))
-        for wrong in (newer.replace("open\t5\t0\n", "open\t5\n"), newer.replace("open\t5\t0\n", "open\t5\t8\n")):
+        for wrong in (newer.replace(f"open\t{WRITTEN}\t0\n", f"open\t{WRITTEN}\n"), newer.replace(f"open\t{WRITTEN}\t0\n", f"open\t{WRITTEN}\t8\n")):
             with patch.dict(self.objects, add(wrong)), patch.dict(self.nodes, {f"/t/detached/{uid}": wrong}):
                 self.assertIn(f"p_3_3_0 does not say that {INC} had the metadata version 0", self.audit_recovered()[1])
         with patch.dict(self.objects, add(part)):
             self.assertEqual(self.audit_recovered(), (0, ""))
+            # The offered one is another insert of the same size.
+            lost = f"{INC} had 1 finished inserts with 1 objects and {size} bytes of {WRITTEN - 1} that are not in its chain"
+            self.assertIn(lost, self.audit_recovered(times={BLOB.replace("/i0/", "/i1/"): -1})[1])
             with patch.dict(self.objects):
                 del self.objects[copy]
                 self.assertIn(f"missing blob {NEXT}/{uid} index=0, found 0/1", self.audit_recovered()[1])
@@ -3054,7 +3108,7 @@ class AuditTest(unittest.TestCase):
         with patch.dict(self.objects, add(old, "p_1_1_0")), patch.dict(self.nodes, {f"/t/detached/{uid}": old}):
             self.assertIn(f"unconfirmed p_1_1_0 is in detached of the first state of {NEXT}", self.audit_recovered()[1])
         # Without the key, it is a part that the lost table did not have.
-        plain = part.replace("unconfirmed: open\t5\n", "")
+        plain = part.replace(f"unconfirmed: open\t{WRITTEN}\n", "")
         with patch.dict(self.objects, add(plain)), patch.dict(self.nodes, {f"/t/detached/{uid}": plain}):
             self.assertIn(f"p_3_3_0 is in detached of the first state of {NEXT}, but {INC} did not have it", self.audit_recovered()[1])
 
@@ -3062,8 +3116,8 @@ class AuditTest(unittest.TestCase):
             read_part(lines(encode(part.replace("unconfirmed: open", f"unconfirmed: {status}"))))
         for before, after in (
             ("unconfirmed: open", "unconfirmed: perhaps"),
-            ("open\t5\n", "open\t5\t0\n"),
-            ("open\t5\n", "open\n"),
+            (f"open\t{WRITTEN}\n", f"open\t{WRITTEN}\t0\n"),
+            (f"open\t{WRITTEN}\n", "open\n"),
             ("p_3_3_0", "p_3_4_0"),
             ("p_3_3_0", "p_3_3_1"),
             ("-c1\n", "-m1\n"),
@@ -3077,8 +3131,8 @@ class AuditTest(unittest.TestCase):
         # The next recovery makes a clone, and only marks an insert that was repeated since.
         clone = part.replace(uid, f"{AUTHOR}-c1").replace("own blobs: 1", "own blobs: 0").replace(f"own bytes: {size}", "own bytes: 0")
         clone = clone.replace("unconfirmed: ", f"dep: {uid}\t{NEXT}\t1\t{size}\nunconfirmed: ")
-        schema = {"metadata": "", "columns": "", "metadata version": 0}
-        state = {"metadata": "", "columns": "", "metadata version": "0", "next": "0", "mutation": []}
+        schema = {"metadata": "", "columns": "", "metadata version": 0, "features": []}
+        state = {"metadata": "", "columns": "", "metadata version": "0", "next": "0", "mutation": [], "feature": []}
         for before, after, is_expected in (
             ("open", "open", True),
             ("open", "duplicate", True),
@@ -3280,6 +3334,7 @@ class AuditTest(unittest.TestCase):
             ("altered: 1\n", "", "other altered of"),
             ("commands: ALTER", "commands: DELETE", "other mutations of"),
             ("metadata version: 1", "metadata version: 2", "other metadata version of"),
+            ("feature: recovery draft\n", "", "other features of"),
         ):
             with self.subTest(message=message), patch.dict(self.objects):
                 self.put_base(6, f"{EPOCH}-f6", [("part", part)], change=lambda text: change(text).replace(old, new))

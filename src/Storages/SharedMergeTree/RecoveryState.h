@@ -75,6 +75,8 @@ struct TableState
     };
 
     String incarnation;
+    /// All features of `T/format`. A server that does not know one of them must not recover the table.
+    VectorWithMemoryTracking<String> features;
     UInt64 generation = 0;
     Int64 position = -1;
     /// Of the entry at `position`.

@@ -85,6 +85,14 @@ bool startsWith(const VectorWithMemoryTracking<Delta::Entry> & entries, const Ve
             [](const auto & left, const auto & right) { return left.number == right.number && left.text == right.text; });
 }
 
+/// Another thread can have begun later.
+void raiseTo(std::atomic<UInt64> & time_ns, UInt64 value)
+{
+    UInt64 last = time_ns;
+    while (last < value && !time_ns.compare_exchange_weak(last, value))
+        ;
+}
+
 /// The S3 client repeats a request that fails for up to an hour, and only the group of its thread can tell it to stop. `check` throws if
 /// nobody waits for the request any more.
 ThreadGroupPtr makeStoppableGroup(const ContextPtr & context, std::function<void()> check)
@@ -238,6 +246,7 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             writeIndexEntry(table);
 
             last_look_ns = compared->look_ns;
+            last_look_for_end_ns = compared->look_ns;
             base_position = compared->base_position;
             deltas_after_base = compared->deltas_after_base;
             position = compared->position;
@@ -384,18 +393,17 @@ void SharedMergeTreeRecovery::look(const Joined & current)
         current.table->setReplaced(*current.keeper, current.epoch.marker_czxid, generation);
         throwReplaced();
     }
-    /// Another thread can have begun later.
-    UInt64 last = last_look_ns;
-    while (last < now_ns && !last_look_ns.compare_exchange_weak(last, now_ns))
-        ;
+    raiseTo(last_look_ns, now_ns);
 }
 
 void SharedMergeTreeRecovery::lookForEnd(const Joined & current)
 {
+    const UInt64 now_ns = clock_gettime_ns();
     const auto end = storage.getRecoveryObjects(current.table->getMarker().incarnation).tryRead<IncarnationEnd>(incarnation_end_name);
     if (end)
         throwLostEntries(fmt::format("The object storage says that the table was {}",
             end->successor ? "recovered as " + *end->successor : "dropped"));
+    raiseTo(last_look_for_end_ns, now_ns);
 }
 
 void SharedMergeTreeRecovery::lookBeforeCommit()
@@ -403,16 +411,21 @@ void SharedMergeTreeRecovery::lookBeforeCommit()
     if (!generation)
         return;
     const UInt64 max_age_ms = std::min(periods_between_looks * getPeriodMs(), max_ms_between_looks);
-    const bool is_recent = clock_gettime_ns() - last_look_ns < max_age_ms * 1'000'000;
-    if (is_recent && !has_problem)
+    const UInt64 now_ns = clock_gettime_ns();
+    const auto is_recent = [&](UInt64 look_ns) { return look_ns >= now_ns || now_ns - look_ns < max_age_ms * 1'000'000; };
+    /// Not together with the other one: each delta comes with a look for the end of the generation, so that one is always recent under steady inserts.
+    const bool must_look_for_end = !is_recent(last_look_for_end_ns);
+    const bool must_look = !is_recent(last_look_ns);
+    if (!must_look && !must_look_for_end && !has_problem)
         return;
     const auto current = storage.session->tryGetJoined();
     if (!current || has_problem)
         throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED,
             "Nothing can be committed before the table was compared with the object storage in the next session");
-    /// It can arrive after the comparison.
-    lookForEnd(*current);
-    look(*current);
+    if (must_look_for_end)
+        lookForEnd(*current);
+    if (must_look)
+        look(*current);
 }
 
 void SharedMergeTreeRecovery::lookBeforeDeletion(const Joined & current)
