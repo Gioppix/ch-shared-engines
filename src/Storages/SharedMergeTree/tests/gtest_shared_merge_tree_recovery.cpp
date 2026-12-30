@@ -1669,9 +1669,10 @@ TEST_F(SharedMergeTreeRecoveryChain, End)
     expect_end(2, 6);
     expect_end(5, 6);
     expect_end(6, 6);
-    /// Not the end of a delta, and an entry that no delta has.
+    /// Not the end of a delta.
     expect_nothing(4);
-    expect_nothing(7);
+    /// The newest delta is gone. That is no fault of Keeper.
+    EXPECT_THROW(readRecoveryChainEnd(makeObjects(), 1, 7), Exception);
 
     /// A Keeper with an older position than the newest base has lost something, also if the deltas are still there.
     writeState(false, 5, 'b');
