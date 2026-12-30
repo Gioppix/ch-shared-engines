@@ -110,6 +110,9 @@ is_registered "$lost"
 
 echo "-- the cleaner of dropped tables"
 sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
+# Each `DROP` that ends wakes the cleaner, which looks only once per hour otherwise.
+sql "CREATE TABLE waker (k UInt64) ENGINE = SharedMergeTree('$path/somewhere', '2') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "DROP TABLE waker SYNC"
 wait_for "SELECT last_error LIKE '%Keeper has started with an older copy of its data%' FROM system.shared_merge_tree_dropped WHERE incarnation = '$gone'"
 sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$gone/after-drop")) FROM $(objects "*/$gone/*/*/*")"
 
