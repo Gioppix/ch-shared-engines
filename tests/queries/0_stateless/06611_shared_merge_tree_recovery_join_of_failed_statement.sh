@@ -45,7 +45,7 @@ for next in same_session after_restart; do
     sql "DETACH TABLE t2"
     sql "SYSTEM DROP REPLICA '2' FROM TABLE t1"
     sql "ATTACH TABLE t2"
-    sql "INSERT INTO t1 VALUES (1)"
+    sql "INSERT INTO t1 SELECT count() FROM t1"
     sql "SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write"
     sql "SYSTEM RESTORE REPLICA t2" --query_id "$CLICKHOUSE_DATABASE-$next" > /dev/null &
     wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/members' AND name = '2'"
@@ -62,7 +62,7 @@ for next in same_session after_restart; do
 done
 
 echo "-- an insert waits for the period, also after a restart"
-sql "INSERT INTO t1 VALUES (1)"
+sql "INSERT INTO t1 VALUES (100)"
 sql "DETACH TABLE t2"
 sql "ATTACH TABLE t2"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't2'"

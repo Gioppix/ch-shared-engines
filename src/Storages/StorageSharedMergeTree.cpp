@@ -254,9 +254,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             },
             .wait_for_recovery = [this](const auto & check_cancelled)
             {
-                /// The entry 0 is the creation and the entry 1 the first join. Then the table has neither rows nor another replica yet, and
-                /// nothing is lost with them.
-                if (const auto position = updater->getPosition(); position > 1)
+                if (const auto position = updater->getPosition(); position > SharedMergeTreeRecovery::first_join_entry)
                     recovery->waitForEntry(position, check_cancelled);
             },
             .finish_recovery = [this](auto & keeper, const auto & opened, const auto & check_cancelled)
