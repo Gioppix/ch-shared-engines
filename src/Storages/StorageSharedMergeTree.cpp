@@ -731,6 +731,14 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
     };
     /// A statement that fails can have changed it already, and the next one would not see that.
     SCOPE_EXIT_SAFE(warn_if_changed());
+    /// The next statement does not look for them again, because the first state of the new table is written only once.
+    std::atomic<size_t> damaged_inserts = 0;
+    SCOPE_EXIT_SAFE(
+        if (damaged_inserts)
+            LOG_WARNING(log, "{} of the inserts from the time of the loss had finished, but the table does not offer them as detached parts, because "
+                "their objects are missing or damaged. Their clients can have taken them for successful, so let them repeat the inserts. The log "
+                "of this server names each one after `Leaving out the insert`. Nothing deletes their objects", damaged_inserts.load());
+    );
     auto result = session->restore(check_cancelled);
     while (result.needs_recovery)
     {
@@ -744,7 +752,7 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
              .get_root_objects = [this](const auto & root_id) { return getRootObjects(root_id); },
              .copy_uncertain_inserts = [&](auto & lost, const auto & reservation, const auto & epoch)
              {
-                 return copyUncertainInserts(lost, reservation, epoch, check_cancelled);
+                 return copyUncertainInserts(lost, reservation, epoch, check_cancelled, damaged_inserts);
              },
              .check_cancelled = check_cancelled},
             log.load());
@@ -953,6 +961,11 @@ UInt64 StorageSharedMergeTree::getSecondsSinceCleaningIsDue() const
     return cleaner->getSecondsSinceDue().value_or(0);
 }
 
+UInt64 StorageSharedMergeTree::getRecoveryDelaySeconds() const
+{
+    return recovery->getDelaySeconds();
+}
+
 StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() const
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::getEpochsStatus");
@@ -968,6 +981,12 @@ StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() c
         res.replicas = joined->table->readReplicas(*joined->keeper, joined->epoch);
         res.last_cleaning = joined->table->readLastCleaning(*joined->keeper);
         res.log_head = joined->table->findLogHead(*joined->keeper, joined->epoch, position);
+        if (joined->table->hasRecovery())
+        {
+            const auto recovery_record = parseRecord<Recovery>(joined->keeper->get(joined->table->recoveryPath()));
+            const auto since = joined->table->findTimeOfEntryAfter(*joined->keeper, recovery_record.position);
+            res.recovery_delay = since ? SharedMergeTreeRecovery::getSecondsSince(*since) : 0;
+        }
     }
     catch (const Coordination::Exception & e)
     {
@@ -1469,20 +1488,24 @@ void StorageSharedMergeTree::takeSchemaOfLostTable(const TableState & lost)
     }
     catch (Exception & e)
     {
-        e.addMessage("The definition of {} is not the one of the lost table. Nothing was recovered yet. Attach the table with the statement in "
-            "`attach_query` of `system.shared_merge_tree_recoverable`, and repeat SYSTEM RESTORE REPLICA", getStorageID().getNameForLogs());
+        e.addMessage("The definition of {} is not the one of the lost table. Nothing was recovered yet, so DROP TABLE ... SYNC removes "
+            "only this definition, unless the database is `Replicated`. After that, run the statement in `attach_query` of "
+            "`system.shared_merge_tree_recoverable` with the name of this replica, and repeat SYSTEM RESTORE REPLICA", getStorageID().getNameForLogs());
         throw;
     }
 }
 
 VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInserts(
-    FoldedState & folded, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled)
+    FoldedState & folded, const Recovering & reservation, const String & epoch, const CheckCancelled & check_cancelled,
+    std::atomic<size_t> & damaged)
 {
     const auto & lost = folded.state;
     const auto storage = overlay_disk->getObjectStorage();
     const DataLocation source{storage, getObjectPath(""), reservation.source, reservation.shards};
     const DataLocation target{storage, getObjectPath(""), reservation.incarnation, reservation.shards};
     takeSchemaOfLostTable(lost);
+    /// The same statement can look for them several times.
+    damaged = 0;
     const auto inserts = findUncertainInserts(source, lost, check_cancelled);
 
     /// Without those whose rows were dropped, because the state forgets them together with the rows.
@@ -1499,7 +1522,7 @@ VectorWithMemoryTracking<PartRecord> StorageSharedMergeTree::copyUncertainInsert
         {
             check_cancelled();
             const auto uid = AttemptID{epoch, 'c', first_counter + i}.toString();
-            records[i] = copyUncertainInsert(source, inserts[i], target, uid, known_tokens);
+            records[i] = copyUncertainInsert(source, inserts[i], target, uid, known_tokens, damaged);
         });
     for (auto & record : folded.records)
         if (record.unconfirmed && record.unconfirmed->status != "duplicate")
@@ -1545,13 +1568,13 @@ void StorageSharedMergeTree::markIfRepeated(PartRecord & record, const Unordered
 
 std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
     const DataLocation & source, const UncertainInsert & insert, const DataLocation & target, const String & uid,
-    const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens)
+    const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens, std::atomic<size_t> & damaged)
 {
     /// Whether an exception can tell something about the part.
     bool is_about_part = false;
     try
     {
-        auto manifest = readUncertainInsert(source, insert, log.load());
+        auto manifest = readUncertainInsert(source, insert, log.load(), damaged);
         if (!manifest)
             return {};
 
@@ -1637,6 +1660,7 @@ std::optional<PartRecord> StorageSharedMergeTree::copyUncertainInsert(
         /// each time: one insert must not keep all other rows from the user.
         LOG_ERROR(log, "Leaving out the insert {}, although it has finished: its objects are not a part that can be used: {}",
             insert.uid, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        ++damaged;
         return {};
     }
 }

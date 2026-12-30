@@ -88,6 +88,7 @@ public:
     /// For the asynchronous metrics.
     UInt64 getObjectsDeletedInLastHour() const;
     UInt64 getSecondsSinceCleaningIsDue() const;
+    UInt64 getRecoveryDelaySeconds() const;
 
     bool supportsReplication() const override { return true; }
     bool supportsDeduplication() const override { return true; }
@@ -224,6 +225,8 @@ public:
         /// Nothing if the epoch was closed in the meantime.
         std::optional<Int64> log_head;
         std::optional<SharedMergeTree::LastCleaning> last_cleaning;
+        /// For how many seconds the object storage lacks an entry of the log. Nothing for a table without recovery.
+        std::optional<UInt64> recovery_delay;
         /// Why there is nothing from Keeper. Then the only replica is the one of this server, without its state.
         String exception;
     };
@@ -468,13 +471,14 @@ private:
     /// See `SharedMergeTreeRestore::Callbacks`.
     VectorWithMemoryTracking<SharedMergeTree::PartRecord> copyUncertainInserts(
         SharedMergeTree::FoldedState & folded, const SharedMergeTree::Recovering & reservation, const String & epoch,
-        const CheckCancelled & check_cancelled);
+        const CheckCancelled & check_cancelled, std::atomic<size_t> & damaged);
     /// For an insert that an earlier recovery has found.
     void markIfRepeated(SharedMergeTree::PartRecord & record, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens) const;
-    /// Returns nothing if there is nothing to offer, and says why in the log. The name in the record has no block number yet.
+    /// Returns nothing if there is nothing to offer, and says why in the log. The name in the record has no block number yet. `damaged` counts
+    /// the inserts that a client can take for successful all the same.
     std::optional<SharedMergeTree::PartRecord> copyUncertainInsert(
         const SharedMergeTree::DataLocation & source, const SharedMergeTree::UncertainInsert & insert, const SharedMergeTree::DataLocation & target,
-        const String & uid, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens);
+        const String & uid, const UnorderedSetWithMemoryTracking<std::string_view> & known_tokens, std::atomic<size_t> & damaged);
     /// Removes the directory of a part that is not a part of the table, as soon as nobody uses it. Deletes no objects.
     static void forgetPart(MutableDataPartPtr part);
     /// The same for all parts that were removed from the table and are not used any more. The setting `old_parts_lifetime` has no
