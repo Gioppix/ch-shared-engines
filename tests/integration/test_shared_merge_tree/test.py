@@ -19,10 +19,10 @@ RETAINED = {
     "test_deletion_is_switched_off": (15, 45),
     "test_sweep_deletes_only_what_nobody_can_own": (16, 47),
     "test_truncate_of_a_view_while_its_inner_table_restarts": (17, 50),
-    "test_partition_commands_of_a_view": (20, 76),
-    "test_another_server_executes_the_statement_meanwhile": (21, 79),
-    "test_replicas_in_two_shards_of_a_cluster": (22, 84),
-    "test_objects_of_dropped_tables_are_deleted": (24, 25),
+    "test_partition_commands_of_a_view": (21, 77),
+    "test_another_server_executes_the_statement_meanwhile": (22, 80),
+    "test_replicas_in_two_shards_of_a_cluster": (23, 85),
+    "test_objects_of_dropped_tables_are_deleted": (25, 26),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -668,12 +668,13 @@ def test_partition_commands_of_a_view():
         node.query("CREATE DATABASE views ENGINE = Replicated('/clickhouse/databases/views', 's1', '{replica}')")
     node1.query("CREATE TABLE views.source (p UInt8, k UInt64) ENGINE = Null")
     node1.query(f"CREATE MATERIALIZED VIEW views.v ENGINE = SharedMergeTree PARTITION BY p ORDER BY k {settings} AS SELECT p, k FROM views.source")
+    node1.query(f"CREATE TABLE views.other (p UInt8, k UInt64) ENGINE = SharedMergeTree PARTITION BY p ORDER BY k {settings}")
     content = content.replace("FROM v", "FROM views.v")
     node1.query("ALTER TABLE views.v ATTACH PARTITION 4 FROM default.other, ATTACH PARTITION 5 FROM default.other")
     node2.query("SYSTEM SYNC DATABASE REPLICA views")
     assert node1.query(content) == "4\t[4]\n5\t[5]\n"
     node2.query("DETACH DATABASE views SYNC")
-    node1.query("ALTER TABLE views.v MOVE PARTITION 4 TO TABLE default.other", settings={"distributed_ddl_output_mode": "none_only_active"})
+    node1.query("ALTER TABLE views.v MOVE PARTITION 4 TO TABLE views.other", settings={"distributed_ddl_output_mode": "none_only_active"})
     node1.query("INSERT INTO views.source VALUES (4, 100)")
     node2.query("ATTACH DATABASE views")
     node2.query("SYSTEM SYNC DATABASE REPLICA views")
@@ -777,7 +778,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 23
+        assert len(incarnations) == 24
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
