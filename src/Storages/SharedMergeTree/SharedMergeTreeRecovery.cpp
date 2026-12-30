@@ -611,6 +611,7 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
             throw Exception(ErrorCodes::ABORTED, "The table is shut down");
     };
     size_t failures = 0;
+    String last_error;
     try
     {
         while (true)
@@ -649,6 +650,7 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
             }
             catch (...)
             {
+                last_error = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
                 tryLogCurrentException(log, fmt::format("Cannot write the log up to the entry {} to the object storage, will try again", entry));
             }
             lock.unlock();
@@ -661,6 +663,8 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
         task->schedule();
         e.addMessage("The table has the log entry {}, but the object storage does not have it yet. "
             "If Keeper is lost before that, a recovery can undo the change", entry);
+        if (!last_error.empty())
+            e.addMessage("The last attempt has failed: {}", last_error);
         throw;
     }
 }
