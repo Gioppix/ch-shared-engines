@@ -135,7 +135,8 @@ struct DDLTaskBase
     Coordination::Requests ops;
     ExecutionStatus execution_status;
     bool was_executed = false;
-    /// Only for a query with `ON CLUSTER` that one replica executes for all. The table marks the entry when it has executed the query.
+    /// Only for a query with `ON CLUSTER` that one replica executes for all. The table marks the entry when it has executed the query, and an
+    /// error that does not name the outcome comes from before that.
     bool is_marked_by_table = false;
     /// How often this host has tried it since it began to wait for the other replicas.
     UInt64 own_attempts = 0;

@@ -10,3 +10,12 @@ It is not known whether the statement has changed the table before|maximum retri
 -- nobody else has tried it
 |maximum retries exceeded
 0
+-- another server has made all attempts, and says that they failed before a change
+|maximum retries exceeded
+0
+-- another server has given up after attempts of a third one
+It is not known whether the statement has changed the table before|maximum retries exceeded
+0
+-- another shard has changed another table, and this one has an error before a change
+|UNKNOWN_IDENTIFIER
+0
