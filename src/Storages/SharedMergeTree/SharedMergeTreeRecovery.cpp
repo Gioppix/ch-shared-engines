@@ -443,6 +443,8 @@ bool SharedMergeTreeRecovery::lacksJoin(const Joined & current) const
     const auto read = current.table->readRecoveryLog(*current.keeper, current.epoch.marker_czxid, max_bytes_in_delta);
     return std::ranges::any_of(read.entries, [](const auto & entry)
     {
+        if (entry.number <= first_join_entry)
+            return false;
         const auto type = parseRecord<LogEntry>(entry.text).type;
         return type == "empty" || type == "close epoch";
     });

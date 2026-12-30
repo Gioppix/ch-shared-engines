@@ -39,6 +39,9 @@ public:
 
     /// Before anything is committed in a new session. Returns why nothing may be committed, if that is so.
     std::optional<Problem> check(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid);
+    /// The entry 0 creates the table, or says that it was recovered, and the entry 1 is the first join. Then there is no other replica yet that could
+    /// drop the table, so nothing is lost with these two, and nobody waits for them.
+    static constexpr Int64 first_join_entry = 1;
     /// Something was found in the current session that `check` has to look at.
     bool hasProblem() const { return has_problem; }
     /// Of the table that was checked last.
