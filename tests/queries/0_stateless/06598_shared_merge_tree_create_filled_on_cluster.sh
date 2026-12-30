@@ -53,7 +53,7 @@ refused "CREATE MATERIALIZED VIEW view $cluster TO target POPULATE AS SELECT k F
 echo "-- the target is not loaded yet"
 sql "CREATE DATABASE $lazy ENGINE = Atomic SETTINGS lazy_load_tables = 1"
 sql "CREATE TABLE $lazy.target (k UInt64) ENGINE = SharedMergeTree('$path/lazy', '1') $shared"
-sql "DETACH DATABASE $lazy"
+sql "DETACH DATABASE $lazy SYNC"
 sql "ATTACH DATABASE $lazy"
 refused "CREATE MATERIALIZED VIEW view $cluster TO $lazy.target POPULATE AS SELECT k FROM source"
 sql "SELECT count() FROM $lazy.target"
