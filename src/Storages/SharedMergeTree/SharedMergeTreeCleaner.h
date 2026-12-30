@@ -112,6 +112,9 @@ private:
     UInt64 getPeriodMs() const;
     /// So that the replicas of a table do not all begin at the same time.
     UInt64 getRandomDelayMs() const;
+    /// How long an entry that can go waits at most until a round is worth it.
+    UInt64 getMaxWaitMs() const;
+    static double getRandomWaitPeriods();
     /// Runs again when the first of the entries that are too young is old enough, or when the next sweep is due.
     void scheduleDistantRun();
 
@@ -238,7 +241,8 @@ private:
     UInt64 generation = 0;
     /// Whether there can be a void range that `range_tokens` does not know.
     bool must_check_ranges = true;
-    /// In the time of Keeper, the first entry that brought such a range. 0 if it was no entry.
+    /// In the time of Keeper, the first entry that brought such a range. All other reasons for `must_check_ranges` leave the old value, they need
+    /// a round anyway.
     Int64 unchecked_ranges_time = 0;
     /// While each of them exists, no void range can go. So the tokens do not have to be read again.
     TokenNodes range_tokens;
@@ -317,6 +321,8 @@ private:
     /// Read before the last round, so whatever has changed since then is different in the next one.
     std::optional<SharedMergeTreeKeeper::CleaningLook> last_look;
     Stopwatch round_watch;
+    /// Another one after each round.
+    double wait_periods = getRandomWaitPeriods();
     /// It had an error or no lease, or it ended early, so something can be left that a look at Keeper does not show.
     bool must_repeat_round = false;
     /// Nothing was left after it, except for entries that are too young.

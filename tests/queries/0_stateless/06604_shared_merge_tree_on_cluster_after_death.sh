@@ -20,7 +20,7 @@ cluster="ON CLUSTER test_shard_localhost"
 function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --mutations_sync 1 --alter_sync 1 \
-        --select_sequential_consistency 1 --distributed_ddl_output_mode none "${@:2}" -q "$1" 2>&1 < /dev/null
+        --select_sequential_consistency 1 --allow_replace_partition_from_empty_source 1 --distributed_ddl_output_mode none "${@:2}" -q "$1" 2>&1 < /dev/null
 }
 
 function forget_and_run()
@@ -102,9 +102,10 @@ done
 
 echo "-- statements that find nothing to change are marked too, because rows can come before the second attempt"
 create empty 0
+create other 0
 for statement in "TRUNCATE TABLE empty $cluster" "ALTER TABLE empty $cluster DROP PARTITION 9" "ALTER TABLE empty $cluster DETACH PARTITION 9" \
-    "ALTER TABLE empty $cluster MOVE PARTITION 9 TO TABLE source_t0" "ALTER TABLE empty $cluster REPLACE PARTITION 9 FROM source_t0" \
-    "ALTER TABLE empty $cluster ATTACH PARTITION 9 FROM source_t0" "ALTER TABLE empty $cluster ADD COLUMN IF NOT EXISTS v UInt64"; do
+    "ALTER TABLE empty $cluster MOVE PARTITION 9 TO TABLE other" "ALTER TABLE empty $cluster REPLACE PARTITION 9 FROM other" \
+    "ALTER TABLE empty $cluster ATTACH PARTITION 9 FROM other" "ALTER TABLE empty $cluster ADD COLUMN IF NOT EXISTS v UInt64"; do
     forget_and_run "$statement"
 done
 sql "SELECT count() FROM system.zookeeper WHERE path IN (SELECT '/clickhouse/task_queue/ddl/' || entry || '/executed_tables'
@@ -125,6 +126,8 @@ sql "SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit"
 sql "TRUNCATE TABLE deleted $cluster" --distributed_ddl_task_timeout 0
 sql "SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE"
 entry=$(sql "SELECT entry FROM system.distributed_ddl_queue WHERE query LIKE '% TABLE $CLICKHOUSE_DATABASE.deleted %' LIMIT 1")
+# The queue keeps the entry as long as the session of the server lives.
+sql "SYSTEM RECONNECT ZOOKEEPER"
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '/clickhouse/task_queue/ddl/$entry'" 2>&1
 sql "INSERT INTO deleted VALUES (1, 10), (2, 20), (3, 30)"
 sql "SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit"

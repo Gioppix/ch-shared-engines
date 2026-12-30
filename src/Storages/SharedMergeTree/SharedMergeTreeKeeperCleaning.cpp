@@ -53,6 +53,14 @@ void checkRead(const auto & read, const String & path)
         throw Coordination::Exception::fromPath(read.error, path);
 }
 
+/// One read of a multi-read. After an error, its response has another type.
+template <typename Response>
+const Response & getRead(const Requests & requests, const Responses & responses, size_t index)
+{
+    checkRead(*responses.at(index), requests[index]->getPath());
+    return dynamic_cast<const Response &>(*responses[index]);
+}
+
 [[noreturn]] void throwDropped(const String & table)
 {
     throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} was dropped while it was cleaned", table);
@@ -97,12 +105,7 @@ SharedMergeTreeKeeper::CleaningLook SharedMergeTreeKeeper::lookBeforeCleaning(
         throwDropped(tablePath());
     auto get = [&]<typename Response>(size_t index, std::type_identity<Response>) -> const Response &
     {
-        const auto & response = *responses.at(index);
-        if (response.error == Error::ZNONODE)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing SharedMergeTree node {}", requests[index]->getPath());
-        if (response.error != Error::ZOK)
-            throw Coordination::Exception::fromPath(response.error, requests[index]->getPath());
-        return dynamic_cast<const Response &>(response);
+        return getRead<Response>(requests, responses, index);
     };
     constexpr std::type_identity<Coordination::GetResponse> data;
     constexpr std::type_identity<Coordination::ListResponse> list;
@@ -495,56 +498,61 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
     while (true)
     {
         CleaningPlan result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0, .has_changed_list = false, .empty_references = {}};
-        Coordination::Stat stat;
-        result.list = parseRecord<Cleaning>(keeper.get(cleaningPath(), &stat));
-        result.list_version = stat.version;
-        const auto being_deleted = toSet(result.list.uids);
-
-        /// Nobody can add a reference to a part that is in no table, so what has none now never gets one. The marker is read
-        /// together with them: after a drop, missing references would prove nothing.
-        Strings paths;
-        Strings own_references;
+        /// All of this is one moment. Nobody can add a reference to a part that is in no table, so what has none now never gets one. The marker
+        /// is read together with them: after a drop, missing references would prove nothing.
+        Requests requests{
+            zkutil::makeExistsRequest(markerPath()),
+            /// If all parts are in the list already, no multi checks this.
+            zkutil::makeExistsRequest(replacedPath()),
+            zkutil::makeGetRequest(cleaningPath())};
+        const size_t first_reference = requests.size();
         for (const auto & part : garbage.parts)
-        {
-            paths.push_back(referencesPath(part.uid));
+            requests.push_back(zkutil::makeListRequest(referencesPath(part.uid)));
+        const size_t first_own_reference = requests.size();
+        for (const auto & part : garbage.parts)
             for (const auto & dep : part.deps)
-                own_references.push_back(referencePath(dep.uid, part.uid));
-        }
-        const size_t marker_index = paths.size();
-        paths.push_back(markerPath());
-        /// If all parts are in the list already, no multi checks this.
-        paths.push_back(replacedPath());
-        auto references = keeper.tryGetChildren(paths);
-        checkMarkerRead(references[marker_index], paths[marker_index], joined.marker_czxid, tablePath());
-        if (const auto & replaced = references[marker_index + 1]; replaced.error != Error::ZNONODE)
+                requests.push_back(zkutil::makeExistsRequest(referencePath(dep.uid, part.uid)));
+        /// The returned code only repeats the first error of a single read. These are checked below.
+        Responses reads;
+        keeper.tryMulti(requests, reads);
+        if (reads.at(0)->error == Error::ZNONODE || getRead<Coordination::ExistsResponse>(requests, reads, 0).stat.czxid != joined.marker_czxid)
+            throwDropped(tablePath());
+        if (reads.at(1)->error != Error::ZNONODE)
         {
-            checkRead(replaced, paths[marker_index + 1]);
+            checkRead(*reads[1], requests[1]->getPath());
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} was recovered in another Keeper, so nothing is deleted here", tablePath());
         }
+        const auto & list = getRead<Coordination::GetResponse>(requests, reads, 2);
+        result.list = parseRecord<Cleaning>(list.data);
+        result.list_version = list.stat.version;
+        const auto being_deleted = toSet(result.list.uids);
 
         /// They go together with the record of their part. Without one of them, somebody could have deleted objects that were in use.
-        auto existing_references = keeper.exists(own_references);
-        for (size_t i = 0; i < own_references.size(); ++i)
+        for (size_t i = first_own_reference; i < requests.size(); ++i)
         {
-            if (existing_references[i].error == Error::ZOK)
+            if (reads.at(i)->error != Error::ZNONODE)
+            {
+                checkRead(*reads[i], requests[i]->getPath());
                 continue;
+            }
             if (!keeper.exists(record_path))
                 return {};
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing reference {} of a part that {} removes", own_references[i], record_path);
+            throw Exception(ErrorCodes::CORRUPTED_DATA,
+                "Missing reference {} of a part that {} removes", requests[i]->getPath(), record_path);
         }
 
         const size_t listed = result.list.uids.size();
         for (size_t i = 0; i < garbage.parts.size(); ++i)
         {
             const auto & part = garbage.parts[i];
-            if (references[i].error != Error::ZNONODE)
-                checkRead(references[i], paths[i]);
+            const size_t index = first_reference + i;
+            const bool has_node = reads.at(index)->error != Error::ZNONODE;
             const bool is_listed = being_deleted.contains(part.uid);
-            if (references[i].error == Error::ZNONODE || references[i].names.empty())
+            if (!has_node || getRead<Coordination::ListResponse>(requests, reads, index).names.empty())
             {
                 result.unreferenced.push_back(part);
-                if (references[i].error == Error::ZOK)
-                    result.empty_references.push_back(paths[i]);
+                if (has_node)
+                    result.empty_references.push_back(requests[index]->getPath());
                 if (!is_listed)
                     result.list.uids.push_back(part.uid);
                 continue;

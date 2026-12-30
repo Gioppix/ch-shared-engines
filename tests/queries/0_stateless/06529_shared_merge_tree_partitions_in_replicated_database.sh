@@ -51,7 +51,7 @@ function show_common_commits()
 
 for i in 1 2; do sql "CREATE DATABASE ${CLICKHOUSE_DATABASE}_shard$i ENGINE = Replicated('$db_path', 's$i', 'r1')"; done
 # A table has the same UUID in each shard, so one server cannot have both. It is enough that the other shard is registered.
-sql "DETACH DATABASE $other_db"
+sql "DETACH DATABASE $other_db SYNC"
 declare -A paths
 for table in s d; do
     sql "CREATE TABLE $db.$table (p UInt8, k UInt64)

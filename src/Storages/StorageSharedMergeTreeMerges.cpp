@@ -27,7 +27,10 @@
 #include <Common/thread_local_rng.h>
 
 #include <algorithm>
+#include <atomic>
 #include <ranges>
+
+#include <boost/noncopyable.hpp>
 
 
 namespace CurrentMetrics
@@ -84,6 +87,7 @@ namespace ActionLocks
 namespace FailPoints
 {
     extern const char smt_assign_job_conflict[];
+    extern const char smt_assignment_pause_before_slot[];
     extern const char smt_merge_predicate_pause_before_log[];
 }
 
@@ -100,6 +104,36 @@ namespace
 
 /// Each one costs requests to Keeper, although memory says that there is something to merge.
 constexpr size_t max_partitions_in_round = 3;
+
+/// A merge takes its slot of the pool only when its job exists in Keeper. Until then the assignment holds a place here, for all tables of the
+/// server. Otherwise many tables would see the same free slot, and all but one would give up the jobs that they have just created.
+class PlaceForAssignment : private boost::noncopyable
+{
+public:
+    explicit PlaceForAssignment(size_t max_tasks)
+    {
+        auto taken = in_progress.load();
+        /// The slots are read after the places. An assignment gives back its place after it has taken a slot, so it is not missed in between.
+        while (taken + CurrentMetrics::get(CurrentMetrics::BackgroundMergesAndMutationsPoolTask) < static_cast<CurrentMetrics::Value>(max_tasks))
+            if (in_progress.compare_exchange_weak(taken, taken + 1))
+            {
+                has_place = true;
+                return;
+            }
+    }
+
+    ~PlaceForAssignment()
+    {
+        if (has_place)
+            --in_progress;
+    }
+
+    explicit operator bool() const { return has_place; }
+
+private:
+    static inline std::atomic<CurrentMetrics::Value> in_progress = 0;
+    bool has_place = false;
+};
 
 /// Whether a merge that begins at this moment would remove rows or values by a TTL. A merge writes the bounds of the rows that it
 /// keeps, so they say what it has left, no matter when and on which server it began.
@@ -985,6 +1019,11 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     if (partitions.to_merge.empty() && partitions.with_empty_parts.empty() && partitions_with_mutations.empty())
         return false;
 
+    /// Only now, or tables without work would take the places. It is given back when the merge has its slot, or if there is none.
+    const PlaceForAssignment place(getContext()->getMergeMutateExecutor()->getMaxTasksCount());
+    if (!place)
+        return false;
+
     /// If Keeper is short of memory, inserts and signs of life are more important than jobs.
     auto permit = SharedMergeTreeKeeperBackoff::get(*joined->keeper)->tryStart();
     if (permit.remainingPauseMs())
@@ -1071,6 +1110,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     if (!is_assigned)
         return false;
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentSuccessful);
+    FailPointInjection::pauseFailPoint(FailPoints::smt_assignment_pause_before_slot);
 
     const auto settings = getSettings();
     selected->cleanup = merging_params.mode == MergingParams::Mode::Replacing && selected->future_part->final

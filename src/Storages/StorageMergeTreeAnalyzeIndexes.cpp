@@ -265,6 +265,7 @@ public:
         const ContextPtr & context_,
         SharedHeader sample_block,
         std::vector<UInt8> columns_mask_,
+        MergeTreeData::DataPartsVector data_parts_,
         std::shared_ptr<StorageMergeTreeAnalyzeIndexes> storage_)
         : SourceStepWithFilter(
             std::move(sample_block),
@@ -273,6 +274,7 @@ public:
             storage_snapshot_,
             context_)
         , columns_mask(std::move(columns_mask_))
+        , data_parts(std::move(data_parts_))
         , storage(std::move(storage_))
         , num_streams(num_streams_)
         , log(&Poco::Logger::get("StorageMergeTreeAnalyzeIndexes"))
@@ -281,6 +283,7 @@ public:
 
 private:
     std::vector<UInt8> columns_mask;
+    MergeTreeData::DataPartsVector data_parts;
     std::shared_ptr<StorageMergeTreeAnalyzeIndexes> storage;
     const size_t num_streams;
     Poco::Logger * log;
@@ -289,7 +292,7 @@ private:
 void ReadFromMergeTreeAnalyzeIndexes::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &)
 {
     LOG_DEBUG(log, "Analyzing index from {} parts of table {}",
-        storage->data_parts.size(),
+        data_parts.size(),
         storage->source_table->getStorageID().getNameForLogs());
 
     pipeline.init(Pipe(std::make_shared<MergeTreeAnalyzeIndexSource>(
@@ -298,7 +301,7 @@ void ReadFromMergeTreeAnalyzeIndexes::initializePipeline(QueryPipelineBuilder & 
         storage->source_table,
         getQueryInfo(),
         num_streams,
-        storage->data_parts,
+        data_parts,
         storage->table_settings,
         storage->predicate,
         storage->vector_search_parameters,
@@ -315,24 +318,16 @@ StorageMergeTreeAnalyzeIndexes::StorageMergeTreeAnalyzeIndexes(
     const ColumnsDescription & columns,
     std::vector<String> parts_,
     const ASTPtr & predicate_,
-    const OptionalVectorSearchParameters & vector_search_parameters_,
-    ContextPtr context)
+    const OptionalVectorSearchParameters & vector_search_parameters_)
     : StorageWithCommonVirtualColumns(table_id_)
     , source_table(resolveStorageProxyLoading(source_table_))
+    , part_names(std::move(parts_))
     , predicate(predicate_)
     , vector_search_parameters(vector_search_parameters_)
 {
     const auto * merge_tree_data = castStorage<MergeTreeData>(source_table, DeferredTable::Load).get();
     if (!merge_tree_data)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Storage MergeTreeAnalyzeIndexes expected MergeTree table, got: {}", source_table->getName());
-
-    data_parts = merge_tree_data->getDataPartsVectorForIntrospection({MergeTreeData::DataPartKind::Regular}, context);
-    std::erase_if(data_parts, [](const MergeTreeData::DataPartPtr & part) { return part->isEmpty(); });
-    if (!parts_.empty())
-    {
-        std::unordered_set<String> parts_set(std::make_move_iterator(parts_.begin()), std::make_move_iterator(parts_.end()));
-        std::erase_if(data_parts, [&](const MergeTreeData::DataPartPtr & part) { return !parts_set.contains(part->name); });
-    }
 
     table_settings = merge_tree_data->getSettings();
 
@@ -371,6 +366,16 @@ void StorageMergeTreeAnalyzeIndexes::readImpl(
             "Analyzing the indexes could violate the row policy",
             source_table->getStorageID().getNameForLogs());
 
+    /// Only now, because it can wait, and an error can name a part.
+    auto data_parts = castStorage<MergeTreeData>(source_table, DeferredTable::Load)->getDataPartsVectorForIntrospection(
+        {MergeTreeData::DataPartKind::Regular}, context);
+    std::erase_if(data_parts, [](const MergeTreeData::DataPartPtr & part) { return part->isEmpty(); });
+    if (!part_names.empty())
+    {
+        const std::unordered_set<String> parts_set(part_names.begin(), part_names.end());
+        std::erase_if(data_parts, [&](const MergeTreeData::DataPartPtr & part) { return !parts_set.contains(part->name); });
+    }
+
     auto sample = storage_snapshot->metadata->getSampleBlock();
     auto [columns_mask, header] = getQueriedColumnsMaskAndHeader(sample, column_names);
     auto this_ptr = std::static_pointer_cast<StorageMergeTreeAnalyzeIndexes>(shared_from_this());
@@ -383,6 +388,7 @@ void StorageMergeTreeAnalyzeIndexes::readImpl(
         std::move(context),
         std::make_shared<Block>(header),
         std::move(columns_mask),
+        std::move(data_parts),
         std::move(this_ptr));
 
     query_plan.addStep(std::move(reading));
