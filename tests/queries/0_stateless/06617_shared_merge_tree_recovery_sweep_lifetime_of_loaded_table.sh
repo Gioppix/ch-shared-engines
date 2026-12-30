@@ -5,6 +5,8 @@
 # no-replicated-database: ATTACH with a definition and a UUID
 # long: a sweep waits for a mark that is newer than the object, which takes up to 30 seconds
 
+# The client also prints log messages of the server, for example that such an ATTACH is not recommended.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
@@ -26,11 +28,16 @@ function get_swept()
     sql "SELECT extract(value, 'swept: ([0-9]+)') FROM system.zookeeper WHERE path = '$path/$1' AND name = 'last_cleaning'"
 }
 
-# One for each part, also if no record names it any more.
+function get_incarnation()
+{
+    sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$1' AND name LIKE 'table-%'"
+}
+
+# One for each insert, also if no record names it any more.
 function select_objects()
 {
     local incarnation url
-    incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$1' AND name LIKE 'table-%'")
+    incarnation=$(get_incarnation "$1")
     url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/')
         FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$incarnation'")
     url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
@@ -52,7 +59,7 @@ function sweep()
 {
     local before end=$((SECONDS + 180))
     before=$(get_swept "$1")
-    sql "SYSTEM START CLEANUP $1"
+    sql "SYSTEM START CLEANUP ${1}_2"
     while ((SECONDS < end)); do
         [[ $(get_swept "$1") != "$before" ]] && return
         sleep 0.1
@@ -60,25 +67,26 @@ function sweep()
     echo "timeout: no sweep"
 }
 
-# A table that is loaded with a lifetime of 0, and an object that comes back after its part was deleted, like an upload that has arrived too late.
+# Two inserts are merged, and their objects are deleted. Then the one of the first insert comes back, like an upload that has arrived too late. The
+# second replica was not created here but attached, with a lifetime of 0. Only this one is left.
 function create_with_orphan()
 {
-    local name=$1 key uuid definition
-    definition="(k UInt64) ENGINE = SharedMergeTree('$path/$name', '1') PARTITION BY k ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = $2, old_parts_lifetime = 0, cleanup_delay_period = 1,
-            cleanup_delay_period_random_add = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
-    sql "CREATE TABLE $name $definition"
-    sql "INSERT INTO $name VALUES (1)"
+    local name=$1 settings key bucket
+    settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = $2, old_parts_lifetime = 0, cleanup_delay_period = 1,
+        cleanup_delay_period_random_add = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    sql "CREATE TABLE ${name}_1 (k UInt64) ENGINE = SharedMergeTree('$path/$name', '1') ORDER BY k SETTINGS $settings"
+    sql "INSERT INTO ${name}_1 VALUES (1)"
     key=$(select_objects "$name" "substring(_path, position(_path, '/') + 1)")
-    sql "INSERT INTO $name VALUES (2)"
-    sql "ALTER TABLE $name DROP PARTITION 1"
-    wait_for_objects "$name" 1
-    uuid=$(sql "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = '$name'")
-    sql "DETACH TABLE $name SYNC"
-    sql "ATTACH TABLE $name UUID '$uuid' $definition, shared_merge_tree_orphaned_objects_lifetime = 0"
-    sql "SYSTEM STOP CLEANUP $name"
-    bucket=$(sql "SELECT DISTINCT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
-        FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND position(value, '$path/$name') > 0")
+    sql "INSERT INTO ${name}_1 VALUES (2)"
+    sql "OPTIMIZE TABLE ${name}_1 FINAL SETTINGS optimize_throw_if_noop = 1"
+    sql "ATTACH TABLE ${name}_2 UUID '$(sql "SELECT generateUUIDv4()")' (k UInt64) ENGINE = SharedMergeTree('$path/$name', '2') ORDER BY k
+        SETTINGS $settings, shared_merge_tree_orphaned_objects_lifetime = 0"
+    sql "SYSTEM RESTORE REPLICA ${name}_2"
+    wait_for_objects "$name" 0
+    sql "SYSTEM STOP CLEANUP ${name}_2"
+    sql "DETACH TABLE ${name}_1 SYNC"
+    bucket=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
+        FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$(get_incarnation "$name")'")
     sql "INSERT INTO FUNCTION s3('$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket$key")', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT 'late'"
     select_objects "$name" "count()"
 }
@@ -88,7 +96,7 @@ create_with_orphan recoverable 1
 create_with_orphan plain 0
 
 echo "-- without recovery it goes as soon as a mark is newer"
-wait_for_objects plain 1 "SYSTEM START CLEANUP plain"
+wait_for_objects plain 0 "SYSTEM START CLEANUP plain_2"
 select_objects plain "count()"
 
 echo "-- with recovery it stays, although it is older"
@@ -99,4 +107,5 @@ echo "-- only its age has kept it"
 sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
 sweep recoverable
 select_objects recoverable "count()"
-sql "SELECT (SELECT groupArray(k) FROM recoverable), (SELECT groupArray(k) FROM plain)"
+sql "SELECT (SELECT groupArray(k) FROM recoverable_2), (SELECT groupArray(k) FROM plain_2)"
+for name in recoverable plain; do sql "ATTACH TABLE ${name}_1"; done

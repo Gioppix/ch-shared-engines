@@ -1,10 +1,10 @@
 -- two tables, each with an object that belongs to nobody
-2
-2
+1
+1
 -- without recovery it goes as soon as a mark is newer
-1
+0
 -- with recovery it stays, although it is older
-2
--- only its age has kept it
 1
-[2]	[2]
+-- only its age has kept it
+0
+[1,2]	[1,2]
