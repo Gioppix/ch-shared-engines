@@ -26,6 +26,10 @@ struct RecoveryRight
     bool is_lost_attempt = false;
     /// The table was dropped, and nobody can bring it back any more.
     bool is_deleted = false;
+    /// The one that goes on with this table in the end, or this one itself. Nobody if that was dropped, and cannot be brought back any more.
+    /// Its objects can only go if Keeper knows this one: a Keeper that has started with an older copy of its data has the same `root id`,
+    /// but not the references of the tables that are newer.
+    std::optional<String> last_incarnation;
 };
 
 /// Has to be called after the last read from Keeper that decides what is deleted. Throws if anything does not fit together.

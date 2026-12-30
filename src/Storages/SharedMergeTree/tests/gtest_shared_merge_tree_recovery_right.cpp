@@ -104,6 +104,9 @@ TEST_F(SharedMergeTreeRecoveryRightTest, RecoveredTwice)
     EXPECT_EQ(find(a, third_root).successor, b);
     EXPECT_FALSE(find(a, third_root).is_lost_attempt);
     EXPECT_TRUE(find(lost, third_root).is_lost_attempt);
+    for (const auto & incarnation : {a, b, lost})
+        EXPECT_EQ(find(incarnation, third_root).last_incarnation, c);
+    EXPECT_FALSE(find(a, first_root).last_incarnation);
 
     /// Somebody begins to recover it, and then the right goes on to them.
     objects(c).writeOnce(getGenerationEndName(1), GenerationEnd{.decision = "closed", .extensions = {}});
@@ -122,6 +125,8 @@ TEST_F(SharedMergeTreeRecoveryRightTest, Dropped)
     end(c, third_root, {});
     expectOnly({a, b, c, lost}, third_root);
     EXPECT_FALSE(find(c, third_root).is_deleted);
+    for (const auto & incarnation : {a, b, c, lost})
+        EXPECT_EQ(find(incarnation, third_root).last_incarnation, c);
 
     /// Nothing but the objects that are never deleted is left of them.
     for (const auto & incarnation : {a, b, c, lost})
@@ -131,6 +136,8 @@ TEST_F(SharedMergeTreeRecoveryRightTest, Dropped)
     decideAfterDrop(c, third_root, {});
     expectOnly({a, b, c, lost}, third_root);
     EXPECT_TRUE(find(c, third_root).is_deleted);
+    for (const auto & incarnation : {a, b, c, lost})
+        EXPECT_FALSE(find(incarnation, third_root).last_incarnation);
 }
 
 TEST_F(SharedMergeTreeRecoveryRightTest, CameBackAfterDrop)
