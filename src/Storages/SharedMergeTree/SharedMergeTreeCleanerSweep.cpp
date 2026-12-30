@@ -246,6 +246,9 @@ std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSwee
         return {};
     Int64 lifetime = std::min<Int64>(
         (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds(), max_lifetime_seconds);
+    /// The setting can come from the configuration of the server, or from an `ATTACH` with a definition, and nobody has checked it then.
+    if (joined->table->hasRecovery())
+        lifetime = std::max(lifetime, SharedMergeTreeRecovery::min_orphans_lifetime_seconds);
     fiu_do_on(FailPoints::smt_orphans_have_no_lifetime, { lifetime = 0; });
     const auto times = joined->table->readSweepTimes(*joined->keeper, joined->epoch);
     if (times.feature_without_sweep)

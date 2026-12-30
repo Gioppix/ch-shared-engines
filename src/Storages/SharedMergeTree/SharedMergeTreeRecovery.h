@@ -35,6 +35,10 @@ public:
     SharedMergeTreeRecovery(StorageSharedMergeTree & storage_, const StorageID & table_id, const ContextPtr & context);
     ~SharedMergeTreeRecovery();
 
+    /// If Keeper loses entries, the objects of the last inserts belong to no part until somebody recovers the table. So no sweep may take
+    /// younger ones. `CREATE` and `MODIFY SETTING` refuse a shorter lifetime, but a table that is loaded can still have one.
+    static constexpr Int64 min_orphans_lifetime_seconds = 24 * 60 * 60;
+
     void start();
     void stop();
 
