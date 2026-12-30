@@ -29,6 +29,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_orphans_have_no_lifetime[];
     extern const char smt_sweep_pause_after_list[];
     extern const char smt_sweep_pause_before_delete[];
 }
@@ -210,8 +211,9 @@ std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSwee
     const Int64 period = getSweepPeriod();
     if (!period)
         return {};
-    const Int64 lifetime = std::min<Int64>(
+    Int64 lifetime = std::min<Int64>(
         (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds(), max_lifetime_seconds);
+    fiu_do_on(FailPoints::smt_orphans_have_no_lifetime, { lifetime = 0; });
     const auto times = joined->table->readSweepTimes(*joined->keeper, joined->epoch);
     /// Then the records that this server knows are not all that can need an object.
     if (times.has_features)

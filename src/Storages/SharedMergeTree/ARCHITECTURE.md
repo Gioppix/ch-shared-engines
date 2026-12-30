@@ -269,6 +269,8 @@ Before it is sent, all blobs and the manifest are durable, and the creation of t
 
 **After "absent", one of two, never both:** send the same uid again under a new fence, or **discard** it. Discarding is final: it is recorded in memory before the first delete is sent, and a discarded uid is never sent again. Otherwise a delete that is still on its way could hit a part that was committed later. Only the process that owns the epoch makes this choice. If it dies, the epoch is closed and nobody can send the uid again.
 
+**A discard deletes the blobs only if nothing was sent, or if each request was refused, or proven absent, in the session that has sent it.** If a reply was lost together with its session, "absent" of the next session is final for the client, but Keeper can have started with an older copy of its data in between. Then another replica can have read the entry before, and its delta can still arrive in the object storage: a recovery would take the part from it. No comparison finds that, because this Keeper can be older by just this commit. So the attempt remembers a lost reply until its end, also if a later request with the same uid is refused, and a sweep deletes the blobs. This holds for tables without recovery, too: if Keeper gets its data back, the table needs them. A table with recovery is not swept yet (section 10), so there these blobs stay. The blobs of a merge without rows can always go, because no entry names them.
+
 **Which fence.** A commit with exactly one block number uses that node as its fence. A commit with several block numbers or none (mutations, `UPDATE`, `REPLACE`, `MOVE`, `ALTER`, `DROP PART`) also creates `attempts/<fence id>`, and that node alone decides its outcome. The block numbers are removed in the same commit.
 
 **What counts as evidence.** Finding the uid or fence id in the log proves the commit. Nothing else has to be checked, because ids never recur and entries never change. Not finding it proves something only if all of this holds: the session has passed the comparison of section 8, after `sync`, the entries from floor + 1 to the head were read without a gap, and *after* that read, `table-<incarnation>` and the own `epochs/<e>` still existed.
@@ -333,7 +335,7 @@ A `uid` has one life. `DETACH` and `ATTACH` create a new uid that refers to the 
 - The entry has no small files of the new parts, because it can have a thousand of them. Each replica reads them with one `GET` when it opens the part.
 - A source in `SharedMergeTree` is read at the head of its log. Its parts are held while they are copied, so their objects stay.
 - Within one table the parts are copied as well. Clones with references would save this, and the records allow them.
-- If the outcome of the commit is unknown when the statement gives up, the table asks again in the background, for all new parts together, and deletes their objects if nothing was committed. Only if the epoch is closed before that, the objects are kept, and the sweep decides about them.
+- If the outcome of the commit is unknown when the statement gives up, the table asks again in the background, for all new parts together. If nothing was committed, it deletes their objects, as far as section 6 allows that. Otherwise, or if the epoch is closed before that, the sweep decides about them.
 
 **`MOVE PARTITION TO TABLE` in detail:**
 

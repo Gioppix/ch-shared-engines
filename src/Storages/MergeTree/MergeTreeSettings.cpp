@@ -2220,7 +2220,9 @@ too.
 For `SharedMergeTree` only. A sweep that finds the objects of more parts than
 that which belong to nobody deletes none of them and reports an error, because
 there should be only a few. There can be more after the deletion of objects was
-switched off for a long time. Raise the setting after you have looked at them.
+switched off for a long time, or if many inserts have lost their session in
+ClickHouse Keeper while they were committed. Raise the setting after you have
+looked at them.
 `0` means no limit.
 )", 0, \
         {"27.1", 1000, 1000, "New setting"}) \
