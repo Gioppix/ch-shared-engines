@@ -127,7 +127,7 @@ If this stays the same for some minutes, look in the log of that server for `The
 
 - **`The ALTER has to wait for the ... mutation`:** wait for this mutation, or remove it with `KILL MUTATION` on a server of the shard.
 - **The table is readonly:** see "A table is readonly".
-- **The statement can never succeed there:** stop the server, run `SYSTEM DROP DATABASE REPLICA` on another one, **without `WITH TABLES`**, start the server, and run `SYSTEM RESTORE DATABASE REPLICA` there. The tables keep their data. The shard does not have the change then, so repeat an `ALTER` with `IF NOT EXISTS` or `IF EXISTS` on a server of a shard that has it. Until then an `ALTER` of this table on a server of the shard is refused.
+- **The statement can never succeed there:** stop the server, run `SYSTEM DROP DATABASE REPLICA` on another one, **without `WITH TABLES`**, start the server, and run `SYSTEM RESTORE DATABASE REPLICA` there. The tables keep their data. The shard does not have the change then, so repeat an `ALTER` with `IF NOT EXISTS` or `IF EXISTS` on a server of a shard that has it. Until then an `ALTER` of this table on a server of the shard is refused. After each recovery, the log names the tables that still differ: `has another structure in the shard`.
 - **You have removed the mutation of a `MODIFY COLUMN` with `KILL MUTATION`, because its values cannot be converted:** the table has the new type, but its parts still have the old one, and every later mutation of these parts fails. Repeat the missed statements first, for example the `DROP COLUMN` of this column, and only then use the next `UPDATE` or `DELETE`.
 
 ## Keeper is away
