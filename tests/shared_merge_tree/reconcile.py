@@ -34,6 +34,7 @@ from records import (
     match,
     number,
     packed_file,
+    packed_places,
     part_name,
     read_insert_tokens,
     read_log,
@@ -1343,7 +1344,9 @@ class Audit:
         content = self.bucket.read(f"{self.prefix}{directory}{last}")
         try:
             if not last:
-                return None if packed_file(content, "insert_tokens.txt") is None else (1, sizes[0])
+                places = packed_places(content)
+                is_complete = b"insert_tokens.txt" in places and max(map(sum, places.values())) == len(content)
+                return (1, sizes[0]) if is_complete else None
             blobs = read_manifest(content, uid)
         except ValueError:
             return None
@@ -1368,7 +1371,7 @@ class Audit:
                 # The manifest of the copy has other keys, so it can have another size.
                 is_packed = part.metadata["storage"] == "packed"
                 size = sum(number(size) for _, size, _ in part.blobs) if is_packed else part.size - number(part.manifest[1])
-                offered[part.count, size] += 1
+                offered[part.count, size, number(part.metadata["unconfirmed"][1])] += 1
         expected = defaultdict(list)
         for owner, uid in sorted(self.lost_blobs):
             if owner != inc or uid[33] != "i" or uid in committed or number(uid[34:]) < marks.get(uid[:32], 0):
@@ -1376,15 +1379,19 @@ class Audit:
             insert = self.read_finished_insert(inc, uid)
             if not insert:
                 print(f"pending insert {uid} of the lost table {inc}, which has not finished or is damaged")
-            elif max(self.blob_time(inc, uid, index) for index in self.lost_blobs[inc, uid]) >= closed:
+                continue
+            # When the upload has ended. Amazon S3 names the start of a multipart upload instead. There, an insert that has finished after the
+            # recovery began could look older than that.
+            written = max(self.blob_time(inc, uid, index) for index in self.lost_blobs[inc, uid])
+            if written >= closed:
                 # The recovery can have listed the objects before. The table could not confirm it any more.
                 print(f"pending insert {uid} of the lost table {inc}, which has finished after the recovery began")
             else:
-                expected[insert].append(uid)
+                expected[*insert, int(written.timestamp())].append(uid)
         for insert, uids in expected.items():
             if len(uids) > offered[insert]:
                 self.errors.append(
-                    f"{inc} had {len(uids)} finished inserts with {insert[0]} objects and {insert[1]} bytes that are not in its chain, "
+                    f"{inc} had {len(uids)} finished inserts with {insert[0]} objects and {insert[1]} bytes of {insert[2]} that are not in its chain, "
                     f"but the first state of {successor} offers only {offered[insert]}: {', '.join(uids[:10])}"
                 )
 
