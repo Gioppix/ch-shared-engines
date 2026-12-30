@@ -355,11 +355,12 @@ protected:
     LogEntry prepareMerge()
     {
         auto merge = entry("merge", 'm', 0);
+        const auto entries = static_cast<Int64>(zk->getChildren(table.logPath()).size());
         for (Int64 i = 0; i < 2; ++i)
         {
             auto insert = allocate();
             auto change = insertEntry(i, i);
-            EXPECT_EQ(std::get<Committed>(insert->send(change, pin(i))).sequence, i + 1);
+            EXPECT_EQ(std::get<Committed>(insert->send(change, pin(i))).sequence, entries + i);
             merge.removed.push_back(change.added.front().part);
         }
         auto & part = merge.added.emplace_back().part;
@@ -4482,6 +4483,24 @@ TEST_F(SharedMergeTreeRecoverableKeeperTest, TurnOnOnce)
     EXPECT_EQ(open().state, OpenState::Damaged);
 }
 
+/// The state in the object storage shows then if Keeper has started with a copy from before the join.
+TEST_F(SharedMergeTreeRecoverableKeeperTest, FirstJoinIsInTheLog)
+{
+    ASSERT_EQ(countEntries(), 2);
+    const auto joined_entry = parseRecord<LogEntry>(zk->get(table.logPath(1)));
+    EXPECT_EQ(joined_entry.type, "empty");
+    EXPECT_EQ(joined_entry.epoch, owner.epoch);
+    EXPECT_EQ(joined_entry.replica, "r1");
+
+    /// After a restart only the end of the previous epoch is new.
+    zk->remove(table.activePath(owner.epoch));
+    const auto close = closeEntry(table.newEpoch(*zk));
+    auto next = owner;
+    next.epoch = close.epoch;
+    table.join(*zk, next, record, JoinMode::Attach, &close, observe());
+    EXPECT_EQ(countEntries(), 3);
+}
+
 /// An insert from before a recovery that nobody knew to be confirmed.
 TEST_F(SharedMergeTreeRecoverableKeeperTest, AttachCreatesTokens)
 {
@@ -4580,8 +4599,13 @@ TEST_F(SharedMergeTreeRecoverableKeeperTest, NothingIsCommittedAfterReplacement)
     EXPECT_TRUE(zk->exists(table.epochPath(owner.epoch)));
     EXPECT_TRUE(zk->exists(table.replicaPath("r1")));
 
-    /// The old side can still be removed.
-    EXPECT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::Dropping);
+    /// The old side can still be removed, but the last replica only after a comparison with the object storage.
+    EXPECT_EQ(table.dropReplica(*zk, "r1", owner, closeEntry()), DropResult::NotCompared);
+    EXPECT_EQ(countEntries(), entries);
+    EXPECT_TRUE(zk->exists(table.epochPath(owner.epoch)));
+    EXPECT_TRUE(zk->exists(table.replicaPath("r1")));
+    EXPECT_EQ(
+        table.dropReplica(*zk, "r1", owner, closeEntry(), DropAuthor::OwnEpoch, {}, {}, /*is_compared=*/ true), DropResult::Dropping);
     table.finishDrop(*zk);
     EXPECT_FALSE(zk->exists("/t"));
 }
