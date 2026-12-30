@@ -1,11 +1,11 @@
-3
-3
+4
+4
 -- a mark that this Keeper does not know
-3
-3
+4
+4
 -- Keeper has all its data again, and proves it with the next mark
-4	10
-4	10
+5	15
+5	15
 -- an object is old if the newest mark is so much younger, whatever the clock of Keeper says
 1
 2	3
