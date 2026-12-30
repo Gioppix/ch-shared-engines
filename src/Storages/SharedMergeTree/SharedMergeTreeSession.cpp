@@ -21,6 +21,7 @@
 #include <Common/ErrnoException.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/Hex.h>
 #include <Common/LocalDateTime.h>
 #include <Common/SipHash.h>
 #include <Common/Stopwatch.h>
@@ -31,7 +32,6 @@
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
 #include <Common/thread_local_rng.h>
-#include <base/hex.h>
 #include <base/sleep.h>
 
 #include <algorithm>
