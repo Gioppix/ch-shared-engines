@@ -6,5 +6,6 @@ It belongs to the table with the UUID of the old table, which this server still 
 1000	499500
 -- CREATE TABLE ... AS SELECT that has ended with an error
 FUNCTION_THROW_IF_VALUE_IS_NON_ZERO
-TABLE_ALREADY_EXISTS
+(REPLICA_ALREADY_EXISTS)
+FUNCTION_THROW_IF_VALUE_IS_NON_ZERO
 1000	499500	x

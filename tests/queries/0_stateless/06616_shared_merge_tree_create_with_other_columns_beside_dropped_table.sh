@@ -40,13 +40,15 @@ sql "ATTACH TABLE t"
 sql "SELECT count(), sum(k) FROM t"
 
 echo "-- CREATE TABLE ... AS SELECT that has ended with an error"
+# The rows go to a temporary table first, which is dropped then. The setting says whether the statement waits until it is gone.
 function create_as_select()
 {
-    sql "CREATE TABLE filled ENGINE = SharedMergeTree('$path/filled', '1') ORDER BY k SETTINGS storage_policy = 's3_cache' AS SELECT $1" \
-        | grep -o -m1 -E "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO|TABLE_ALREADY_EXISTS"
+    $CLICKHOUSE_CLIENT --database_atomic_wait_for_drop_and_detach_synchronously "$2" -q "
+        CREATE TABLE $1 ENGINE = SharedMergeTree('$path/$1', '1') ORDER BY k SETTINGS storage_policy = 's3_cache' AS SELECT $3" 2>&1 \
+        | grep -o -m1 -E "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO|\((REPLICA_ALREADY_EXISTS|INCOMPATIBLE_COLUMNS)\)"
 }
-create_as_select "throwIf(number = 0) AS k FROM numbers(1000)"
-create_as_select "number AS k, 'x' AS v FROM numbers(1000)"
-sql "DROP TABLE filled SYNC"
-create_as_select "number AS k, 'x' AS v FROM numbers(1000)"
-sql "SELECT count(), sum(k), any(v) FROM filled"
+create_as_select later 0 "throwIf(number = 0) AS k FROM numbers(1000)"
+create_as_select later 0 "number AS k, 'x' AS v FROM numbers(1000)"
+create_as_select at_once 1 "throwIf(number = 0) AS k FROM numbers(1000)"
+create_as_select at_once 1 "number AS k, 'x' AS v FROM numbers(1000)"
+sql "SELECT count(), sum(k), any(v) FROM at_once"

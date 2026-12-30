@@ -40,7 +40,7 @@ The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` d
 
 `CREATE TABLE ... AS SELECT`, `CREATE OR REPLACE TABLE ... AS SELECT` and `CREATE MATERIALIZED VIEW ... POPULATE` are refused with `ON CLUSTER`, and `POPULATE` also in a `Replicated` database, because each server would insert the rows into the same table. Create the table empty, for example with `EMPTY AS SELECT`, and then run `INSERT INTO ... SELECT` on one server, or on each server if each one has rows of its own. Instead of `CREATE OR REPLACE`, fill a second table and use `EXCHANGE TABLES ... ON CLUSTER`.
 
-If `CREATE TABLE ... AS SELECT` ends with an error, the table stays, with the rows that were inserted until then. Remove it with `DROP TABLE ... SYNC` before you repeat the statement.
+If `CREATE TABLE ... AS SELECT` ends with an error, there is no table with this name afterwards. But the server keeps the unfinished one for 8 minutes, as after a `DROP TABLE` without `SYNC`. During this time, it refuses to create a table at the same path, with the error `REPLICA_ALREADY_EXISTS`. If you run the statement with the setting `database_atomic_wait_for_drop_and_detach_synchronously = 1`, you can repeat it at once.
 
 ## Remove a replica {#remove-a-replica}
 
