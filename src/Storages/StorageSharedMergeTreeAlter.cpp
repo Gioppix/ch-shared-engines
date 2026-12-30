@@ -716,7 +716,8 @@ bool StorageSharedMergeTree::updateFromReplicatedDefinition(
     /// Right after a start, the table can still have the structure of its file. The comment of a column that it does not know yet would be lost.
     repeatInSession(timeout_ms, check_stopped, [&](const auto & joined, const auto & check) { updater->waitForHead(joined, check); });
     takeSettingsAndComments(create_query, query_context);
-    return hasStructure(create_query, *getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true));
+    const auto current = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
+    return hasStructure(create_query, *current);
 }
 
 void StorageSharedMergeTree::checkSchema(const Schema & schema) const
