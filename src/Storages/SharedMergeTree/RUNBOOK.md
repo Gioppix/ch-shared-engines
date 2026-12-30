@@ -419,5 +419,5 @@ After that:
 
 ## What is still missing here
 
-- How to end a `DROP TABLE` of a table with recovery if its bucket is gone for good. The server repeats it all the time, logs "Cannot drop table ... Will retry later", and deletes nothing. There is no way yet that is known to work. If you remove the nodes of the table in Keeper by hand, the repetition ends, but no table can be created at this path any more (tried on 2026-12-30: "Missing recovery/.../table").
+- How to end the `DROP TABLE` of a last replica if its bucket is gone for good, with or without recovery. The server repeats it all the time, logs "Cannot drop table ... Will retry later", and deletes nothing. There is no way yet that is known to work. If you remove the nodes of the table in Keeper by hand, the repetition ends, but no table can be created at this path any more (tried on 2026-12-30: "Missing recovery/.../table").
 - Numbers for memory, disk and Keeper, from the runs of perf and verify.

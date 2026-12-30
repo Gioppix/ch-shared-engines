@@ -148,6 +148,8 @@ namespace
 constexpr UInt64 shards_of_new_table = 16;
 /// The shutdown of a server must not take long because of commits whose outcome is unknown.
 constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
+/// Much longer than the few requests to the object storage need.
+constexpr UInt64 max_wait_for_proof_ms = 30'000;
 
 constexpr size_t max_table_object_size = 1 << 20;
 
@@ -688,11 +690,20 @@ std::optional<time_t> StorageSharedMergeTree::getTimeOfNewestMark(const SharedMe
 std::optional<SharedMergeTreeSession::RecoveryProblem> StorageSharedMergeTree::proveKeeper(
     const zkutil::ZooKeeperPtr & keeper, const SharedMergeTreeKeeper & table, const std::function<void()> & check_cancelled) const
 {
+    /// One request can be repeated for an hour. Without a query, nobody else would stop it, and a drop that waits holds up all others.
+    const auto check = [check_cancelled, watch = Stopwatch()]
+    {
+        check_cancelled();
+        if (watch.elapsedMilliseconds() >= max_wait_for_proof_ms)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                "The object storage has not answered for {} ms, so it is not proven that Keeper has not started with an older copy of its data",
+                max_wait_for_proof_ms);
+    };
     const ThreadGroupSwitcher switcher(
-        SharedMergeTreeRecovery::makeStoppableGroup(getContext(), check_cancelled), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
+        SharedMergeTreeRecovery::makeStoppableGroup(getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
     const auto marks = SharedMergeTreeDroppedTablesCleaner::instance().getMarks(getLocation());
     const auto comparison = marks->compareAtOnce(
-        keeper, getRootObjects(table.getMarker().root_id), /*has_to_begin=*/ table.hasRecovery(), check_cancelled);
+        keeper, getRootObjects(table.getMarker().root_id), /*has_to_begin=*/ table.hasRecovery(), check);
     return toProblem(comparison, table.hasRecovery());
 }
 
