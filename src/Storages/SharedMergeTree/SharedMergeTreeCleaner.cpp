@@ -11,6 +11,8 @@
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
@@ -77,6 +79,8 @@ constexpr UInt64 max_look_delay_periods = 10;
 /// A table that waits for something gets a round at least that often, in case a look overlooks what it waits for.
 constexpr UInt64 max_periods_without_round = 120;
 constexpr std::string_view lost_writes_message = "Keeper has lost writes of this table, so nothing of it is deleted";
+/// The servers write the next mark after so much time.
+constexpr UInt64 wait_for_mark_ms = 30 * 1000;
 
 /// If so many entries wait, the replica looks in each period.
 bool isMany(size_t entries)
@@ -508,10 +512,15 @@ void SharedMergeTreeCleaner::run()
         scheduleRun(look_delay_ms, NextRun::Soon);
         return;
     }
+    /// Otherwise `stop`, and with it a `DROP TABLE`, would wait for as long as the object storage does not answer.
+    const ThreadGroupSwitcher switcher(
+        SharedMergeTreeRecovery::makeStoppableGroup(storage.getContext(), [this] { checkStopped(); }),
+        ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
     bool is_done = true;
     had_lease = false;
     round_error.clear();
     round_sweep.reset();
+    marks_obstacle.reset();
     UInt64 seen_events = 0;
     {
         std::lock_guard lock(mutex);
@@ -604,11 +613,22 @@ void SharedMergeTreeCleaner::run()
     else
         look_delay_ms = std::min(2 * std::max(look_delay_ms, period_ms), max_look_delay_periods * period_ms);
     if (is_done)
+    {
         scheduleDistantRun();
+    }
+    else if (isWaitingForMark() && (was_requested || is_sweep_requested_now))
+    {
+        /// Somebody has asked for it now, so it does not wait for the period, which can be much longer.
+        std::lock_guard lock(schedule_mutex);
+        if (task->scheduleAfter(wait_for_mark_ms, /*overwrite=*/ false))
+            next_run = NextRun::Soon;
+    }
     else
+    {
         scheduleRun(look_delay_ms, NextRun::AfterLookInVain);
+    }
     std::lock_guard lock(mutex);
-    if (!had_lease && !is_done)
+    if (!is_done && (!had_lease || isWaitingForMark()))
         is_full_round_requested |= was_requested;
     if (!had_lease && !round_sweep)
         return;
@@ -784,6 +804,9 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & has_se
         const std::string_view obstacle = findObstacle();
         holding.holds_all = !obstacle.empty();
         const auto found = table.findGarbage(keeper, current.epoch, entries_in_one_step, holding);
+        /// Then they are read again and held back, like for each other obstacle.
+        if (!found.garbage.empty() && !checkMarks(current))
+            continue;
         {
             /// Now their age is known, also of the ones that are older than the epoch.
             std::lock_guard lock(mutex);
@@ -793,7 +816,13 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & has_se
                 newest->second = WaitingEntry{};
         }
         if (holding.holds_all && found.newly_held)
-            LOG_WARNING(log, "{}, so {} entries of the log have to stay", obstacle, found.held);
+        {
+            /// This happens after each start of a server.
+            if (isWaitingForMark())
+                LOG_INFO(log, "{} entries of the log have to stay for now. {}", found.held, obstacle);
+            else
+                LOG_WARNING(log, "{}, so {} entries of the log have to stay", obstacle, found.held);
+        }
         /// In each such round, so that nobody forgets it.
         if (holding.holds_all && found.held)
             rememberError(String(obstacle));
@@ -859,7 +888,15 @@ std::string_view SharedMergeTreeCleaner::findObstacle() const
     const UInt64 max_objects = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_deleted_objects_per_hour];
     if (max_objects && getObjectsDeletedInLastHour() >= max_objects)
         return "This replica has deleted `shared_merge_tree_max_deleted_objects_per_hour` objects in the last hour";
+    if (marks_obstacle)
+        return marks_obstacle->reason;
     return {};
+}
+
+bool SharedMergeTreeCleaner::checkMarks(const Joined & current)
+{
+    marks_obstacle = storage.findMarksObstacle(current);
+    return !marks_obstacle;
 }
 
 void SharedMergeTreeCleaner::countDeletedObjects(UInt64 count)

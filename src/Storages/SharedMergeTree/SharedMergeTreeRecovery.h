@@ -3,6 +3,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/Logger_fwd.h>
+#include <Common/ThreadStatus.h>
 #include <Common/Stopwatch.h>
 
 #include <atomic>
@@ -66,17 +67,37 @@ public:
     /// is so: somebody has recovered it before, and then they belong to the new one, too, or Keeper has started with an older copy of its data.
     /// This can be called again, also at the same time.
     std::optional<String> finishDroppedTable(
-        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const std::function<void()> & check_cancelled) const;
+        const zkutil::ZooKeeperPtr & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const std::function<void()> & check_cancelled) const;
     /// The same for a table with recovery that this server may not have. `objects` are the ones of its incarnation, and the caller has checked
-    /// that they are in the object storage of this table.
+    /// that they are in the object storage of this table. `find_older_keeper` returns the evidence if Keeper has started with an older copy of
+    /// its data, and throws if that is not known.
     static std::optional<String> writeEndOfDroppedTable(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const SharedMergeTreeRecoveryObjects & objects,
-        const std::function<void()> & check_cancelled);
+        const std::function<std::optional<String>()> & find_older_keeper, const std::function<void()> & check_cancelled);
+
+    /// The S3 client repeats a request that fails for up to an hour, and only the group of its thread can tell it to stop. `check` throws if
+    /// nobody waits for the request any more.
+    static ThreadGroupPtr makeStoppableGroup(const ContextPtr & context, std::function<void()> check);
 
     /// After Keeper has refused a commit because of `T/replaced`.
     [[noreturn]] void throwReplaced();
 
 private:
+    /// A table that is the same in Keeper and in the object storage.
+    struct Compared
+    {
+        UInt64 generation = 0;
+        Int64 position = 0;
+        /// The newest state, and how many deltas follow it.
+        Int64 base_position = 0;
+        size_t deltas_after_base = 0;
+        /// When the end of the generation was read.
+        UInt64 look_ns = 0;
+    };
+
+    /// Sets neither `compared` nor a problem if the recovery is not on.
+    std::optional<Problem> compare(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, std::optional<Compared> & compared) const;
     void run();
     UInt64 getPeriodMs() const;
 

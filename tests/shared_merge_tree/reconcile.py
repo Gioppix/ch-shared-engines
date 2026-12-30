@@ -57,6 +57,10 @@ from records import (
 INDEX_KEY = rf"recovery_index/([0-9a-f]{{8}})/({HEX})"
 # The sign of life of a root, which one of its servers writes every 30 seconds.
 ALIVE_KEY = rf"recovery_cross/({HEX})/alive"
+# The marks of a root. There is a new one every 30 seconds, and old ones are deleted.
+MARK_KEY = rf"recovery_cross/({HEX})/mark-([0-9]{{20}})"
+# Both in another place of the bucket, where all tables are gone. The servers go on writing them until they stop.
+ELSEWHERE = rf"(?:.+/)?(?:{ALIVE_KEY}|{MARK_KEY})"
 # Of the objects below `recovery/<incarnation>/`, these are never deleted.
 PERMANENT_NAME = rf"end|after-drop|predecessors|attempt-{HEX}|(?:start|generation)-0{{9}}1"
 
@@ -431,6 +435,8 @@ class Audit:
         self.changed = {}
         # The objects that show that a root is in use. Only their time changes.
         self.signs_of_life = set()
+        self.marks = {}
+        self.signs_elsewhere = set()
         self.lost_roots = set()
         # Findings of earlier readings that nothing has made doubtful.
         self.kept = {}
@@ -1990,6 +1996,9 @@ class Audit:
             key = path.removeprefix(self.prefix)
             timestamp = modified.timestamp()
             self.errors.about = self.owner_of_key(key)
+            if self.is_sign_elsewhere(path):
+                self.signs_elsewhere.add(path)
+                continue
             if path.startswith(self.prefix):
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
                     continue
@@ -2005,6 +2014,10 @@ class Audit:
                     if not self.tables:
                         # One for each root, and nobody deletes it. Without a table, nothing else explains it.
                         print(f"sign of life {path}")
+                    continue
+                mark = re.fullmatch(MARK_KEY, key)
+                if mark and int(mark[2]) and mark[1] in {self.root_id, *self.root_ids.values(), *self.lost_roots}:
+                    self.marks[path] = (mark[1], int(mark[2]))
                     continue
                 indexed = re.fullmatch(INDEX_KEY, key)
                 if indexed and indexed[2] in self.attempts:
@@ -2054,6 +2067,8 @@ class Audit:
                             continue
             self.orphan(path, timestamp)
         self.errors.about = None
+        # Whoever counts the objects does not want the marks, because their number depends only on the time.
+        self.objects = {path: found for path, found in self.objects.items() if path not in self.marks and path not in self.signs_elsewhere}
         for (source, owner), (count, size) in sorted(self.borrowed.items()):
             blobs = self.lost_blobs.get((source, owner), {})
             total = sum(blobs.values())
@@ -2145,6 +2160,33 @@ class Audit:
                     else:
                         self.errors.append(f"missing table marker {key}")
 
+    def check_marks(self):
+        """Keeper has to know the newest mark. Otherwise it has started with an older copy of its data."""
+        marks = {number: path for path, (root_id, number) in self.marks.items() if root_id == self.root_id}
+        if not marks:
+            return
+        newest = max(marks)
+        # Without `self.k`, because the nodes change all the time. They are newer than the list of the objects.
+        client, parent = self.k.client, f"{self.k.root}/marks"
+        nodes = []
+        for name in client.get_children(parent) if client.exists(parent) else []:
+            fields = record(lines(client.get(f"{parent}/{name}")[0]), {"number": 1, "id": 1}, {"previous id": 1})
+            nodes.append((number(fields["number"]), fields["id"], fields.get("previous id")))
+        if any(announced > newest + 1 for announced, _, _ in nodes):
+            return
+        ident = record(lines(self.bucket.read(marks[newest])), {"id": 1})["id"]
+        if not any((newest, ident) in ((announced, last), (announced - 1, previous)) for announced, last, previous in nodes):
+            self.errors.append(f"Keeper does not know the mark {marks[newest]}, so it has started with an older copy of its data")
+
+    def is_mark(self, path):
+        found = re.fullmatch(MARK_KEY, path.removeprefix(self.prefix))
+        return found and (path in self.marks or found[1] in {root_id for root_id, _ in self.marks.values()} | {self.root_id})
+
+    def is_sign_elsewhere(self, path):
+        """All tables have their data below the prefix, `registry` has checked that."""
+        found = re.fullmatch(ELSEWHERE, path)
+        return found and not path.startswith(self.prefix) and (found[1] or found[2]) == self.root_id
+
     def belongs_to_job(self, inc, uid):
         if uid not in self.running or uid in self.parts or self.gc_seconds:
             return False
@@ -2163,6 +2205,7 @@ class Audit:
             keys = {path for path, _ in self.inventory[0].items() ^ objects.items()}
             # A server writes the sign of life again every 30 seconds. An audit of a large table takes longer.
             keys = [path for path in keys if not (path in self.signs_of_life and objects.get(path, [1])[0] == 0)]
+            keys = [path for path in keys if not self.is_mark(path) and not self.is_sign_elsewhere(path)]
             keys += [path for (path, _), _ in self.inventory[1].items() ^ uploads.items()]
             for path in keys:
                 owner = self.owner_of_key(path.removeprefix(self.prefix))
@@ -2199,6 +2242,7 @@ class Audit:
         self.references()
         self.check_keys(uploads)
         self.check_recovery_objects()
+        self.check_marks()
         self.errors.about = None
         self.check_removed()
         self.errors.about = SEVERAL_TABLES

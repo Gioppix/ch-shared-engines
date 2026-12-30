@@ -724,6 +724,7 @@ class AuditTest(unittest.TestCase):
         repeat=None,
         pause=lambda: None,
         times=None,
+        prefix="",
     ):
         now = NOW
         stat = SimpleNamespace(
@@ -810,7 +811,7 @@ class AuditTest(unittest.TestCase):
                 KeeperSnapshot(client, ROOT),
                 bucket,
                 {"test"},
-                "",
+                prefix,
                 gc_seconds,
                 allow_waiting,
                 expect_retained_drops,
@@ -907,6 +908,67 @@ class AuditTest(unittest.TestCase):
                     self.audit(rewritten_objects=[alive], meanwhile=change)
         with self.assertRaisesRegex(ValueError, "object inventory changed"):
             self.audit(meanwhile=lambda: self.objects.update({alive: b""}))
+
+    def test_marks(self):
+        """Keeper announces the marks, and they come and go during an audit. The newest one shows whether Keeper is an older copy."""
+
+        def node(count, ident="a", previous="b"):
+            return f"number: {count}\nid: {ident * 32}\n" + (f"previous id: {previous * 32}\n" if count > 1 else "")
+
+        def path(count, root_id=EPOCH):
+            return f"recovery_cross/{root_id}/mark-{count:020}"
+
+        def add():
+            self.objects.pop(path(6))
+            self.objects[path(8)] = encode(f"id: {'c' * 32}\n")
+            self.nodes[f"{ROOT}/marks/{'5' * 32}"] = node(8, "c", "a")
+
+        self.assertEqual(self.audit(), (0, ""))
+        summary = self.output.getvalue()
+        marks = {path(6): encode(f"id: {'b' * 32}\n"), path(7): encode(f"id: {'a' * 32}\n")}
+        place, other = (f"{ROOT}/marks/{digit * 32}" for digit in "57")
+        older = f"Keeper does not know the mark {path(7)}, so it has started with an older copy of its data"
+        for nodes, expected in (
+            ({place: node(7)}, ""),
+            ({place: node(8, "c", "a")}, ""),
+            ({place: node(9, "d", "c")}, ""),
+            ({place: node(7), other: node(2, "d", "d")}, ""),
+            ({}, older),
+            ({place: node(6, "b", "d")}, older),
+            ({place: node(7, "c", "b")}, older),
+            ({place: node(8, "d", "c")}, older),
+        ):
+            with self.subTest(nodes=nodes), patch.dict(self.nodes, nodes), patch.dict(self.objects, marks):
+                self.assertEqual(self.audit(), (int(bool(expected)), expected))
+                errors = f"errors={int(bool(expected))}"
+                self.assertEqual(self.output.getvalue(), summary.replace("errors=0", errors) + (expected and expected + "\n"))
+        with patch.dict(self.nodes, {place: node(7)}), patch.dict(self.objects, marks):
+            self.assertEqual(self.audit(meanwhile=add), (0, ""))
+        for key in (path(7, "9" * 32), path(0), "recovery_cross/" + EPOCH + "/mark-7"):
+            with self.subTest(key=key), patch.dict(self.objects, {key: marks[path(7)]}):
+                self.assertEqual(self.audit()[0], 1)
+
+    def test_signs_in_other_places(self):
+        """The servers write marks and signs of life in each place that they have used, also when no table is left there."""
+        registry = f"{ROOT}/tables/{INC}"
+        self.nodes[registry] = self.nodes[registry].replace("prefix: \n", "prefix: data\n")
+        objects = {f"data/{key}": data for key, data in self.objects.items()}
+        self.objects.clear()
+        self.objects.update(objects)
+        self.assertEqual(self.audit(prefix="data/"), (0, ""))
+        summary = self.output.getvalue()
+
+        def signs(place, count, root_id=EPOCH):
+            directory = f"{place}recovery_cross/{root_id}/"
+            return {f"{directory}alive": b"", f"{directory}mark-{count:020}": encode(f"id: {'a' * 32}\n")}
+
+        with patch.dict(self.objects, signs("other/", 3) | signs("", 4)):
+            later = signs("other/", 5)
+            self.assertEqual(self.audit(prefix="data/", meanwhile=lambda: self.objects.update(later)), (0, ""))
+            self.assertEqual(self.output.getvalue(), summary)
+        for unknown in (signs("other/", 3, "9" * 32), {"other/recovery/x": b""}, {f"other/recovery_cross/{EPOCH}/x": b""}):
+            with self.subTest(unknown=unknown), patch.dict(self.objects, unknown):
+                self.assertEqual(self.audit(prefix="data/")[0], 1)
 
     def test_findings_before_the_audit_starts_again(self):
         """A finding about a table that has changed can be false. About another one it is true and must not get lost."""

@@ -419,6 +419,18 @@ private:
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
     /// Other Keepers can see from now on that the tables of this root are in use.
     void showSignOfLife() const;
+    /// Why no objects may be deleted here at present, if that is so: nothing proves that Keeper has not started with an older copy of its data.
+    /// See `SharedMergeTreeMarks`. The proof counts for the session of `current`, and usually it is there already. If the problem ends by itself,
+    /// the next mark can bring the proof.
+    std::optional<SharedMergeTreeSession::RecoveryProblem> findMarksObstacle(const SharedMergeTreeSession::Joined & current) const;
+    /// Throws then.
+    void checkMarks(const SharedMergeTreeSession::Joined & current) const;
+    /// The same for a statement, which cannot wait for the next mark.
+    std::optional<SharedMergeTreeSession::RecoveryProblem> proveKeeper(
+        const zkutil::ZooKeeperPtr & keeper, const SharedMergeTreeKeeper & table, const std::function<void()> & check_cancelled) const;
+    /// For a sweep: when the newest mark was written, by the clock of the object storage. Nothing if there are no marks and none are needed.
+    /// Throws like `checkMarks`.
+    std::optional<time_t> getTimeOfNewestMark(const SharedMergeTreeSession::Joined & current) const;
     /// Where the tables of this root have their data.
     SharedMergeTreeDroppedTablesCleaner::Location getLocation() const;
     /// The objects of all tables below this root in Keeper.

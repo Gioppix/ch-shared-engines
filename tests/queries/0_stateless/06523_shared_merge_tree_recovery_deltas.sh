@@ -286,11 +286,22 @@ done
 [[ ${nodes[1]%%$'\t'*} != "${nodes[2]%%$'\t'*}" || ${nodes[1]} == "${nodes[2]}" ]] || echo "written: ${nodes[1]}, then ${nodes[2]}"
 [[ ${nodes[1]} == *active* ]] || echo "no session: ${nodes[1]}"
 
+echo "-- when its last replica is dropped, all nodes and objects stay for the recovered table, and there is no \`end\`"
+directory=$(get_directory c)
+objects="SELECT arraySort(groupArray(_path)) FROM s3('$(sed 's|/recovery/|/*/|' <<< "$directory")/**', 'clickhouse', 'clickhouse', 'One')"
+tree="SELECT arraySort(groupArray((path, name, czxid))) FROM system.zookeeper WHERE path IN ('$root/c', '$root/c/members')"
+before="$(sql "$objects") $(sql "$tree")"
+sql "DROP TABLE c_1 SYNC"
+[[ "$(sql "$objects") $(sql "$tree")" == "$before" ]] || echo "changed, before that it was $before"
+[[ $before == *generation-0000000001* && $before == *replaced* && $before != */end\'* ]] || echo "unexpected: $before"
+
 echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
 close_generation t
 # Usually it has committed before it finds that out. But the session of the table can have looked a moment earlier, and then nothing is committed.
 output=$(sql "ALTER TABLE t_1 DROP PARTITION 5")
-grep -F "was recovered in another Keeper" <<< "$output" | grep -qE "\((UNKNOWN_STATUS_OF_TRANSACTION|TABLE_IS_READ_ONLY)\)" || echo "unexpected: $output"
+# The message can also have the error of the last attempt to write to the object storage. The one of the statement comes after it.
+code=$(grep -F "was recovered in another Keeper" <<< "$output" | grep -oE "\((UNKNOWN_STATUS_OF_TRANSACTION|TABLE_IS_READ_ONLY)\)" | tail -n 1)
+echo "$code $(sql "SELECT count() FROM t_1 WHERE k = 5")" | grep -vxE "\(UNKNOWN_STATUS_OF_TRANSACTION\) 0|\(TABLE_IS_READ_ONLY\) 1"
 sql "SELECT value FROM system.zookeeper WHERE path = '$root/t' AND name = 'replaced'"
 wait_for "SELECT countIf(is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%') = 2
     FROM system.replicas WHERE database = currentDatabase() AND table LIKE 't\_%'"

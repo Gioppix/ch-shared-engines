@@ -1,0 +1,21 @@
+1
+1
+-- a mark that this Keeper does not know
+-- the last replica of a table
+1	0	1
+1	0	1
+-- a lost table is released
+Cannot release the lost tables. Keeper has started with an older copy of its data
+0
+-- the cleaner of dropped tables
+1	0
+-- Keeper has all its data again
+1
+1
+1
+0
+1
+-- a table that was dropped and cleaned, but this Keeper still has it, so only `end` is left
+1
+-- nothing is left in this place
+0

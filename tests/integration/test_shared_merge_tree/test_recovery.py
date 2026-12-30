@@ -536,6 +536,32 @@ def test_new_replica_of_a_database_does_not_wait_for_the_object_storage():
     node1.query("INSERT INTO no_wait.t VALUES (1)")
 
 
+def test_drop_does_not_wait_for_the_object_storage():
+    """The server drops many tables at once and waits for all of them, so one whose object storage does not answer may not hold up the others."""
+    node1.query(
+        "CREATE TABLE away (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/away', 'r1') ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000;"
+        "CREATE TABLE away_without (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/away_without', 'r1') ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 0;"
+        "INSERT INTO away VALUES (1);"
+        "INSERT INTO away_without VALUES (1);"
+        "CREATE TABLE other (k UInt64) ENGINE = MergeTree ORDER BY k"
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        with cluster.pause_container("minio1"):
+            # What was proven about Keeper before does not count in a new session.
+            node1.query("SYSTEM RECONNECT ZOOKEEPER")
+            drops = [pool.submit(node1.query, f"DROP TABLE {table} SYNC") for table in ("away", "away_without")]
+            # Both have been shut down, which waits for everything that runs in the background. Now the server tries to drop them again and again.
+            wait_for(node1, "SELECT count() FROM system.tables WHERE database = 'default' AND name LIKE 'away%'", "0\n")
+            node1.query("DROP TABLE other SYNC", timeout=180)
+            assert not any(drop.done() for drop in drops)
+        # They are repeated by themselves.
+        for drop in drops:
+            drop.result(timeout=180)
+    assert node1.query("SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name LIKE 'away%'") == "0\n"
+
+
 def test_statement_after_the_database_was_restored():
     """The log starts from the beginning again, so a new statement has a smaller number than the one from which the table was created."""
     path = "/clickhouse/databases/restored"

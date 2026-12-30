@@ -346,8 +346,8 @@ public:
 
     /// Only the epoch in `owner` leaves. If the name has another one, the result is `NotOwner`.
     /// On `Retry` the caller must check cancellation and start again from the reads.
-    /// If the table has recovery, its last replica may only leave if `is_compared`: in this session, Keeper had everything that the object
-    /// storage has. Otherwise Keeper can have lost the other replicas, and the table would be dropped for them too.
+    /// The last replica may only leave if `is_compared`: in this session, Keeper had everything that the object storage has. Otherwise Keeper can
+    /// have lost the other replicas, and the table would be dropped for them too.
     DropResult dropReplica(
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
         const SharedMergeTree::LogEntry & close, DropAuthor author = DropAuthor::OwnEpoch,
@@ -1214,7 +1214,8 @@ private:
         zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
         bool dropping, const String & replica, OpenResult * result);
     TableState readTable(zkutil::ZooKeeper & keeper, bool dropping = false) const;
-    /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join.
+    /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join, although that can append an
+    /// `empty` entry.
     void checkNotReplaced(Coordination::Requests & ops) const;
     void checkCreation(const Creation & creation) const;
     /// The beginning of the multi that takes the path, for `CREATE` and for a recovery.

@@ -132,11 +132,15 @@ public:
         std::function<SharedMergeTreeRecoveryObjects(const String & table_path)> get_recovery_index;
         /// In each new session, before anything is committed in it.
         std::function<std::optional<RecoveryProblem>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &, Int64 marker_czxid)> check_recovery;
+        /// Before the last replica drops a table, also one without recovery. Returns a problem unless Keeper has not started with an older copy of
+        /// its data for certain.
+        std::function<std::optional<RecoveryProblem>(
+            const zkutil::ZooKeeperPtr &, const SharedMergeTreeKeeper &, const std::function<void()> & check_cancelled)> prove_keeper;
         /// After `CREATE` has joined. Returns when the object storage has the entry of the join, and Keeper knows that.
         std::function<void(const std::function<void()> & check_cancelled)> wait_for_recovery;
         /// After the last replica has left a table, and before its nodes are removed. Returns why they have to stay, if that is so.
-        std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper::OpenResult &, const std::function<void()> & check_cancelled)>
-            finish_recovery;
+        std::function<std::optional<String>(
+            const zkutil::ZooKeeperPtr &, const SharedMergeTreeKeeper::OpenResult &, const std::function<void()> & check_cancelled)> finish_recovery;
         /// Whether `check_recovery` has to look again.
         std::function<bool()> has_recovery_problem;
         /// Reads the parts in the new epoch. Returns the number of the last entry of the log that they contain.
@@ -475,7 +479,8 @@ private:
     /// Set once the first attempt to join has ended.
     std::condition_variable first_attempt;
     bool attempted = false;
-    bool stopped = false;
+    /// Set under `mutex`. A request to the object storage looks at it without the lock.
+    std::atomic<bool> stopped = false;
 
     /// These are used by `create`, by the task, which starts later, and by `leave`, after the task has ended.
     ///

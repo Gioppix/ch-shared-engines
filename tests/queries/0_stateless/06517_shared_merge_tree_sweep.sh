@@ -65,6 +65,9 @@ sql "SYSTEM STOP CLEANUP r1"
 for key in "${keys[@]}"; do
     sql "INSERT INTO FUNCTION s3('$url$key', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT 'late'"
 done
+# Where there are marks of the recovery, the age of an object counts from the newest one. Otherwise the sweep could see only the first object.
+written=$(sql "SELECT toUnixTimestamp(max(_time)) FROM s3('$url${prefix}*/$incarnation/*/i*/0', 'clickhouse', 'clickhouse', 'One', 'x UInt8')")
+wait_for "SELECT count() = 0 OR toUnixTimestamp(max(_time)) > $written FROM s3('$url${prefix}recovery_cross/*/mark-*', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
 sql "SYSTEM START CLEANUP r1"
 wait_for "SELECT value LIKE '%sweep error%' FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
 show_last_sweep
