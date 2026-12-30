@@ -257,10 +257,16 @@ bool SharedMergeTreeRecovery::finishDroppedTable(
         return true;
     /// A `CREATE` that finishes the drop can have another disk, and nobody would find the end there.
     storage.checkObjectStorage(table);
+    return writeEndOfDroppedTable(keeper, table, dropping_czxid, storage.getRecoveryObjects(table.getMarker().incarnation), check_cancelled);
+}
 
+bool SharedMergeTreeRecovery::writeEndOfDroppedTable(
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const SharedMergeTreeRecoveryObjects & objects,
+    const std::function<void()> & check_cancelled)
+{
     using LogOf = SharedMergeTreeKeeper::LogOf;
     const auto & incarnation = table.getMarker().incarnation;
-    const auto objects = storage.getRecoveryObjects(incarnation);
+    const auto log = getLogger("SharedMergeTreeRecovery");
     while (true)
     {
         check_cancelled();
