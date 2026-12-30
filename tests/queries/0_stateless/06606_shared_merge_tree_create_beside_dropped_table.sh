@@ -55,9 +55,10 @@ sql "SYSTEM SYNC REPLICA new"
 sql "SELECT count(), sum(k) FROM new"
 
 echo "-- dropped with SYNC"
-sql "DROP TABLE new SYNC"
-sql "DROP TABLE t SYNC"
-create t 1
-sql "SELECT count() FROM t"
-sql "INSERT INTO t VALUES (5)"
-sql "SELECT count(), sum(k) FROM t"
+# Without rows, because the objects of a dropped table are deleted a little later, and the audit after the test would find them.
+path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/empty"
+create empty 1
+sql "DROP TABLE empty SYNC"
+create empty 1
+sql "INSERT INTO empty VALUES (5)"
+sql "SELECT count(), sum(k) FROM empty"

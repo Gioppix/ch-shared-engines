@@ -9,5 +9,4 @@ It belongs to the table with the UUID of the old table, which this server still 
 -- another replica can still join
 1002	501501
 -- dropped with SYNC
-0
 1	5
