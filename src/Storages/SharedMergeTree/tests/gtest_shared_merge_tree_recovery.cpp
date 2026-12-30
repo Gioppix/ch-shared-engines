@@ -978,9 +978,9 @@ TEST_F(SharedMergeTreeRecoveredTree, FeatureOfUpdates)
     EXPECT_EQ(log.fold().state.features, (VectorWithMemoryTracking<String>{String(Format::recovery)}));
 
     const VectorWithMemoryTracking<String> with_updates{String(Format::recovery), String(Format::lightweight_updates)};
-    for (const String number : {"0", "1"})
+    for (const String number : {"1", "2"})
     {
-        const auto name = "patch-x-all_" + number + "_" + number + "_0_" + number;
+        const auto name = "patch-" + epoch_a + "-all_" + number + "_" + number + "_0_" + number;
         log.fence("update").added.emplace_back(Log::makePart(name, epoch_a + "-u" + number), std::nullopt);
         EXPECT_EQ(log.fold().state.features, with_updates);
     }
