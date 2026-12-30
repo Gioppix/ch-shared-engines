@@ -55,6 +55,7 @@ if [[ ${3-} == --recovery-only ]]; then
     model=OldKeeper
     check None 0 'Model checking completed. No error has been found.'
     check None 0 'Model checking completed. No error has been found.' Fault OldKeeperJoin
+    check None 0 'Model checking completed. No error has been found.' Fault OldKeeperInsert
     check None 12 'Invariant NeverDeletes is violated' Fault OldKeeperReach
     check None 12 'Invariant NeverDeletes is violated' Fault OldKeeperJoinReach
     check NoProof 12 'Invariant KeepsClaim is violated'
@@ -62,11 +63,15 @@ if [[ ${3-} == --recovery-only ]]; then
     check LookAtNext 12 'Invariant KeepsClaim is violated'
     check Rewrite 12 'Invariant KeepsClaim is violated'
     check ProofOutlivesSession 12 'Invariant KeepsClaim is violated'
+    check AnyKnownMark 12 'Invariant KeepsClaim is violated'
+    check MarkIsThere 12 'Invariant KeepsClaim is violated'
     check KeeperFirst 12 'Invariant NoFalseAlarm is violated'
     check DoubtIsAlarm 12 'Invariant NoFalseAlarm is violated'
     check NoWait 12 'Invariant KeepsTable is violated' Fault OldKeeperJoin
     check NoComparison 12 'Invariant KeepsTable is violated' Fault OldKeeperJoin
     check AnswerInNextSession 12 'Invariant KeepsTable is violated' Fault OldKeeperJoin
+    check DiscardInNextSession 12 'Invariant ObjectsAreThere is violated' Fault OldKeeperInsert
+    check SweepWithoutComparison 12 'Invariant ObjectsAreThere is violated' Fault OldKeeperInsert
 
     model=Successor
     check None 0 'Model checking completed. No error has been found.'
