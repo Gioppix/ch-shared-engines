@@ -880,6 +880,8 @@ public:
         /// and throws while the outcome is unknown. A retry needs a new fence.
         /// Keep a uid, but never reuse a fence id as the next entry's id.
         std::optional<Int64> resolve(zkutil::ZooKeeper & live_session);
+        /// Otherwise `resolve` asks a Keeper that can have started with an older copy of its data since, see `SharedMergeTreePartAttempt`.
+        bool wasSentIn(const zkutil::ZooKeeper & live_session) const { return session.get() == &live_session; }
         /// After `resolve`, like the one of `Committed`. Not set if the entry is gone.
         std::optional<Int64> getSourceSequence() const { return source_sequence; }
         bool mayBeCommitted() const
@@ -994,6 +996,7 @@ public:
     public:
         using Commit::send;
         using Commit::resolve;
+        using Commit::wasSentIn;
         using Commit::mayBeCommitted;
         using Commit::fencePath;
         using Commit::blockNumber;
