@@ -84,12 +84,13 @@ function sweep()
 sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
 
 echo "-- an insert that nobody knows to be confirmed is a detached part after a recovery"
-# The period is long, so the object storage does not know the insert.
+# The period is long, so the object storage does not know the second insert.
 sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path/t', '1') ORDER BY k
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000, old_parts_lifetime = 0, cleanup_delay_period = 1,
         cleanup_delay_period_random_add = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "INSERT INTO t VALUES (1)"
-sql "ALTER TABLE t COMMENT COLUMN k 'x'"
+# It has nothing to do, but it waits until the object storage has everything.
+sql "ALTER TABLE t ADD COLUMN IF NOT EXISTS k UInt64"
 sql "INSERT INTO t VALUES (2)"
 sql "DETACH TABLE t"
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/t' 1000"
