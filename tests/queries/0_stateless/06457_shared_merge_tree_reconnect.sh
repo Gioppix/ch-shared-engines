@@ -2,7 +2,7 @@
 # Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
 # no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
-# long: a replica writes its position every 10 to 20 seconds
+# long: a replica writes its position every 30 to 60 seconds
 
 # The client also prints log messages of the server, and one of them can name another error than the statement.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal

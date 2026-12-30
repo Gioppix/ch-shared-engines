@@ -36,6 +36,7 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeQueue.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/checkDataPart.h>
+#include <Storages/MergeTree/checkProjectionContents.h>
 #include <Storages/PartitionCommands.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
@@ -135,6 +136,7 @@ namespace ServerSetting
 
 namespace Setting
 {
+    extern const SettingsBool check_query_verify_projection_deleted_rows;
     extern const SettingsUInt64 max_partitions_per_insert_block;
     extern const SettingsUInt64 select_sequential_consistency;
 }
@@ -155,11 +157,12 @@ constexpr size_t max_table_object_size = 1 << 20;
 
 struct PartValidationTasks final : public IStorage::DataValidationTasksBase
 {
-    explicit PartValidationTasks(MergeTreeData::DataPartsVector parts_) : parts(std::move(parts_)) {}
+    PartValidationTasks(MergeTreeData::DataPartsVector parts_, ContextPtr context_) : parts(std::move(parts_)), context(std::move(context_)) {}
 
     size_t size() const override { return parts.size() - std::min(next.load(), parts.size()); }
 
     const MergeTreeData::DataPartsVector parts;
+    const ContextPtr context;
     std::atomic<size_t> next = 0;
 };
 
@@ -1909,7 +1912,7 @@ IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(const 
         if (parts.empty())
             throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "No such data part '{}' to check in table {}", *part_name, getStorageID().getNameForLogs());
     }
-    return std::make_shared<PartValidationTasks>(std::move(parts));
+    return std::make_shared<PartValidationTasks>(std::move(parts), std::move(query_context));
 }
 
 std::exception_ptr StorageSharedMergeTree::explainMissingObject(const IMergeTreeDataPart & part) const
@@ -1931,15 +1934,25 @@ void StorageSharedMergeTree::checkArchiveInMemory(const IMergeTreeDataPart & par
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object of the part {} is not the same as the copy in the memory of this server", part.name);
 }
 
-std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationTasksPtr & check_task_list)
+std::exception_ptr StorageSharedMergeTree::explainFailedCheck(const IMergeTreeDataPart & part) const
 {
-    auto & tasks = assert_cast<PartValidationTasks &>(*check_task_list);
-    const size_t index = tasks.next.fetch_add(1);
-    if (index >= tasks.parts.size())
-        return {};
+    auto explanation = explainMissingObject(part);
+    try
+    {
+        std::rethrow_exception(explanation);
+    }
+    catch (const Exception & e)
+    {
+        /// If the epoch was closed, the objects of a good part can be gone, and without Keeper nobody knows. So the statement has to
+        /// fail. The interpreter would report other codes as a broken part.
+        if (e.code() != ErrorCodes::CORRUPTED_DATA)
+            throw Exception(ErrorCodes::ABORTED, "The check of the part {} has no result: {}", part.name, e.message());
+    }
+    return explanation;
+}
 
-    /// Only reports. A part that this server cannot read can be fine for the other replicas.
-    const auto & part = tasks.parts[index];
+CheckResult StorageSharedMergeTree::checkPart(const DataPartPtr & part) const
+{
     try
     {
         /// Everything else is read from memory for a tiny part, but only its object lasts.
@@ -1954,28 +1967,45 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     {
         if (isRetryableException(std::current_exception()))
             throw;
-        auto report = [&]
-        {
-            tryLogCurrentException(log, fmt::format("The check of the part {} has failed", part->name));
-            return CheckResult(part->name, false, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
-        };
+        auto error = std::current_exception();
         /// Asks for every error, because `checkDataPart` puts the one of a projection into another exception.
-        const bool is_missing_object = isObjectStorageNotFoundException(std::current_exception());
+        auto explanation = explainFailedCheck(*part);
+        if (isObjectStorageNotFoundException(error))
+            error = std::move(explanation);
+        tryLogException(error, log, fmt::format("The check of the part {} has failed", part->name));
+        return CheckResult(part->name, false, getExceptionMessage(error, /*with_stacktrace=*/ false));
+    }
+}
+
+std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationTasksPtr & check_task_list)
+{
+    auto & tasks = assert_cast<PartValidationTasks &>(*check_task_list);
+    const size_t index = tasks.next.fetch_add(1);
+    if (index >= tasks.parts.size())
+        return {};
+
+    /// Only reports. A part that this server cannot read can be fine for the other replicas.
+    const auto & part = tasks.parts[index];
+    auto result = checkPart(part);
+    if (!tasks.context->getSettingsRef()[Setting::check_query_verify_projection_deleted_rows])
+        return result;
+
+    const bool was_fine = result.success;
+    result = addProjectionContentsCheck(part, tasks.context, std::move(result));
+    if (was_fine && !result.success)
+    {
+        /// An object that is gone because the epoch was closed looks like a broken projection there.
         try
         {
-            std::rethrow_exception(explainMissingObject(*part));
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "{}", result.failure_message);
         }
-        catch (const Exception & e)
+        catch (...)
         {
-            /// If the epoch was closed, the objects of a good part can be gone, and without Keeper nobody knows. So the statement has to
-            /// fail. The interpreter would report other codes as a broken part.
-            if (e.code() != ErrorCodes::CORRUPTED_DATA)
-                throw Exception(ErrorCodes::ABORTED, "The check of the part {} has no result: {}", part->name, e.message());
-            if (is_missing_object)
-                return report();
+            /// Ok: the explanation needs a current exception, because it quotes its message.
+            explainFailedCheck(*part);
         }
-        return report();
     }
+    return result;
 }
 
 bool StorageSharedMergeTree::waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode, std::unordered_set<String>)
