@@ -19,9 +19,11 @@ function sql()
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1 < /dev/null
 }
 
+# With recovery, a replica that joins leaves an entry of its own, so the changed one below would not be the newest when it reads the log.
 function create()
 {
-    sql "CREATE TABLE r$1 (k UInt64) ENGINE = SharedMergeTree('$path', '$1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "CREATE TABLE r$1 (k UInt64) ENGINE = SharedMergeTree('$path', '$1') ORDER BY k
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0"
 }
 
 function refuse()
