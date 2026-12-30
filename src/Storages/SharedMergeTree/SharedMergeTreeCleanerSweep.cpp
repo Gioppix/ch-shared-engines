@@ -188,6 +188,12 @@ bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
     }
     if (!sweep->orphans.empty())
     {
+        /// Before the checks, because an error of a round is written to Keeper only if the round had the lease.
+        const auto lease = takeLease(*joined);
+        if (!lease)
+            return go_on_later();
+        HeldLease held{*lease};
+        SCOPE_EXIT({ giveUpLease(*joined, held.lease); });
         /// The sweep can have begun some rounds ago, in another session.
         if (!checkMarks(*joined))
         {
@@ -203,11 +209,6 @@ bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
             storage.recovery->compareBeforeSweep(*joined);
             sweep->compared_in = joined->keeper;
         }
-        const auto lease = takeLease(*joined);
-        if (!lease)
-            return go_on_later();
-        HeldLease held{*lease};
-        SCOPE_EXIT({ giveUpLease(*joined, held.lease); });
         switch (deleteOrphans(joined, held, *sweep))
         {
             case Outcome::Done:

@@ -386,7 +386,7 @@ WHERE database = 'db' AND table = 'events' GROUP BY ALL;
 - **`waits for age`** is normal: 8 minutes for merged parts, one day for `DROP PARTITION` and `TRUNCATE`.
 - **`waits for replicas`:** `waits_for` names them. See "The log grows".
 - **`waits for references`:** another part still uses these objects, for example after a mutation. They go with that part.
-- **`last_sweep_error` in `system.shared_merge_tree_epochs`:** the daily search for objects that belong to nobody has found more than `shared_merge_tree_max_orphaned_parts_in_sweep` (1,000), and has deleted nothing. After a server was killed during many inserts, or if many inserts have lost their session in Keeper, this can be right. If you do not know the reason, do not raise the setting, and ask.
+- **`last_sweep_error` in `system.shared_merge_tree_epochs`:** the daily search for objects that belong to nobody has deleted nothing. Either it has found more than `shared_merge_tree_max_orphaned_parts_in_sweep` (1,000), or the table has a feature with which nobody searches, and then the error names it. After a server was killed during many inserts, or if many inserts have lost their session in Keeper, so many can be right. The first search in a table with recovery finds everything since the table was created, if older versions have used it. If you do not know the reason, do not raise the setting, and ask.
 - **Dropped tables:** `system.shared_merge_tree_dropped`. Their objects stay for one day (`shared_merge_tree_dropped_tables_lifetime`).
 - **Detached parts** stay until `DROP DETACHED`: `system.detached_parts`.
 
