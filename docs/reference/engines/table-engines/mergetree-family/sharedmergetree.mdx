@@ -37,7 +37,7 @@ SETTINGS storage_policy = 's3';
 
 The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower.
 
-The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough.
+The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough. **Before you create such a table again at the same path, drop it with `DROP TABLE ... SYNC` on every server.** Without `SYNC`, the old table and its rows stay for 8 minutes. On the same server, `CREATE` is refused during this time, but on another server the new replica joins the old table.
 
 ## Remove a replica {#remove-a-replica}
 

@@ -1,0 +1,13 @@
+-- dropped without SYNC
+It belongs to the table with the UUID of the old table, which this server still has (REPLICA_ALREADY_EXISTS)
+It belongs to the table with the UUID of the old table, which this server still has (REPLICA_ALREADY_EXISTS)
+1001	500500
+-- detached
+It belongs to the table with the UUID of the old table, which this server still has (REPLICA_ALREADY_EXISTS)
+It belongs to the table with the UUID of the old table, which this server still has (REPLICA_ALREADY_EXISTS)
+1002	501501
+-- another replica can still join
+1002	501501
+-- dropped with SYNC
+0
+1	5
