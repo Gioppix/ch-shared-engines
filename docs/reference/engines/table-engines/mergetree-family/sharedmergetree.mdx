@@ -458,7 +458,7 @@ These statements end with an error and change nothing.
 | Not supported | Use instead |
 |---|---|
 | In a `Replicated` database, an `ALTER` that changes the structure together with settings or the comment of the table | Two statements, see [In a Replicated database](#changes-in-a-replicated-database) |
-| The lightweight `UPDATE`. It is planned | `ALTER TABLE ... UPDATE` |
+| The lightweight `UPDATE` in a `Replicated` database with several shards | `ALTER TABLE ... UPDATE` |
 | A storage policy with several disks, `TTL ... TO DISK` and `TO VOLUME`, `MOVE PARTITION ... TO DISK` and `TO VOLUME`, another `storage_policy` for an existing table | The table has exactly one disk. For another disk, create a new table and [copy the partitions](#copy-partitions-from-another-table) |
 | `FREEZE` and `UNFREEZE` | [`BACKUP`](#back-up-a-table) |
 | `FETCH PARTITION` | The replicas share all parts. For another table, use `ATTACH PARTITION ... FROM` |
