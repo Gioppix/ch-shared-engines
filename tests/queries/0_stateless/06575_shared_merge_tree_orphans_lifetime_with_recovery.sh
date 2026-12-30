@@ -33,6 +33,9 @@ echo "-- the table has recovery, also if the statement for another replica does 
 create r2 recovery "shared_merge_tree_orphaned_objects_lifetime = 0"
 create r2 recovery "merge_max_block_size = 8192"
 create other other "shared_merge_tree_orphaned_objects_lifetime = 0"
+create other other "shared_merge_tree_recovery_period_seconds = 0, shared_merge_tree_orphaned_objects_lifetime = 0"
+echo "-- the table has none, also if the statement for another replica does not say so"
+create other2 other "shared_merge_tree_orphaned_objects_lifetime = 0"
 
 echo "-- ALTER"
 run "ALTER TABLE r1 MODIFY SETTING shared_merge_tree_orphaned_objects_lifetime = 3600"
@@ -40,6 +43,7 @@ run "ALTER TABLE r2 MODIFY SETTING shared_merge_tree_orphaned_objects_lifetime =
 run "ALTER TABLE r1 MODIFY SETTING shared_merge_tree_orphaned_objects_lifetime = 100000"
 run "ALTER TABLE r1 RESET SETTING shared_merge_tree_orphaned_objects_lifetime"
 run "ALTER TABLE other MODIFY SETTING shared_merge_tree_orphaned_objects_lifetime = 3600"
+run "ALTER TABLE other2 MODIFY SETTING shared_merge_tree_orphaned_objects_lifetime = 3600"
 
 run "INSERT INTO r1 VALUES (1)"
 $CLICKHOUSE_CLIENT -q "SYSTEM SYNC REPLICA r2; SELECT * FROM r2"

@@ -18,7 +18,7 @@ function get_error() { grep -oE '\([A-Z_]{8,}\)' | tail -n 1 | grep . || echo ok
 
 function create()
 {
-    local engine="SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$1', '1')" settings="storage_policy = 's3_cache'"
+    local engine="SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$1', '1')" settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0"
     [[ $1 == ordinary* ]] && engine="MergeTree" && settings="storage_policy = 'default'"
     sql "CREATE TABLE $1 (p UInt8, k UInt64, a UInt64, $2) ENGINE = $engine PARTITION BY p ORDER BY k SETTINGS index_granularity = 2, $settings${3:-}"
 }

@@ -24,7 +24,7 @@ trap 'sql "SYSTEM DISABLE FAILPOINT smt_move_partition_pause_before_last_look; S
 
 for table in source destination; do
     sql "CREATE TABLE $table (p UInt8, k UInt64, v UInt64) ENGINE = SharedMergeTree('$path/$table', '1') PARTITION BY p ORDER BY k
-        SETTINGS storage_policy = 's3_cache'"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0"
 done
 # The mutations wait.
 sql "INSERT INTO source SELECT 1 + number % 5, number, 1 FROM numbers(50); SYSTEM STOP MERGES source"

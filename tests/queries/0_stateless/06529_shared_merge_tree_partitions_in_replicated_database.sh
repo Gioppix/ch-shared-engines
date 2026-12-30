@@ -56,7 +56,7 @@ declare -A paths
 for table in s d; do
     sql "CREATE TABLE $db.$table (p UInt8, k UInt64)
         ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/{shard}/$table', '{replica}') PARTITION BY p ORDER BY k
-        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0,
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0,
             shared_merge_tree_dropped_parts_lifetime = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
     # So that no entry goes before the test has looked at it.
     sql "SYSTEM STOP CLEANUP $db.$table"
