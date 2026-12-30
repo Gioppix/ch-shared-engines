@@ -2,6 +2,8 @@
 
 #include <base/types.h>
 
+#include <variant>
+
 
 namespace DB
 {
@@ -17,12 +19,22 @@ struct ReplicatedDatabaseEntry
     UInt64 number = 0;
 };
 
-/// What a table says about a query in the log of its database that one replica of each shard executes.
+/// An entry in the queue of `ON CLUSTER`.
+struct OnClusterEntry
+{
+    String zookeeper_name;
+    String path;
+};
+
+/// From where a server gets a query that one replica of each shard executes.
+using DistributedQueryEntry = std::variant<ReplicatedDatabaseEntry, OnClusterEntry>;
+
+/// What a table says about such a query.
 enum class ReplicatedQueryState : uint8_t
 {
     /// The engine does not know it.
     NotTracked,
-    /// The table was created from a definition that contains the query, so nobody may execute it in the table.
+    /// The table was created from a definition that contains the query, or somebody has executed it, so nobody may execute it in the table.
     Contained,
     /// One replica of the shard has to execute it, or the shard never gets the change.
     Needed,
