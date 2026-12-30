@@ -46,8 +46,6 @@ The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` d
 
 If the wrong table was dropped in an `Atomic` database, [`UNDROP TABLE`](/reference/statements/undrop) brings it back. This works only after a `DROP TABLE` without `SYNC`, and only for the time in the server setting `database_atomic_delay_before_drop_table_sec`, 8 minutes by default. After that there is no way back, and the objects of the table are deleted later, see [How long removed data stays](#how-long-removed-data-stays).
 
-**Use `DROP TABLE ... SYNC` if you want to create an empty table at the same path.** After a `DROP TABLE` without `SYNC`, the table stays in ClickHouse Keeper for the same time. A `CREATE TABLE` that names its path then opens this table again, with all its rows. `ReplicatedMergeTree` refuses such a statement. With `{uuid}` in the path, as in the default path, each new table has a path of its own.
-
 If a server is gone for good, its name stays registered:
 
 ```sql
