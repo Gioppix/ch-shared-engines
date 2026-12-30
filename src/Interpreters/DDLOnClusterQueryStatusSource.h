@@ -41,6 +41,8 @@ private:
     const bool is_executed_for_other_hosts;
     size_t num_hosts_succeeded = 0;
     bool has_error_of_host = false;
+    /// The client gets only the first error. The code `ABORTED` of another host says that the query has changed the table, or that this is not known.
+    String other_error_with_outcome;
     static bool nullableErrorAndStatusFields(DistributedDDLOutputMode output_mode);
     static Block getSampleBlock(DistributedDDLOutputMode output_mode);
 };

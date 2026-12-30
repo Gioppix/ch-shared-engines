@@ -22,6 +22,7 @@ extern const SettingsDistributedDDLOutputMode distributed_ddl_output_mode;
 
 namespace ErrorCodes
 {
+extern const int ABORTED;
 extern const int TIMEOUT_EXCEEDED;
 }
 
@@ -69,8 +70,13 @@ Chunk DDLOnClusterQueryStatusSource::generate()
 
 void DDLOnClusterQueryStatusSource::addStatusOfOtherHosts()
 {
+    if (!is_executed_for_other_hosts)
+        return;
+    if (!other_error_with_outcome.empty())
+        first_exception->addMessage(other_error_with_outcome);
+
     const size_t num_hosts_not_finished = waiting_hosts.size() - num_hosts_finished;
-    if (!is_executed_for_other_hosts || (!num_hosts_succeeded && !num_hosts_not_finished))
+    if (!num_hosts_succeeded && !num_hosts_not_finished)
         return;
     first_exception->addMessage(
         "Of the {} servers of the cluster, {} have no error: each has executed the query or has only waited until another one had ended it. "
@@ -160,13 +166,18 @@ void DDLOnClusterQueryStatusSource::handleNonZeroStatusCode(const ExecutionStatu
 {
     chassert(status.code != 0);
 
-    if (!first_exception && context->getSettingsRef()[Setting::distributed_ddl_output_mode] != DistributedDDLOutputMode::NEVER_THROW)
+    if (context->getSettingsRef()[Setting::distributed_ddl_output_mode] == DistributedDDLOutputMode::NEVER_THROW)
+        return;
+
+    auto [host, port] = parseHostAndPort(host_id);
+    if (!first_exception)
     {
-        auto [host, port] = parseHostAndPort(host_id);
         first_exception
             = std::make_unique<Exception>(Exception(status.code, "There was an error on [{}:{}]: {}", host, port, status.message));
         has_error_of_host = true;
     }
+    else if (status.code == ErrorCodes::ABORTED && first_exception->code() != ErrorCodes::ABORTED && other_error_with_outcome.empty())
+        other_error_with_outcome = fmt::format("There was also an error on [{}:{}]: {}", host, port, status.message);
 }
 void DDLOnClusterQueryStatusSource::fillHostStatus(const String & host_id, const ExecutionStatus & status, MutableColumns & columns)
 {
