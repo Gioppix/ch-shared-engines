@@ -11,7 +11,7 @@ needs both SYSTEM RESTORE REPLICA and DROP TABLE
 0
 3	6
 3 1
-attempt delta end first start table
+attempt delta end first generation start table
 predecessors
 -- lost again, and what it uses belongs to a table that was released
 4	10
@@ -20,7 +20,7 @@ predecessors
 -- dropped, so nothing is left but what was decided
 1
 0 attempt end generation start
-0 end generation predecessors start
+0 attempt end generation predecessors start
 0 after end predecessors start
 0
 0

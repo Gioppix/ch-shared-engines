@@ -145,7 +145,7 @@ show
 echo "$(count_blobs "$first") $(count_blobs "$second") $(is_registered "$first") $(is_registered "$second")"
 
 echo "-- dropped, so nothing is left but what was decided"
-uids=$(sql "SELECT concat('''', arrayStringConcat(groupUniqArray(replaceRegexpOne(_path, '.*/([0-9a-f]{32})/(i[0-9]+)/[^/]*$', '\\\\1-\\\\2')), ''','''), '''') FROM $(objects "*/{$first,$second,$third}/*/*/*")")
+uids=$(sql "SELECT concat('''', arrayStringConcat(groupUniqArray(replaceRegexpOne(_path, '.*/([0-9a-f]{32})/(i[0-9]+)/[^/]*$', '\\\\1-\\\\2')), ''','''), '''') FROM $(objects "*/{$first,$second,$third}/*/*/*") FORMAT TSVRaw")
 sql "SELECT count() > 0 FROM system.zookeeper WHERE path = '$root/refs' AND name IN ($uids)"
 sql "DROP TABLE t SYNC"
 for incarnation in $first $second $third; do
