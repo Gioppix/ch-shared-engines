@@ -216,7 +216,7 @@ template <> struct Codec<TableState>
         io.field("incarnation", r.incarnation);
         /// Before everything else, because a feature can change the rest.
         io.list("feature", r.features);
-        checkFeatures(r.features);
+        checkKnownFeatures(r.features);
         io.field("generation", r.generation);
         io.field("position", r.position);
         io.field("id", r.id);

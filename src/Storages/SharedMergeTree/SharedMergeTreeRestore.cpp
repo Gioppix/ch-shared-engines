@@ -154,6 +154,7 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
 
         /// Somebody else can have reserved the path.
         checkCanRead(*source);
+        callbacks.check_cancelled();
         const auto generation = closeGeneration(keeper, *source);
         if (!generation)
             giveUp(keeper, *reservation, ErrorCodes::TABLE_IS_READ_ONLY,

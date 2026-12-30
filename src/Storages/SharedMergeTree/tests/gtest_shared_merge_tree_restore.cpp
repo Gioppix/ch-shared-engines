@@ -546,6 +546,17 @@ TEST_F(SharedMergeTreeRestoreTest, Publish)
     EXPECT_NO_THROW(opened.table->join(*zk, owner, record, SharedMergeTreeKeeper::JoinMode::Create));
 }
 
+/// The reservation has written the features before anybody knew those of the lost table.
+TEST_F(SharedMergeTreeRestoreTest, PublishFeatures)
+{
+    auto attempt = start("/t", 1);
+    attempt.tree.format += "feature: future\n";
+    ASSERT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
+    EXPECT_NE(zk->get("/t/format"), attempt.tree.format);
+    ASSERT_TRUE(attempt.table->publishRecoveredTable(*zk, attempt.reservation, attempt.tree));
+    EXPECT_EQ(zk->get("/t/format"), attempt.tree.format);
+}
+
 /// Whoever adds a node to every new table has to add it to a recovered one too.
 TEST_F(SharedMergeTreeRestoreTest, SameNodesAsCreate)
 {

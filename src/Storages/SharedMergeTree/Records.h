@@ -119,7 +119,7 @@ struct Format
 };
 
 /// Of `T/format`, or of a state in the object storage. Throws `UNKNOWN_FORMAT_VERSION` if this version does not know one of them.
-void checkFeatures(const VectorWithMemoryTracking<String> & features);
+void checkKnownFeatures(const VectorWithMemoryTracking<String> & features);
 
 struct Recovery
 {
