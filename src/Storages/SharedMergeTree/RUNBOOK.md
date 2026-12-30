@@ -152,7 +152,7 @@ Read this part once to the end before you begin. After step 2 nothing is urgent 
 | **Keeper was started with an older snapshot**, or with an old copy of its disks | Go on here |
 | Keeper works, and only the nodes of some tables are gone | "Only the nodes of some tables are gone", at the end of this part |
 
-**A single node that is left, or a snapshot, can miss the last writes.** Do not go on with it if you have tables with recovery. They would either stay readonly, or nobody would notice that the inserts of the last seconds are missing. An empty Keeper is the right way for them. For tables without recovery, what is left of Keeper is the only chance, so keep it.
+**A single node that is left, or a snapshot, can miss the last writes.** Do not go on with it if you have tables with recovery. They would either stay readonly, or nobody would notice that the inserts of the last seconds are missing. An empty Keeper is the right way for them. For tables without recovery, what is left of Keeper is the only chance, so keep it. But do not stay with it: where there are tables with recovery, too, nothing is ever deleted any more under an older Keeper. So first start this one, copy the rows of the tables without recovery to another place, for example with `BACKUP TABLE`, and check the copy. Then go on here with an empty Keeper, and restore them into tables with other paths. (This order was not tried yet.)
 
 ### Stop everything
 

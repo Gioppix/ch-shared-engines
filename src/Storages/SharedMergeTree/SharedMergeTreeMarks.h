@@ -85,6 +85,9 @@ public:
     const String & getPath() const { return path; }
 
 private:
+    /// Before the first look in a session, because the node of Keeper can lag behind the one of the last session. With a number that is too small, a
+    /// mark from before the session would prove something.
+    void syncNewSession(const KeeperPtr & keeper);
     /// The number that the node has now, or 0. Returns the one that it had at the first look in this session.
     UInt64 rememberFirstNumber(const KeeperPtr & keeper, UInt64 number);
     Comparison remember(const KeeperPtr & keeper, Comparison comparison);

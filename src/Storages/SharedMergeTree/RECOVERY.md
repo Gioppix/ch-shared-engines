@@ -343,7 +343,7 @@ A place has marks from its first table with recovery on, for ever. If a version 
 
 **The proof:**
 
-1. Read the node. The number that it has at the first look in a session is remembered with this session.
+1. Read the node, in a new session after a `sync`. The number that it has at the first look in a session is remembered with this session.
 2. List the marks, starting a little below the number of the node, and take the newest one. One request is enough, also if old marks cannot be deleted for weeks.
 3. `sync`, and read the node again.
 
@@ -385,7 +385,7 @@ The order matters: if the node was read only before the list, a mark that was an
 
 **The age of an orphan** is the `LastModified` of the newest mark minus the one of the object, where there are marks. Both are from one clock. The time of Keeper can be wrong by days if it starts from a copy on another machine, and then the first sweep would delete the inserts that this copy lacks. If marks are missing, the age is too small, which does no harm.
 
-**What happens then.** Under an older Keeper, tables whose own log fits the chain can be read and written, but nothing is deleted any more in this `<root>` and place. It is shown as `last_cleaning_error`, for dropped tables in `system.shared_merge_tree_dropped`, and in the log of the server. The way out is the one of the runbook: start Keeper empty and recover the tables. The new `<root>` has another `root id` and its own marks.
+**What happens then.** Under an older Keeper, tables whose own log fits the chain can be read and written, but nothing is deleted any more in this `<root>` and place. It is shown as `last_cleaning_error`, for dropped tables in `system.shared_merge_tree_dropped`, and in the log of the server. The way out is the one of the runbook: start Keeper empty and recover the tables. Tables without recovery are lost by that, so somebody has to copy their rows under the old Keeper before. The new `<root>` has another `root id` and its own marks.
 
 **What this does not protect:**
 
