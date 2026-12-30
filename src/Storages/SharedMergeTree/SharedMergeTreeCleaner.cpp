@@ -621,9 +621,10 @@ void SharedMergeTreeCleaner::run()
     }
     else if (isWaitingForMark() && (was_requested || is_sweep_requested_now))
     {
-        /// Somebody has asked for it now, so it does not wait for the period, which can be much longer.
+        /// Somebody has asked for it now, so it does not wait for the period, which can be much longer. Also if an entry of the log has
+        /// arrived during this round, maybe its own one, and has scheduled the next round after the period.
         std::lock_guard lock(schedule_mutex);
-        if (task->scheduleAfter(wait_for_mark_ms, /*overwrite=*/ false))
+        if (task->scheduleAfter(wait_for_mark_ms, /*overwrite=*/ period_ms > wait_for_mark_ms))
             next_run = NextRun::Soon;
     }
     else
