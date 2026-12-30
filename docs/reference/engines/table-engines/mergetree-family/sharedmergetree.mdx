@@ -40,6 +40,8 @@ The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` d
 
 `CREATE TABLE ... AS SELECT`, `CREATE OR REPLACE TABLE ... AS SELECT` and `CREATE MATERIALIZED VIEW ... POPULATE` are refused with `ON CLUSTER`, and `POPULATE` also in a `Replicated` database, because each server would insert the rows into the same table. Create the table empty, for example with `EMPTY AS SELECT`, and then run `INSERT INTO ... SELECT` on one server, or on each server if each one has rows of its own. Instead of `CREATE OR REPLACE`, fill a second table and use `EXCHANGE TABLES ... ON CLUSTER`.
 
+If `CREATE TABLE ... AS SELECT` ends with an error, the table stays, with the rows that were inserted until then. Remove it with `DROP TABLE ... SYNC` before you repeat the statement.
+
 ## Remove a replica {#remove-a-replica}
 
 `DROP TABLE` on one server removes only this replica. The last replica also drops the table, and its data cannot be read any more. In a `Replicated` database, `DROP TABLE` is executed on all servers, so it always drops the table.

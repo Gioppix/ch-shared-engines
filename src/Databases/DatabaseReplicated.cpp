@@ -1863,8 +1863,9 @@ void DatabaseReplicated::updateTableAfterRecovery(const ZooKeeperPtr & current_z
         /// The table can have a newer structure than the definition that was read before.
         if (parse<UInt32>(current_zookeeper->get(zkutil::joinZooKeeperPath(zookeeper_path, "max_log_ptr"))) != max_log_ptr)
         {
-            LOG_INFO(log, "The structure of the table {} is not compared with the definition in the database, because there are new queries",
-                     table->getStorageID().getNameForLogs());
+            LOG_WARNING(log, "The structure of the table {} is not compared with the definition in the database, because there are new queries. "
+                             "If the shard {} has missed an ALTER, nothing else reports it, so compare SHOW CREATE TABLE between the shards",
+                        table->getStorageID().getNameForLogs(), shard_name);
             return;
         }
         LOG_ERROR(log, "The table {} has another structure in the shard {} than in the definition of the database. If no other replica of the "
@@ -1877,7 +1878,8 @@ void DatabaseReplicated::updateTableAfterRecovery(const ZooKeeperPtr & current_z
         /// The table can be used as it is, and the recovery has to go on.
         tryLogCurrentException(log, fmt::format(
             "Cannot bring the table {} in line with the definition in the database. It can have old settings and comments, "
-            "and it is not known whether the shard has missed an ALTER", backQuote(table_name)));
+            "and it is not known whether the shard has missed an ALTER. Compare it with SHOW CREATE TABLE of another replica, and repeat the ALTER if "
+            "something is missing", backQuote(table_name)));
     }
 }
 
