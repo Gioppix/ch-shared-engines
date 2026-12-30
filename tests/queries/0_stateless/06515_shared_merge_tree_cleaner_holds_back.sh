@@ -42,9 +42,10 @@ function show()
     for table in young many; do
         incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$table' AND name LIKE 'table-%'")
         merges=$(sql "SELECT countIf(value LIKE '%type: merge%') FROM system.zookeeper WHERE path = '$path/$table/log'")
+        # Without the objects of the recovery, which are replaced all the time.
         objects=$(sql "SELECT uniqExact(remote_path) FROM system.blob_storage_log
             WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND event_type = 'Delete' AND error = ''
-                AND position(remote_path, '/$incarnation/') > 0")
+                AND position(remote_path, '/$incarnation/') > 0 AND position(remote_path, '/recovery/') = 0")
         echo "$table: $merges merges in the log, $objects objects deleted"
     done
 }
