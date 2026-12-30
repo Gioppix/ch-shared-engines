@@ -231,15 +231,16 @@ private:
     /// See `IStorage::updateFromReplicatedDefinition`. Writes an error if the shard has another structure of the table than `definition`, which was
     /// read at the entry `max_log_ptr`.
     void updateTableAfterRecovery(const ZooKeeperPtr & current_zookeeper, const String & table_name, const String & definition,
-                                  UInt32 max_log_ptr, const ContextPtr & query_context);
+                                  UInt32 max_log_ptr, const ContextPtr & query_context, UInt64 timeout_ms, const std::function<void()> & check_stopped);
 
     /// `expected_max_log_ptr_czxid` lets the caller pin the database identity it observed in the
     /// pre-read of `/max_log_ptr` (in `DatabaseReplicatedWorker`) so that a `DROP`+recreate at the
     /// same Keeper path between that read and the snapshot inside this call is rejected with
     /// `CANNOT_GET_REPLICATED_DATABASE_SNAPSHOT` instead of silently substituting metadata from a
     /// different database instance. Pass `0` from callers that have not pre-observed an identity.
+    /// `check_stopped` throws if the worker of the database has to end. Then the replica recovers again after the next start.
     void recoverLostReplica(const ZooKeeperPtr & current_zookeeper, UInt32 our_log_ptr, UInt32 & max_log_ptr,
-                            int64_t expected_max_log_ptr_czxid = 0);
+                            const std::function<void()> & check_stopped, int64_t expected_max_log_ptr_czxid = 0);
 
     std::map<String, String> tryGetConsistentMetadataSnapshot(const ZooKeeperPtr & zookeeper, UInt32 & max_log_ptr,
                                                               int64_t expected_max_log_ptr_czxid = 0) const;

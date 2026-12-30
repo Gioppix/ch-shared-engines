@@ -709,28 +709,14 @@ void StorageSharedMergeTree::takeSettingsAndComments(const ASTPtr & create_query
     alterLocally(commands, query_context, table_lock_holder);
 }
 
-bool StorageSharedMergeTree::updateFromReplicatedDefinition(const ASTPtr & create_query, const ContextPtr & query_context)
+bool StorageSharedMergeTree::updateFromReplicatedDefinition(
+    const ASTPtr & create_query, const ContextPtr & query_context, UInt64 timeout_ms, const std::function<void()> & check_stopped)
 {
     const auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::updateFromReplicatedDefinition");
+    /// Right after a start, the table can still have the structure of its file. The comment of a column that it does not know yet would be lost.
+    repeatInSession(timeout_ms, check_stopped, [&](const auto & joined, const auto & check) { updater->waitForHead(joined, check); });
     takeSettingsAndComments(create_query, query_context);
-
-    /// The session of the table can still be missing after a start.
-    const auto keeper = getContext()->getDefaultOrAuxiliaryZooKeeper(zookeeper_info.zookeeper_name);
-    keeper->sync(zookeeper_info.path);
-    const auto responses = keeper->multi({
-        zkutil::makeGetRequest(zkutil::joinZooKeeperPath(zookeeper_info.path, "metadata")),
-        zkutil::makeGetRequest(zkutil::joinZooKeeperPath(zookeeper_info.path, "columns"))});
-    const auto & metadata_node = dynamic_cast<const Coordination::GetResponse &>(*responses.at(0));
-    const auto & columns_node = dynamic_cast<const Coordination::GetResponse &>(*responses.at(1));
-
-    const Schema schema{.metadata = metadata_node.data, .columns = columns_node.data, .version = metadata_node.stat.version};
-    const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
-    auto metadata = getMetadataWithSchema(schema, current).metadata;
-    /// `COMMENT COLUMN` alone does not change the structure in Keeper.
-    for (const auto & column : current->columns)
-        if (metadata.columns.has(column.name))
-            metadata.columns.modify(column.name, [&](auto & changed) { changed.comment = column.comment; });
-    return hasStructure(create_query, metadata);
+    return hasStructure(create_query, *getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true));
 }
 
 void StorageSharedMergeTree::checkSchema(const Schema & schema) const

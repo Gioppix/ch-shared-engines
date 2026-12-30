@@ -75,6 +75,7 @@
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
 #include <Common/scope_guard_safe.h>
 #include <Common/SecretString.h>
+#include <Common/Stopwatch.h>
 #include <Common/threadPoolCallbackRunner.h>
 #include <Common/thread_local_rng.h>
 #include <base/arithmeticOverflow.h>
@@ -1845,13 +1846,15 @@ static UUID getTableUUIDIfReplicated(const String & metadata, ContextPtr context
 }
 
 void DatabaseReplicated::updateTableAfterRecovery(const ZooKeeperPtr & current_zookeeper, const String & table_name, const String & definition,
-                                                  UInt32 max_log_ptr, const ContextPtr & query_context)
+                                                  UInt32 max_log_ptr, const ContextPtr & query_context, UInt64 timeout_ms,
+                                                  const std::function<void()> & check_stopped)
 {
     try
     {
         const auto table = tryGetTable(table_name, getContext());
         if (!table || table->updateFromReplicatedDefinition(
-                parseQueryFromMetadataInZooKeeper(getContext(), getDatabaseName(), zookeeper_path, table_name, definition), query_context))
+                parseQueryFromMetadataInZooKeeper(getContext(), getDatabaseName(), zookeeper_path, table_name, definition),
+                query_context, timeout_ms, check_stopped))
             return;
         /// Then the table is right, and was altered outside of the database.
         if (const auto current_cluster = tryGetCluster(); current_cluster && current_cluster->getShardsInfo().size() == 1)
@@ -1870,8 +1873,10 @@ void DatabaseReplicated::updateTableAfterRecovery(const ZooKeeperPtr & current_z
     }
     catch (...)
     {
+        check_stopped();
         /// The table can be used as it is, and the recovery has to go on.
-        tryLogCurrentException(log, fmt::format("Cannot bring the table {} in line with the definition in the database", backQuote(table_name)));
+        tryLogCurrentException(log, fmt::format(
+            "Cannot bring the table {} in line with the definition in the database. It can have old settings and comments", backQuote(table_name)));
     }
 }
 
@@ -1907,7 +1912,7 @@ void DatabaseReplicated::reportEntriesRemovedFromLog(
 }
 
 void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeeper, UInt32 our_log_ptr, UInt32 & max_log_ptr,
-                                            int64_t expected_max_log_ptr_czxid)
+                                            const std::function<void()> & check_stopped, int64_t expected_max_log_ptr_czxid)
 {
     auto component_guard = Coordination::setCurrentComponent("DatabaseReplicated::recoverLostReplica");
     waitDatabaseStarted();
@@ -2313,8 +2318,12 @@ void DatabaseReplicated::recoverLostReplica(const ZooKeeperPtr & current_zookeep
     }
     LOG_INFO(log, "All tables are created successfully");
 
+    /// All tables together wait for so long for their sessions with Keeper, because the queries of the database wait for this.
+    static constexpr UInt64 max_wait_ms = 180'000;
+    const Stopwatch watch;
     for (const auto & [_, table_name] : zk_replicated_id_to_name)
-        updateTableAfterRecovery(current_zookeeper, table_name, table_name_to_metadata.at(table_name), max_log_ptr, make_query_context());
+        updateTableAfterRecovery(current_zookeeper, table_name, table_name_to_metadata.at(table_name), max_log_ptr, make_query_context(),
+            std::max<UInt64>(1000, max_wait_ms - std::min<UInt64>(max_wait_ms, watch.elapsedMilliseconds())), check_stopped);
 
     UInt32 first_entry_to_mark_finished = new_replica ? max_log_ptr_at_creation : our_log_ptr;
     /// NOTE first_entry_to_mark_finished can be 0 if our replica has crashed just after creating its nodes in ZK,

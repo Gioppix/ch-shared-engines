@@ -168,7 +168,8 @@ public:
     /// Also waits until this replica has applied the entries of the statement, so that the next query of the database finds the new structure.
     void waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped) override;
     ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const override;
-    bool updateFromReplicatedDefinition(const ASTPtr & create_query, const ContextPtr & query_context) override;
+    bool updateFromReplicatedDefinition(
+        const ASTPtr & create_query, const ContextPtr & query_context, UInt64 timeout_ms, const std::function<void()> & check_stopped) override;
 
     void alter(const AlterCommands & commands, ContextPtr query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard) override;
     void checkAlterIsPossible(const AlterCommands & commands, ContextPtr query_context) const override;
@@ -311,6 +312,11 @@ private:
     /// Throws if they differ, because the shard has missed another `ALTER`: nobody would get that one from the definition any more.
     void checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
     void takeSettingsAndComments(const ASTPtr & create_query, const ContextPtr & query_context);
+    /// Calls `step` with the session, again after each error that can go away, like a lost connection. Throws after `timeout_ms`, or if
+    /// `check_stopped` throws. `step` gets a function that throws in these cases.
+    void repeatInSession(
+        UInt64 timeout_ms, const std::function<void()> & check_stopped,
+        const std::function<void(const SharedMergeTreeSession::JoinedPtr &, const std::function<void()> &)> & step);
     /// Settings and comments belong to this server only.
     void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);
     void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);

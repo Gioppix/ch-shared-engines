@@ -37,9 +37,10 @@ public:
         getNested()->waitForDurability(timeout_ms, check_stopped);
     }
     ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & query) const override { return getNested()->getReplicatedQueryState(query); }
-    bool updateFromReplicatedDefinition(const ASTPtr & create_query, const ContextPtr & query_context) override
+    bool updateFromReplicatedDefinition(
+        const ASTPtr & create_query, const ContextPtr & query_context, UInt64 timeout_ms, const std::function<void()> & check_stopped) override
     {
-        return getNested()->updateFromReplicatedDefinition(create_query, query_context);
+        return getNested()->updateFromReplicatedDefinition(create_query, query_context, timeout_ms, check_stopped);
     }
     bool supportsSampling() const override { return getNested()->supportsSampling(); }
     bool supportsFinal() const override { return getNested()->supportsFinal(); }

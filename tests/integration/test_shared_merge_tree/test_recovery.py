@@ -328,6 +328,40 @@ def test_shard_is_down_for_too_many_statements():
     wait_for(node2, "SELECT * FROM missed.t", "1\t0\t5\t6\t7\n")
 
 
+def test_replica_recovers_before_its_table_has_the_new_structure():
+    """A replica that has missed too many statements takes settings and comments from the definition. Right after a start, its table can still have
+    the old structure. The comment of a new column must not be lost then."""
+    path = "/clickhouse/databases/behind"
+    for node in (node1, node2):
+        node.query(f"CREATE DATABASE behind ENGINE = Replicated('{path}', 's1', '{{replica}}') SETTINGS logs_to_keep = 1")
+    node1.query(
+        "CREATE TABLE behind.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000"
+    )
+    node1.query("INSERT INTO behind.t VALUES (1)")
+    sync_database(node2, "behind")
+    node2.stop_clickhouse()
+    for change in ("ADD COLUMN c UInt64 DEFAULT 5", "COMMENT COLUMN c 'a value'", "MODIFY SETTING old_parts_lifetime = 600"):
+        node1.query(f"ALTER TABLE behind.t {change}", settings={"distributed_ddl_task_timeout": 0})
+
+    # The tables of node2 do not apply their logs until the recovery has come to them.
+    config = "/etc/clickhouse-server/config.d/pause_updater.xml"
+    failpoint = "smt_updater_task_pause"
+    active = f"<clickhouse><fail_points_active><{failpoint}>true</{failpoint}></fail_points_active></clickhouse>"
+    node2.exec_in_container(["bash", "-c", f"echo '{active}' > {config}"])
+    node2.start_clickhouse()
+    node2.wait_for_log_line("DatabaseReplicated (behind): All tables are created successfully", timeout=60)
+    node2.exec_in_container(["rm", config])
+    node2.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+    sync_database(node2, "behind")
+    definition = """
+        SELECT create_table_query LIKE '%old_parts_lifetime = 600%',
+            (SELECT groupArray((name, default_expression, comment)) FROM system.columns WHERE database = 'behind')
+        FROM system.tables WHERE database = 'behind'
+    """
+    assert node2.query(definition) == node1.query(definition) == "1\t[('k','',''),('c','5','a value')]\n"
+
+
 def test_shards_with_one_table():
     """The path of the table is the same in two of the shards, because a macro has the same value on both servers. Both execute each statement."""
     nodes = (node1, node2, node3)
