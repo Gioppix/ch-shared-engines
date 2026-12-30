@@ -44,7 +44,7 @@ sql "SELECT count() FROM system.zookeeper WHERE path = '$auxiliary'"
 create second "$path" 30
 sql "SELECT k FROM second"
 
-# The end of the dropped table lets a new one take the path.
+# After the end of the first table, a new one can take the path.
 create disposable "${path}_dropped" 30
 sql "DROP TABLE disposable SYNC"
 create fresh "${path}_dropped" 30
