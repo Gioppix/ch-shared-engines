@@ -388,9 +388,11 @@ def test_replica_repeats_statements_that_are_older_than_the_table(name):
         statements["altered"] = f"ALTER TABLE {name}.altered ADD COLUMN c UInt64 DEFAULT 5"
     settings = {"distributed_ddl_task_timeout": 0}
     for table, statement in statements.items():
+        # `MOVE PARTITION` is refused for tables that can be recovered.
+        period = 0 if table in ("moved", "target") else 10000
         node1.query(
             f"CREATE TABLE {name}.{table} (k UInt64, v UInt64) ENGINE = SharedMergeTree PARTITION BY k ORDER BY k "
-            "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
+            f"SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = {period}",
             settings=settings,
         )
         node1.query(statement, settings=settings)
