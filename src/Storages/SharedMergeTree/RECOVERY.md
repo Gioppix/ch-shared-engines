@@ -9,6 +9,7 @@ This document extends `ARCHITECTURE.md` in the same directory. "Section" followe
 - joining from `segment` objects, see "Joining with many parts"
 - `SYSTEM RESTORE REPLICA ... FROM DROPPED`, the way back after a `DROP TABLE` by mistake
 - the sweep for blobs without an owner in a table with recovery. Until then they stay in the bucket
+
 Keeper with three nodes survives the loss of one. This document is about losing all of them, or getting an old snapshot back.
 
 **What is promised**
