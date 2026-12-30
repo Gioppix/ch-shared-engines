@@ -229,7 +229,7 @@ echo "-- the database is stopped before that"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
 start_truncate "${CLICKHOUSE_DATABASE}_3"
 insert_later 4
-sql "DETACH DATABASE $db"
+sql "DETACH DATABASE $db SYNC"
 wait
 show_reports
 sql "SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position"
