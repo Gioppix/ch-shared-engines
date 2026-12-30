@@ -11,6 +11,8 @@
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
@@ -510,6 +512,10 @@ void SharedMergeTreeCleaner::run()
         scheduleRun(look_delay_ms, NextRun::Soon);
         return;
     }
+    /// Otherwise `stop`, and with it a `DROP TABLE`, would wait for as long as the object storage does not answer.
+    const ThreadGroupSwitcher switcher(
+        SharedMergeTreeRecovery::makeStoppableGroup(storage.getContext(), [this] { checkStopped(); }),
+        ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
     bool is_done = true;
     had_lease = false;
     round_error.clear();

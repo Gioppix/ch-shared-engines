@@ -65,8 +65,8 @@ for t in given_up refused; do
     url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
     sql "INSERT INTO ${t}_1 VALUES (1)"
     sql "SYSTEM SYNC REPLICA ${t}_2"
-    # An ALTER of the structure waits until the object storage has its entry, and with it everything before.
-    sql "ALTER TABLE ${t}_2 COMMENT COLUMN k 'x'"
+    # It has nothing to do, but it waits until the object storage has everything. An ALTER of settings or comments would not.
+    sql "ALTER TABLE ${t}_2 ADD COLUMN IF NOT EXISTS k UInt64"
     nodes=$(get_nodes)
     last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$path/$t/log'")
     recovery="FROM system.zookeeper WHERE path = '$path/$t' AND name = 'recovery'"

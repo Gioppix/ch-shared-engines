@@ -331,7 +331,7 @@ It has the same `root id` as before, but it lacks what came later: entries, tabl
 
 **The rule (I35): a server deletes objects, or writes that a table was dropped (`end` with `dropped`) or deleted (`after-drop` with `deleted`), only after the object storage has proven in the same Keeper session that this Keeper is not older than what was written there. In doubt it deletes nothing, and says so.** An `end` or `after-drop` with a successor needs no proof: it is written once and deletes nothing.
 
-**Marks.** For each `<root>` and each place in the object storage there is a sequence of marks. The place is the bucket and the prefix, **without the endpoint**: two servers can use two addresses of the same service, and an address can change. If two services have the same names, they share the node. Then a proof takes longer sometimes, but it is never wrong.
+**Marks.** For each `<root>` and each place in the object storage there is a sequence of marks. The place is the bucket and the prefix, **without the endpoint**: two servers can use two addresses of the same service, and an address can change. If two services have the same names, they share the node. Then a proof takes longer sometimes, but it is never wrong, because a server remembers what was proven for each address on its own. But a bucket must not have two names: they lead to two nodes and one sequence of objects, and then each side takes the other one for a newer Keeper.
 
 - *Announce:* a server sets the node `<root>/marks/<place>` to the next number and a random id, with its version. The node also keeps the id before. The next mark may be announced only when the previous one is in the object storage. So whoever announces writes the previous one first, with the id from the node. That does no harm if it is there already.
 - *Write:* then it writes `recovery_cross/<root id>/mark-<number>` with this id, **once**, like every object that decides something. If the object has another id, this Keeper is older.
@@ -339,11 +339,11 @@ It has the same `root id` as before, but it lacks what came later: entries, tabl
 - *Waiting for a mark:* whoever does that checks that it is the **newest** one in the list, not only that it is there. An older Keeper can write a number again that was deleted.
 - *Old marks* are deleted after a proof, but never the newest one. `alive` stays an object of its own: an older Keeper cannot write marks any more, but a recovery has to see that its servers are still there.
 
-A place has marks from its first table with recovery on, for ever. **Then the rule holds for all tables of this `<root>` there, also for those without recovery.** Without marks, tables without recovery are treated as before, because their object storage need not support conditional writes. **A place has no marks only if there is no node and a list from the beginning is empty.** An older copy can lack the node, and a list that starts at the number of the node can be empty although there is one.
+A place has marks from its first table with recovery on, for ever. If a version without marks has dropped the last such table, the cleaner of dropped tables writes the first one. **Then the rule holds for all tables of this `<root>` there, also for those without recovery.** Without marks, tables without recovery are treated as before, because their object storage need not support conditional writes. **A place has no marks only if there is no node and a list from the beginning is empty.** An older copy can lack the node, and a list that starts at the number of the node can be empty although there is one.
 
 **The proof:**
 
-1. Read the node. The number that it has at the first look in a session is remembered with this session.
+1. Read the node, in a new session after a `sync`. The number that it has at the first look in a session is remembered with this session.
 2. List the marks, starting a little below the number of the node, and take the newest one. One request is enough, also if old marks cannot be deleted for weeks.
 3. `sync`, and read the node again.
 
@@ -385,7 +385,7 @@ The order matters: if the node was read only before the list, a mark that was an
 
 **The age of an orphan** is the `LastModified` of the newest mark minus the one of the object, where there are marks. Both are from one clock. The time of Keeper can be wrong by days if it starts from a copy on another machine, and then the first sweep would delete the inserts that this copy lacks. If marks are missing, the age is too small, which does no harm.
 
-**What happens then.** Under an older Keeper, tables whose own log fits the chain can be read and written, but nothing is deleted any more in this `<root>` and place. It is shown as `last_cleaning_error`, for dropped tables in `system.shared_merge_tree_dropped`, and in the log of the server. The way out is the one of the runbook: start Keeper empty and recover the tables. The new `<root>` has another `root id` and its own marks.
+**What happens then.** Under an older Keeper, tables whose own log fits the chain can be read and written, but nothing is deleted any more in this `<root>` and place. It is shown as `last_cleaning_error`, for dropped tables in `system.shared_merge_tree_dropped`, and in the log of the server. The way out is the one of the runbook: start Keeper empty and recover the tables. Tables without recovery are lost by that, so somebody has to copy their rows under the old Keeper before. The new `<root>` has another `root id` and its own marks.
 
 **What this does not protect:**
 

@@ -711,6 +711,7 @@ class AuditTest(unittest.TestCase):
         repeat=None,
         pause=lambda: None,
         times=None,
+        prefix="",
     ):
         now = NOW
         stat = SimpleNamespace(
@@ -797,7 +798,7 @@ class AuditTest(unittest.TestCase):
                 KeeperSnapshot(client, ROOT),
                 bucket,
                 {"test"},
-                "",
+                prefix,
                 gc_seconds,
                 allow_waiting,
                 expect_retained_drops,
@@ -931,6 +932,28 @@ class AuditTest(unittest.TestCase):
         for key in (path(7, "9" * 32), path(0), "recovery_cross/" + EPOCH + "/mark-7"):
             with self.subTest(key=key), patch.dict(self.objects, {key: marks[path(7)]}):
                 self.assertEqual(self.audit()[0], 1)
+
+    def test_signs_in_other_places(self):
+        """The servers write marks and signs of life in each place that they have used, also when no table is left there."""
+        registry = f"{ROOT}/tables/{INC}"
+        self.nodes[registry] = self.nodes[registry].replace("prefix: \n", "prefix: data\n")
+        objects = {f"data/{key}": data for key, data in self.objects.items()}
+        self.objects.clear()
+        self.objects.update(objects)
+        self.assertEqual(self.audit(prefix="data/"), (0, ""))
+        summary = self.output.getvalue()
+
+        def signs(place, count, root_id=EPOCH):
+            directory = f"{place}recovery_cross/{root_id}/"
+            return {f"{directory}alive": b"", f"{directory}mark-{count:020}": encode(f"id: {'a' * 32}\n")}
+
+        with patch.dict(self.objects, signs("other/", 3) | signs("", 4)):
+            later = signs("other/", 5)
+            self.assertEqual(self.audit(prefix="data/", meanwhile=lambda: self.objects.update(later)), (0, ""))
+            self.assertEqual(self.output.getvalue(), summary)
+        for unknown in (signs("other/", 3, "9" * 32), {"other/recovery/x": b""}, {f"other/recovery_cross/{EPOCH}/x": b""}):
+            with self.subTest(unknown=unknown), patch.dict(self.objects, unknown):
+                self.assertEqual(self.audit(prefix="data/")[0], 1)
 
     def test_findings_before_the_audit_starts_again(self):
         """A finding about a table that has changed can be false. About another one it is true and must not get lost."""

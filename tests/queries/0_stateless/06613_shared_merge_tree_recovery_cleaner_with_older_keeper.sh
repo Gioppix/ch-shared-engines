@@ -21,7 +21,7 @@ function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
-trap 'sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"' EXIT
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime; SYSTEM DISABLE FAILPOINT smt_dropped_tables_have_no_lifetime"' EXIT
 
 function wait_for()
 {
@@ -31,6 +31,16 @@ function wait_for()
         sleep 0.1
     done
     echo "timeout: $1"
+}
+
+# After `SYSTEM RECONNECT ZOOKEEPER`, the table can still have the old session for a moment. A round that is requested then only comes after the period.
+function wait_for_session()
+{
+    wait_for "SELECT count() FROM system.zookeeper WHERE name = 'active' AND path IN (
+            SELECT concat('$path/$1/epochs/', name) FROM system.zookeeper WHERE path = '$path/$1/epochs')
+        AND ephemeralOwner = (SELECT client_id FROM system.zookeeper_connection WHERE name = 'default')"
+    # The server uses this session now.
+    wait_for "SYSTEM SYNC REPLICA $1; SELECT 1"
 }
 
 function get_incarnation()
@@ -79,6 +89,7 @@ function create_with_orphan()
 }
 
 sql "CREATE TABLE somewhere (k UInt64) ENGINE = SharedMergeTree('$path/somewhere', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "INSERT INTO somewhere VALUES (1)"
 bucket=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
     FROM system.zookeeper WHERE path = '$root/tables' AND name = '$(get_incarnation somewhere)'")
 bucket=$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")
@@ -102,7 +113,7 @@ sql "INSERT INTO FUNCTION s3('$mark', 'clickhouse', 'clickhouse', 'RawBLOB', 'x 
 sql "SYSTEM RECONNECT ZOOKEEPER"
 sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
 for table in with_recovery without_recovery; do
-    wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$table'"
+    wait_for_session "$table"
     sql "SYSTEM START CLEANUP $table"
     # It is written at the end of a round, after the sweep.
     wait_for "SELECT value LIKE '%Keeper has started with an older copy of its data%' FROM system.zookeeper WHERE path = '$path/$table' AND name = 'last_cleaning'"
@@ -116,7 +127,7 @@ echo "-- Keeper has all its data again, and proves it with the next mark"
 delete_object "$mark"
 sql "SYSTEM RECONNECT ZOOKEEPER"
 for table in with_recovery without_recovery; do
-    wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$table'"
+    wait_for_session "$table"
     sql "SYSTEM START CLEANUP $table"
 done
 for table in with_recovery without_recovery; do
@@ -127,7 +138,6 @@ for table in with_recovery without_recovery; do
     sql "SELECT count(), sum(k) FROM $table"
 done
 sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
-delete_object "${orphans[with_recovery]}"
 
 echo "-- an object is old if the newest mark is so much younger, whatever the clock of Keeper says"
 create_with_orphan aged 0 20
@@ -138,3 +148,12 @@ sql "SELECT count() > 0 FROM $(objects "recovery_cross/$root_id/mark-*") WHERE t
     (SELECT toUnixTimestamp(max(event_time)) FROM system.blob_storage_log
         WHERE event_date >= yesterday() AND event_type = 'Delete' AND remote_path != '' AND endsWith('${orphans[aged]}', remote_path))"
 sql "SELECT count(), sum(k) FROM aged"
+
+# The audit after the test knows only the common place, where `somewhere` stays.
+sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
+for table in with_recovery without_recovery aged; do sql "DROP TABLE $table SYNC"; done
+wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE prefix LIKE '%$CLICKHOUSE_TEST_UNIQUE_NAME%'"
+# These objects stay for ever, so that nobody recovers the tables. The audit does not know them, because it reads only one place.
+for object in $(sql "SELECT DISTINCT substring(_path, position(_path, '/') + 1) FROM $(objects "recovery/*/*")"); do delete_object "$bucket$object"; done
+sql "SYSTEM DISABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
+sql "SYSTEM STOP MERGES somewhere"

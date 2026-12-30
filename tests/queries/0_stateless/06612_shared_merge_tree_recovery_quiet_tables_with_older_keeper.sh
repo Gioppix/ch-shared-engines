@@ -61,7 +61,9 @@ function is_registered()
     sql "SELECT count() FROM system.shared_merge_tree_dropped WHERE incarnation = '$1'"
 }
 
+# This one stays for the audit, which reads only one place.
 sql "CREATE TABLE somewhere (k UInt64) ENGINE = SharedMergeTree('$path/somewhere', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "INSERT INTO somewhere VALUES (1)"
 bucket=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
     FROM system.zookeeper WHERE path = '$root/tables' AND name = '$(get_incarnation somewhere)'")
 bucket=$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")
@@ -108,8 +110,11 @@ is_registered "$lost"
 
 echo "-- the cleaner of dropped tables"
 sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
+# Each `DROP` that ends wakes the cleaner, which looks only once per hour otherwise.
+sql "CREATE TABLE waker (k UInt64) ENGINE = SharedMergeTree('$path/somewhere', '2') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "DROP TABLE waker SYNC"
 wait_for "SELECT last_error LIKE '%Keeper has started with an older copy of its data%' FROM system.shared_merge_tree_dropped WHERE incarnation = '$gone'"
-sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$gone/after-drop")) FROM $(objects "*/$gone/*/*/*")"
+sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$gone/after-d*")) FROM $(objects "*/$gone/*/*/*")"
 
 echo "-- Keeper has all its data again"
 curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$mark"
@@ -121,7 +126,7 @@ sql "SELECT count() FROM last"
 sql "SELECT count() FROM last_without_recovery"
 sql "SYSTEM RELEASE LOST TABLE released"
 sql "SELECT count() FROM released SETTINGS enable_filesystem_cache = 0"
-for incarnation in $gone $lost; do wait_for "SELECT count() = 0 FROM $(objects "recovery/$incarnation/tabl*")"; done
+wait_for "SELECT count() = 0 FROM $(objects "recovery/$gone/tabl*")"
 sql "SELECT count() FROM $(objects "*/$gone/*/*/*")"
 sql "SELECT count() > 0 FROM $(objects "*/$lost/*/*/*")"
 
@@ -139,6 +144,17 @@ done
 sql "ATTACH TABLE cleaned"
 wait_for "SELECT zookeeper_exception LIKE '%was dropped or recovered, but Keeper still has it%' FROM system.replicas
     WHERE database = currentDatabase() AND table = 'cleaned'"
-sql "DROP TABLE cleaned SYNC"
+# The parts of such a table are not read.
+sql "DROP TABLE cleaned SYNC SETTINGS max_table_size_to_drop = 0"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path/cleaned' AND name = 'table-$cleaned'"
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/cleaned'; rm '$root/tables/$cleaned'"
+
+echo "-- nothing is left in this place"
+for table in last last_without_recovery; do sql "SYSTEM DROP REPLICA '1' FROM TABLE $table"; done
+for table in last last_without_recovery released; do sql "DROP TABLE $table SYNC"; done
+wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE prefix LIKE '%$CLICKHOUSE_TEST_UNIQUE_NAME%'"
+sql "SELECT count() FROM $(objects "*/*/*/*/*") WHERE _path NOT LIKE '%/recovery%'"
+# These objects stay for ever, so that nobody recovers the tables. The audit does not know them, because it reads only one place.
+for object in $(sql "SELECT DISTINCT substring(_path, position(_path, '/') + 1) FROM $(objects "recovery/*/*")"); do
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$bucket$object"
+done

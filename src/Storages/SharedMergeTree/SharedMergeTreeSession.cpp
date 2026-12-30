@@ -1484,10 +1484,19 @@ void SharedMergeTreeSession::run()
         request = restore_request;
     }
 
+    /// Otherwise `stop`, and with it a `DROP TABLE`, would wait for as long as the object storage does not answer.
+    const auto check = [this]
+    {
+        if (stopped)
+            throw Exception(ErrorCodes::ABORTED, "The table is shut down");
+    };
+
     std::optional<size_t> next_run_ms;
     const auto held_before = held;
     try
     {
+        const ThreadGroupSwitcher switcher(
+            SharedMergeTreeRecovery::makeStoppableGroup(context, check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
         auto current = tryGetJoined();
         const auto found = current && !current->keeper->expired() ? look(*current) : Look::Closed;
         if (found == Look::Good)

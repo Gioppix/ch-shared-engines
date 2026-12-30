@@ -246,7 +246,14 @@ private:
     /// table, or that it was recovered.
     void checkMarks(const String & root_id, bool has_recovery)
     {
-        const auto comparison = marks->compareSometimes(current_keeper, getObjects(fmt::format("recovery_cross/{}/", root_id)));
+        const auto objects = getObjects(fmt::format("recovery_cross/{}/", root_id));
+        auto comparison = marks->compareSometimes(current_keeper, objects);
+        /// A version without marks can have dropped the table, and no other table with recovery is in use here since then. So nobody else begins.
+        if (comparison.age == SharedMergeTreeMarks::Age::NoMarks && has_recovery)
+        {
+            marks->write(current_keeper, objects);
+            comparison = marks->compare(current_keeper, objects);
+        }
         waits_for_mark |= comparison.age == SharedMergeTreeMarks::Age::Unknown;
         if (const auto obstacle = SharedMergeTreeMarks::findObstacle(comparison, has_recovery))
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{}", *obstacle);
@@ -356,7 +363,7 @@ private:
                 checkTableObject(registry);
                 const auto reason = SharedMergeTreeRecovery::writeEndOfDroppedTable(
                     keeper, *opened.table, opened.marker_czxid, getRecoveryObjects(registry.incarnation),
-                    /*find_obstacle=*/ [] { return std::optional<String>(); }, check_cancelled);
+                    /*find_older_keeper=*/ [] { return std::optional<String>(); }, check_cancelled);
                 if (!checkEnd(registry))
                     throw Exception(ErrorCodes::CORRUPTED_DATA, "The dropped table {} {}, so its records stay",
                         registry.incarnation, reason.value_or("has no end any more"));
@@ -696,23 +703,24 @@ void SharedMergeTreeDroppedTablesCleaner::addSignOfLife(
 std::shared_ptr<SharedMergeTreeSignOfLife> SharedMergeTreeDroppedTablesCleaner::getSignOfLifeLocked(
     const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage)
 {
-    auto & sign = signs_of_life[location];
-    if (!sign)
-        sign = std::make_shared<SharedMergeTreeSignOfLife>(
-            context, location.zookeeper_name, location.root, location.endpoint + "\n" + location.bucket + "\n" + location.prefix,
-            getMarksLocked(location), object_storage, (std::filesystem::path(location.prefix) / "").string());
-    return sign;
+    if (const auto found = signs_of_life.find(location); found != signs_of_life.end())
+        return found->second;
+    /// If this throws, there must be no entry without an object.
+    auto sign = std::make_shared<SharedMergeTreeSignOfLife>(
+        context, location.zookeeper_name, location.root, location.endpoint + "\n" + location.bucket + "\n" + location.prefix,
+        getMarksLocked(location), object_storage, (std::filesystem::path(location.prefix) / "").string());
+    return signs_of_life.emplace(location, std::move(sign)).first->second;
 }
 
 std::shared_ptr<SharedMergeTreeMarks> SharedMergeTreeDroppedTablesCleaner::getMarksLocked(Location location)
 {
-    location.endpoint.clear();
+    /// With the endpoint: two services can have the same names, and what one of them answers says nothing about the other.
     /// With or without a slash, it is the same place.
     location.prefix = (std::filesystem::path(location.prefix) / "").string();
-    auto & result = marks[location];
-    if (!result)
-        result = std::make_shared<SharedMergeTreeMarks>(location.root, location.bucket, location.prefix);
-    return result;
+    if (const auto found = marks.find(location); found != marks.end())
+        return found->second;
+    auto result = std::make_shared<SharedMergeTreeMarks>(location.root, location.bucket, location.prefix);
+    return marks.emplace(std::move(location), std::move(result)).first->second;
 }
 
 std::shared_ptr<SharedMergeTreeMarks> SharedMergeTreeDroppedTablesCleaner::getMarks(Location location)

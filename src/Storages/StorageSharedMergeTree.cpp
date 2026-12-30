@@ -148,6 +148,8 @@ namespace
 constexpr UInt64 shards_of_new_table = 16;
 /// The shutdown of a server must not take long because of commits whose outcome is unknown.
 constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
+/// Much longer than the few requests to the object storage need.
+constexpr UInt64 max_wait_for_proof_ms = 30'000;
 
 constexpr size_t max_table_object_size = 1 << 20;
 
@@ -509,9 +511,16 @@ void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & ta
     /// The names can be equal in two different services, so compare what is stored there.
     const auto path = getObjectPath(fmt::format("recovery/{}/table", marker.incarnation));
     if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
+    {
+        /// Of a table that was dropped and cleaned, this is what is left.
+        if (getRecoveryObjects(marker.incarnation).tryRead<IncarnationEnd>(incarnation_end_name))
+            throw Exception(ErrorCodes::FILE_DOESNT_EXIST,
+                "The object storage says that the table {} was dropped or recovered, but Keeper still has it at {}, for example because it was restored "
+                "from an older snapshot. The data of the table is gone", marker.incarnation, zookeeper_info.path);
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST,
             "The object {} of the table at {} does not exist on the disk {}. Either the disk uses another object storage than the other replicas, or data was lost",
             path, zookeeper_info.path, overlay_disk->getName());
+    }
 
     const auto object = parseRecord<TableObject>(
         storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), getContext()->getReadSettings(), max_table_object_size).data);
@@ -681,11 +690,20 @@ std::optional<time_t> StorageSharedMergeTree::getTimeOfNewestMark(const SharedMe
 std::optional<SharedMergeTreeSession::RecoveryProblem> StorageSharedMergeTree::proveKeeper(
     const zkutil::ZooKeeperPtr & keeper, const SharedMergeTreeKeeper & table, const std::function<void()> & check_cancelled) const
 {
+    /// One request can be repeated for an hour. Without a query, nobody else would stop it, and a drop that waits holds up all others.
+    const auto check = [check_cancelled, watch = Stopwatch()]
+    {
+        check_cancelled();
+        if (watch.elapsedMilliseconds() >= max_wait_for_proof_ms)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                "The object storage has not answered for {} ms, so it is not proven that Keeper has not started with an older copy of its data",
+                max_wait_for_proof_ms);
+    };
     const ThreadGroupSwitcher switcher(
-        SharedMergeTreeRecovery::makeStoppableGroup(getContext(), check_cancelled), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
+        SharedMergeTreeRecovery::makeStoppableGroup(getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
     const auto marks = SharedMergeTreeDroppedTablesCleaner::instance().getMarks(getLocation());
     const auto comparison = marks->compareAtOnce(
-        keeper, getRootObjects(table.getMarker().root_id), /*has_to_begin=*/ table.hasRecovery(), check_cancelled);
+        keeper, getRootObjects(table.getMarker().root_id), /*has_to_begin=*/ table.hasRecovery(), check);
     return toProblem(comparison, table.hasRecovery());
 }
 
