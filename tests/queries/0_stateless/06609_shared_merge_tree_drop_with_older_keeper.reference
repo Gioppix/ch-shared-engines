@@ -1,8 +1,8 @@
--- a new replica writes to the log
+-- a second replica has joined, and Keeper does not know it
 empty
--- Keeper starts with a copy from before that
-(TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT)
-1
--- the rows can be recovered
+1	0
 4	6
-4	6
+-- Keeper does not know the last insert
+insert
+1	0
+2	3

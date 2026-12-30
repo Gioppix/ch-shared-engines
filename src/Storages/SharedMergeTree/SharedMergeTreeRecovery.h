@@ -55,13 +55,14 @@ public:
     void waitForEntry(Int64 entry, const std::function<void()> & check_cancelled);
 
     /// After the last replica has left the table, and before anything else is removed from Keeper. Writes the rest of the log, and then that
-    /// the table was dropped, so nobody can recover it any more by itself. Returns false if somebody has recovered the table before. Then its
-    /// nodes and objects belong to the new one, too, and nothing may be removed. This can be called again, also at the same time.
-    bool finishDroppedTable(
+    /// the table was dropped, so nobody can recover it any more by itself. Returns why the nodes and objects of the table have to stay, if that
+    /// is so: somebody has recovered it before, and then they belong to the new one, too, or Keeper has started with an older copy of its data.
+    /// This can be called again, also at the same time.
+    std::optional<String> finishDroppedTable(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const std::function<void()> & check_cancelled) const;
     /// The same for a table with recovery that this server may not have. `objects` are the ones of its incarnation, and the caller has checked
     /// that they are in the object storage of this table.
-    static bool writeEndOfDroppedTable(
+    static std::optional<String> writeEndOfDroppedTable(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const SharedMergeTreeRecoveryObjects & objects,
         const std::function<void()> & check_cancelled);
 

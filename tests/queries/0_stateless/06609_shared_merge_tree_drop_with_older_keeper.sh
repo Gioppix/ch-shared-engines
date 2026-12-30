@@ -9,10 +9,10 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# Keeper starts with a copy of its data from before the second replica has joined, and nothing else is missing. Then the first replica is
-# the only one that Keeper knows. If it did not find out that Keeper is too old, its `DROP TABLE` would delete the data of both.
+# Keeper starts with an older copy of its data. Then the last replica that it knows must not drop the table: others can have joined since, and
+# the object storage has rows that this Keeper does not know. The server has kept running, so it knows the size of the table, and that is small.
 
-path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
+path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 root=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.server_settings WHERE name = 'shared_merge_tree_root_path'")
 
 function sql()
@@ -23,7 +23,7 @@ trap 'sql "SYSTEM DISABLE FAILPOINT smt_session_pause"' EXIT
 
 function wait_for()
 {
-    local end=$((SECONDS + 120))
+    local end=$((SECONDS + 60))
     while ((SECONDS < end)); do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
@@ -31,45 +31,70 @@ function wait_for()
     echo "timeout: $1"
 }
 
-function wait_for_reason()
-{
-    wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%$2%' FROM system.replicas WHERE database = currentDatabase() AND table = '$1'"
-}
-
+# With such a period, the object storage gets each entry of the log soon.
 function create()
 {
-    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path', '$2') ORDER BY k
+    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$1') ORDER BY k
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1"
 }
 
-create first 1
-sql "INSERT INTO first SELECT number FROM numbers(4)"
-incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%'")
-url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/')
-    FROM system.zookeeper WHERE path = '$root/tables' AND name = '$incarnation'")
-url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
+function find_objects()
+{
+    incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$1' AND name LIKE 'table-%'")
+    url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/')
+        FROM system.zookeeper WHERE path = '$root/tables' AND name = '$incarnation'")
+    url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
+}
 
-echo "-- a new replica writes to the log"
-create second 2
-epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/members' AND name = '2'")
+# Keeper loses the last entry of the log and the nodes in `$2`, and the table `$1` finds that out in its next session.
+function make_older()
+{
+    local name=$1 nodes=$2 entry id
+    entry=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/$name/log'")
+    id=$(sql "SELECT extract(value, '\\nid: ([0-9a-z-]*)') FROM system.zookeeper WHERE path = '$path/$name/log' AND name = '$entry'")
+    sql "SELECT extract(value, 'type: ([a-z ]*)') FROM system.zookeeper WHERE path = '$path/$name/log' AND name = '$entry'"
+    wait_for "SELECT count() > 0 FROM s3('${url}recovery/$incarnation/delta-*', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') WHERE x LIKE '%$id%'"
+    sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
+    $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/$name/log/$entry'${nodes}"
+    sql "SYSTEM RECONNECT ZOOKEEPER"
+    sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
+    wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%Keeper does not have everything that it has confirmed before%'
+        FROM system.replicas WHERE database = currentDatabase() AND table = '${name}_1'"
+}
+
+# The marker of the table in Keeper, and whether the object storage says that it was dropped.
+function show_end()
+{
+    sql "SELECT (SELECT count() FROM system.zookeeper WHERE path = '$path/$1' AND name = 'table-$incarnation'),
+        (SELECT count() FROM s3('${url}recovery/$incarnation/en*', 'clickhouse', 'clickhouse', 'One', 'x UInt8'))"
+}
+
+echo "-- a second replica has joined, and Keeper does not know it"
+create joined_1 joined
+sql "INSERT INTO joined_1 SELECT number FROM numbers(4)"
+find_objects joined
+create joined_2 joined
+epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/joined/members' AND name = 'joined_2'")
 [[ $epoch =~ ^[0-9a-f]{32}$ ]] || exit 1
-entry=$(sql "SELECT name FROM system.zookeeper WHERE path = '$path/log' AND value LIKE '%\nid: $epoch-f0\n%'")
-sql "SELECT extract(value, 'type: ([a-z ]*)') FROM system.zookeeper WHERE path = '$path/log' AND name = '$entry'"
-wait_for "SELECT count() > 0 FROM s3('${url}recovery/$incarnation/delta-*', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') WHERE x LIKE '%$epoch-f0%'"
+make_older joined "; rm '$path/joined/members/joined_2'; rmr '$path/joined/epochs/$epoch'"
+sql "DROP TABLE joined_1 SYNC"
+show_end joined
+$CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/joined'"
+sql "DETACH TABLE joined_2"
+sql "ATTACH TABLE joined_2"
+sql "SYSTEM RESTORE REPLICA joined_2 FORCE"
+sql "SELECT count(), sum(k) FROM joined_2 SETTINGS enable_filesystem_cache = 0"
 
-echo "-- Keeper starts with a copy from before that"
-sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
-$CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/members/2'; rmr '$path/epochs/$epoch'; rm '$path/log/$entry'"
-sql "SYSTEM RECONNECT ZOOKEEPER"
-sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
-wait_for_reason first "The object storage has the log entry"
-wait_for_reason second "does not know the last epoch $epoch"
-sql "DROP TABLE first SYNC" | grep -oE "\(TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT\)" | head -n 1
-sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'table-$incarnation'"
-
-echo "-- the rows can be recovered"
-$CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path'"
-sql "DETACH TABLE first; DETACH TABLE second; ATTACH TABLE first; ATTACH TABLE second"
-sql "SYSTEM RESTORE REPLICA first FORCE; SYSTEM RESTORE REPLICA second"
-sql "SELECT count(), sum(k) FROM first"
-sql "SELECT count(), sum(k) FROM second"
+echo "-- Keeper does not know the last insert"
+create insert_1 insert
+sql "INSERT INTO insert_1 VALUES (1)"
+find_objects insert
+sql "INSERT INTO insert_1 VALUES (2)"
+make_older insert
+sql "DROP TABLE insert_1 SYNC"
+show_end insert
+$CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/insert'"
+# Nobody has the table any more, so the object storage has to say what it was.
+sql "$(sql "SELECT attach_query FROM system.shared_merge_tree_recoverable WHERE incarnation = '$incarnation' FORMAT TSVRaw")"
+sql "SYSTEM RESTORE REPLICA insert_1 FORCE"
+sql "SELECT count(), sum(k) FROM insert_1 SETTINGS enable_filesystem_cache = 0"

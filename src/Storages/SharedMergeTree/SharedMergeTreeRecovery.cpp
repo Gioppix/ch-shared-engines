@@ -250,40 +250,60 @@ void SharedMergeTreeRecovery::writeIndexEntry(const SharedMergeTreeKeeper & tabl
     indexed_incarnation = incarnation;
 }
 
-bool SharedMergeTreeRecovery::finishDroppedTable(
+std::optional<String> SharedMergeTreeRecovery::finishDroppedTable(
     zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const std::function<void()> & check_cancelled) const
 {
     if (!table.hasRecovery())
-        return true;
+        return {};
     /// A `CREATE` that finishes the drop can have another disk, and nobody would find the end there.
     storage.checkObjectStorage(table);
     return writeEndOfDroppedTable(keeper, table, dropping_czxid, storage.getRecoveryObjects(table.getMarker().incarnation), check_cancelled);
 }
 
-bool SharedMergeTreeRecovery::writeEndOfDroppedTable(
+std::optional<String> SharedMergeTreeRecovery::writeEndOfDroppedTable(
     zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 dropping_czxid, const SharedMergeTreeRecoveryObjects & objects,
     const std::function<void()> & check_cancelled)
 {
     using LogOf = SharedMergeTreeKeeper::LogOf;
     const auto & incarnation = table.getMarker().incarnation;
     const auto log = getLogger("SharedMergeTreeRecovery");
+    /// Others can still have the table, although Keeper does not know them.
+    auto keep = [&](const String & evidence)
+    {
+        LOG_WARNING(log, "Keeper does not have everything about the dropped table {} that it has confirmed before. {}. So its nodes at {} and "
+            "its objects stay, and it can be recovered from the object storage", incarnation, evidence, table.tablePath());
+        return fmt::format("is newer in the object storage than in Keeper ({})", evidence);
+    };
     while (true)
     {
         check_cancelled();
         auto read = table.readRecoveryLog(keeper, dropping_czxid, max_bytes_in_delta, /*last_entry=*/ {}, LogOf::DroppedTable);
         if (read.is_removed)
-            return true;
+            return {};
+        const auto name = getDeltaName(read.recovery.generation, read.recovery.position);
         if (read.entries.empty())
+        {
+            /// Whoever has written a delta after the last entry has read it from Keeper.
+            if (const auto delta = read.is_replaced ? std::nullopt : objects.tryRead<Delta>(name))
+                return keep(describeEntry(delta->entries, {}));
             break;
+        }
 
         const Delta own{*read.recovery.id, std::move(read.entries), {}};
-        const auto delta = objects.writeOnce(getDeltaName(read.recovery.generation, read.recovery.position), own);
-        if (delta.from_id != own.from_id || (!startsWith(own.entries, delta.entries) && !startsWith(delta.entries, own.entries)))
+        const auto delta = objects.writeOnce(name, own);
+        if (delta.from_id != own.from_id)
+            return keep(fmt::format("{} begins after the entry {}, and in Keeper it is {}", name, delta.from_id, own.from_id));
+        if (!startsWith(own.entries, delta.entries))
         {
-            /// The user wants to have the table removed, so this does not stop them.
-            LOG_WARNING(log, "The log of the dropped table {} in Keeper is not the one in the object storage, so its last entries are not written there",
-                incarnation);
-            break;
+            /// Another server can have read more entries in one delta.
+            const auto found = table.readRecoveryLog(
+                keeper, dropping_czxid, max_bytes_in_delta, delta.entries.back().number, LogOf::DroppedTable);
+            if (found.is_removed)
+                return {};
+            if (found.version != read.version)
+                continue;
+            if (!startsWith(found.entries, delta.entries))
+                return keep(describeEntry(delta.entries, found.entries));
         }
         const auto last = delta.entries.back().number;
         /// If somebody else was faster, the next read shows it.
@@ -298,10 +318,10 @@ bool SharedMergeTreeRecovery::writeEndOfDroppedTable(
     const auto end = objects.writeOnce(
         incarnation_end_name, IncarnationEnd{.decision = "dropped", .root_id = table.getMarker().root_id, .successor = {}, .extensions = {}});
     if (!end.successor)
-        return true;
+        return {};
     LOG_WARNING(log, "The dropped table {} was recovered as {}, so its nodes at {} and its objects stay",
         incarnation, *end.successor, table.tablePath());
-    return false;
+    return "was recovered in another place";
 }
 
 void SharedMergeTreeRecovery::throwReplaced()

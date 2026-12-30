@@ -1132,11 +1132,13 @@ Requests SharedMergeTreeKeeper::prepareJoin(
 
 SharedMergeTreeKeeper::DropResult SharedMergeTreeKeeper::dropReplica(
     zkutil::ZooKeeper & keeper, const String & replica, const Replica & owner, const LogEntry & close, DropAuthor author,
-    std::optional<Observation> observation, const std::optional<String> & local_data_directory) const
+    std::optional<Observation> observation, const std::optional<String> & local_data_directory, bool is_compared) const
 {
     if (owner.epoch.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Missing epoch of the leaving replica {}", replica);
-    auto result = leave(keeper, replica, owner.epoch, close, &owner, nullptr, author, observation, local_data_directory);
+    auto result = leave(keeper, replica, owner.epoch, close, &owner, nullptr, author, observation, local_data_directory, {}, is_compared);
+    if (result.is_not_compared)
+        return DropResult::NotCompared;
     switch (result.status)
     {
         case RemoveResult::NotFound: return DropResult::NotOwner;
@@ -1196,7 +1198,7 @@ bool SharedMergeTreeKeeper::hasNoMembers(zkutil::ZooKeeper & keeper) const
 SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch, const LogEntry & close,
     const Replica * owner, const JoinedEpoch * author, DropAuthor drop_author, std::optional<Observation> observation,
-    const std::optional<String> & local_data_directory, const std::optional<String> & must_not_exist) const
+    const std::optional<String> & local_data_directory, const std::optional<String> & must_not_exist, bool is_compared) const
 {
     const bool is_own_epoch = owner && drop_author == DropAuthor::OwnEpoch;
     const auto name = replicaPath(replica);
@@ -1255,6 +1257,8 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     if (must_not_exist)
         ops.emplace_back(makeCheckRequest(*must_not_exist, -1, true));
     const bool last = owner && names.size() == 1;
+    if (last && table.has_recovery && !is_compared)
+        return {RemoveResult::Retry, /*dropping=*/ false, /*is_not_compared=*/ true};
     if (!last)
     {
         /// If two replicas leave concurrently, one has to reread the children and
