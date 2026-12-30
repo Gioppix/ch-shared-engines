@@ -541,18 +541,24 @@ def test_drop_does_not_wait_for_the_object_storage():
     node1.query(
         "CREATE TABLE away (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/away', 'r1') ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000;"
+        "CREATE TABLE away_without (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/away_without', 'r1') ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 0;"
         "INSERT INTO away VALUES (1);"
+        "INSERT INTO away_without VALUES (1);"
         "CREATE TABLE other (k UInt64) ENGINE = MergeTree ORDER BY k"
     )
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         with cluster.pause_container("minio1"):
-            drop = pool.submit(node1.query, "DROP TABLE away SYNC")
-            wait_for(node1, "SELECT count() FROM system.dropped_tables WHERE table = 'away'", "1\n")
+            # What was proven about Keeper before does not count in a new session.
+            node1.query("SYSTEM RECONNECT ZOOKEEPER")
+            drops = [pool.submit(node1.query, f"DROP TABLE {table} SYNC") for table in ("away", "away_without")]
+            wait_for(node1, "SELECT count() FROM system.dropped_tables WHERE table LIKE 'away%'", "2\n")
             node1.query("DROP TABLE other SYNC", timeout=180)
-            assert not drop.done()
-        # It is repeated by itself.
-        drop.result(timeout=180)
-    assert node1.query("SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = 'away'") == "0\n"
+            assert not any(drop.done() for drop in drops)
+        # They are repeated by themselves.
+        for drop in drops:
+            drop.result(timeout=180)
+    assert node1.query("SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name LIKE 'away%'") == "0\n"
 
 
 def test_statement_after_the_database_was_restored():

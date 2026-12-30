@@ -60,6 +60,16 @@ SharedMergeTreeMarks::SharedMergeTreeMarks(String root_, const String & bucket, 
 {
 }
 
+void SharedMergeTreeMarks::syncNewSession(const KeeperPtr & keeper)
+{
+    {
+        std::lock_guard lock(mutex);
+        if (session.keeper.lock() == keeper)
+            return;
+    }
+    keeper->sync(path);
+}
+
 UInt64 SharedMergeTreeMarks::rememberFirstNumber(const KeeperPtr & keeper, UInt64 number)
 {
     std::lock_guard lock(mutex);
@@ -112,6 +122,7 @@ std::optional<String> SharedMergeTreeMarks::write(const KeeperPtr & keeper, cons
     Coordination::Requests ops;
     Coordination::Responses responses;
     Coordination::Stat stat;
+    syncNewSession(keeper);
     const auto last = tryReadAnnounced(*keeper, path, &stat);
     /// Before the own mark is announced. Otherwise it would not count as one of this session.
     rememberFirstNumber(keeper, last ? last->number : 0);
@@ -159,6 +170,7 @@ std::optional<String> SharedMergeTreeMarks::write(const KeeperPtr & keeper, cons
 
 SharedMergeTreeMarks::Comparison SharedMergeTreeMarks::compare(const KeeperPtr & keeper, const SharedMergeTreeRecoveryObjects & objects)
 {
+    syncNewSession(keeper);
     const auto before = tryReadAnnounced(*keeper, path);
     const UInt64 first_number = rememberFirstNumber(keeper, before ? before->number : 0);
 
