@@ -211,7 +211,8 @@ public:
         /// Without the entry of the drop itself.
         DroppedTable,
     };
-    /// What the caller expects to find. If it is right, one request is enough. If it is wrong, the result is right nevertheless.
+    /// What the caller expects to find. If it is right, one request is enough. If it is wrong, the result is right nevertheless. The reading
+    /// ends with `last_entry` or some entries later, also if there are more. If it is not after the position, it does not count.
     struct ExpectedRecoveryLog
     {
         Int64 position = 0;

@@ -79,10 +79,10 @@ private:
     void run();
     UInt64 getPeriodMs() const;
 
-    /// With `write_mutex`. Writes the next entries of the log, and moves the position. Returns false if there are none. If another
-    /// replica was faster, its delta counts. With `seen`, only if `T/recovery` still has this version, otherwise it returns false. `seen` gets
+    /// With `write_mutex`. Writes the next entries of the log up to `last_entry`, or as many as fit into one delta, and moves the position.
+    /// Returns false if there are none. If another replica was faster, its delta counts. With `seen`, only if `T/recovery` still has this version, otherwise it returns false. `seen` gets
     /// the present one.
-    bool writeDelta(const Joined & current, std::optional<Int32> * seen = nullptr);
+    bool writeDelta(const Joined & current, Int64 last_entry, std::optional<Int32> * seen = nullptr);
     /// The position of a table only goes up. That of another incarnation at the same path means nothing here.
     void advancePosition(const String & incarnation, Int64 new_position);
     /// Whether recovery would have to read many deltas.

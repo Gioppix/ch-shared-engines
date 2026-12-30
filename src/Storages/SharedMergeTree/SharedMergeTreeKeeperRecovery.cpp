@@ -72,8 +72,7 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
         }
         else if (expected && !last_entry)
         {
-            /// One more than expected, which shows that this is the end.
-            const auto end = std::min(expected->last_entry + 1, expected->position + max_entries_in_first_read);
+            const auto end = std::min(expected->last_entry, expected->position + max_entries_in_first_read);
             for (auto next = expected->position + 1; next <= end; ++next)
                 paths.push_back(logPath(next));
         }
@@ -139,6 +138,10 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
         if (last_entry && result->recovery.position + static_cast<Int64>(result->entries.size()) >= *last_entry)
             return std::move(*result);
         if (!last_entry && bytes >= max_bytes)
+            return std::move(*result);
+        /// The later ones have time until the next call.
+        if (expected && expected->last_entry > result->recovery.position
+            && result->recovery.position + static_cast<Int64>(result->entries.size()) >= expected->last_entry)
             return std::move(*result);
     }
 }

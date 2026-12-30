@@ -1333,12 +1333,16 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, RecoveryLog)
     EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1, /*last_entry=*/ last + 5).entries.size(), last);
     EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid + 1, 1); }), ErrorCodes::TABLE_IS_READ_ONLY);
 
-    /// Whatever the caller expects, the result is the same.
+    /// Whatever the caller expects, the entries are right, and all are there that the caller knows.
     auto expect = [&](Int64 position, Int64 last_entry)
     {
         const SharedMergeTreeKeeper::ExpectedRecoveryLog expected{.position = position, .last_entry = last_entry};
         const auto found = table.readRecoveryLog(*zk, czxid, 1 << 20, {}, SharedMergeTreeKeeper::LogOf::Table, expected);
-        ASSERT_EQ(found.entries.size(), read.entries.size()) << position << " " << last_entry;
+        ASSERT_LE(found.entries.size(), read.entries.size()) << position << " " << last_entry;
+        EXPECT_GE(found.entries.size(), last_entry ? std::min(last_entry, last) : last) << position << " " << last_entry;
+        /// With the right position, not one more.
+        if (!position && last_entry)
+            EXPECT_EQ(found.entries.size(), std::min(last_entry, last)) << last_entry;
         for (size_t i = 0; i < found.entries.size(); ++i)
         {
             EXPECT_EQ(found.entries[i].number, read.entries[i].number);

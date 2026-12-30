@@ -411,14 +411,14 @@ void SharedMergeTreeRecovery::advancePosition(const String & incarnation, Int64 
         position = new_position;
 }
 
-bool SharedMergeTreeRecovery::writeDelta(const Joined & current, std::optional<Int32> * seen)
+bool SharedMergeTreeRecovery::writeDelta(const Joined & current, Int64 last_entry, std::optional<Int32> * seen)
 {
     auto & keeper = *current.keeper;
     const auto & table = *current.table;
     const auto marker_czxid = current.epoch.marker_czxid;
 
     auto read = table.readRecoveryLog(keeper, marker_czxid, max_bytes_in_delta, /*last_entry=*/ {}, SharedMergeTreeKeeper::LogOf::Table,
-        SharedMergeTreeKeeper::ExpectedRecoveryLog{.position = position, .last_entry = storage.updater->getNewestEntry()});
+        SharedMergeTreeKeeper::ExpectedRecoveryLog{.position = position, .last_entry = last_entry});
     if (read.is_replaced)
         throwReplaced();
     if (read.recovery.state != "on" || read.recovery.generation != generation)
@@ -574,7 +574,7 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
             {
                 const ThreadGroupSwitcher switcher(
                     makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
-                if (current && writeDelta(*current))
+                if (current && writeDelta(*current, std::max(entry, storage.updater->getNewestEntry())))
                 {
                     failures = 0;
                     continue;
@@ -668,8 +668,10 @@ void SharedMergeTreeRecovery::run()
                 std::unique_lock lock(write_mutex, std::try_to_lock);
                 if (lock)
                 {
-                    /// After the object storage was away for some time, one delta is not enough.
-                    while (!stopped && storage.updater->getPosition() > position && writeDelta(*current, &seen_version))
+                    /// After the object storage was away for some time, one delta is not enough. But what comes meanwhile is for the next
+                    /// period, otherwise a table with many inserts would get a small delta after each large one.
+                    const auto last_entry = storage.updater->getNewestEntry();
+                    while (!stopped && last_entry > position && writeDelta(*current, last_entry, &seen_version))
                         ;
                     since_seen.restart();
                 }
