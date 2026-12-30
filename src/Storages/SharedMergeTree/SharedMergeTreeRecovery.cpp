@@ -689,8 +689,8 @@ void SharedMergeTreeRecovery::run()
         }
         if (current && storage.updater->getPosition() > position)
         {
-            /// Every replica looks at this, and the first one that sees no progress for a whole period writes. After that, the others
-            /// see progress, so it is always the same one as long as it lives.
+            /// Every replica looks at this, and the first one that sees no progress for long enough writes. After that, the others see
+            /// progress, so it is always the same one as long as it lives.
             const auto seen = storage.updater->tryGetSeenRecovery(seen_epoch);
             if (seen && (!seen_version || *seen_version < seen->version))
             {
@@ -713,7 +713,10 @@ void SharedMergeTreeRecovery::run()
             /// Only a join does not wait for the period: if Keeper starts with a copy from before it, a `DROP TABLE` on another replica has to
             /// find it in the object storage.
             const auto missing_join = may_be_urgent ? findMissingJoin(*current) : std::nullopt;
-            if (missing_join || since_seen.elapsedMilliseconds() + next_run_ms / 2 >= period_ms)
+            /// The others leave the one that wrote the last delta enough time for the next one. With the same time for all, two of them that
+            /// have written at once would do so again in each period, because both begin to wait when they have finished.
+            const UInt64 wait_ms = last_written == position ? period_ms : period_ms + next_run_ms;
+            if (missing_join || since_seen.elapsedMilliseconds() + next_run_ms / 2 >= wait_ms)
             {
                 /// Otherwise a statement is writing. A thread of the pool does not wait for it, the next run looks again.
                 std::unique_lock lock(write_mutex, std::try_to_lock);
