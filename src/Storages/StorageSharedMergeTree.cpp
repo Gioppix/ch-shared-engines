@@ -640,17 +640,31 @@ void StorageSharedMergeTree::showSignOfLife() const
     SharedMergeTreeDroppedTablesCleaner::instance().addSignOfLife(getContext(), getLocation(), overlay_disk->getObjectStorage());
 }
 
-std::optional<String> StorageSharedMergeTree::findMarksObstacle(const SharedMergeTreeSession::Joined & current) const
+namespace
+{
+
+std::optional<SharedMergeTreeSession::RecoveryProblem> toProblem(const SharedMergeTreeMarks::Comparison & comparison, bool has_recovery)
+{
+    const auto obstacle = SharedMergeTreeMarks::findObstacle(comparison, has_recovery);
+    if (!obstacle)
+        return {};
+    const bool is_older = comparison.age == SharedMergeTreeMarks::Age::Older;
+    return SharedMergeTreeSession::RecoveryProblem{.reason = *obstacle, .is_keeper_behind = is_older, .ends_by_itself = !is_older};
+}
+
+}
+
+std::optional<SharedMergeTreeSession::RecoveryProblem> StorageSharedMergeTree::findMarksObstacle(const SharedMergeTreeSession::Joined & current) const
 {
     const auto marks = SharedMergeTreeDroppedTablesCleaner::instance().getMarks(getLocation());
     const auto comparison = marks->compareSometimes(current.keeper, getRootObjects(current.table->getMarker().root_id));
-    return SharedMergeTreeMarks::findObstacle(comparison, current.table->hasRecovery());
+    return toProblem(comparison, current.table->hasRecovery());
 }
 
 void StorageSharedMergeTree::checkMarks(const SharedMergeTreeSession::Joined & current) const
 {
-    if (const auto obstacle = findMarksObstacle(current))
-        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "{}", *obstacle);
+    if (const auto problem = findMarksObstacle(current))
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "{}", problem->reason);
 }
 
 std::optional<time_t> StorageSharedMergeTree::getTimeOfNewestMark(const SharedMergeTreeSession::Joined & current) const
@@ -672,11 +686,7 @@ std::optional<SharedMergeTreeSession::RecoveryProblem> StorageSharedMergeTree::p
     const auto marks = SharedMergeTreeDroppedTablesCleaner::instance().getMarks(getLocation());
     const auto comparison = marks->compareAtOnce(
         keeper, getRootObjects(table.getMarker().root_id), /*has_to_begin=*/ table.hasRecovery(), check_cancelled);
-    const auto obstacle = SharedMergeTreeMarks::findObstacle(comparison, table.hasRecovery());
-    if (!obstacle)
-        return {};
-    const bool is_older = comparison.age == SharedMergeTreeMarks::Age::Older;
-    return SharedMergeTreeSession::RecoveryProblem{.reason = *obstacle, .is_keeper_behind = is_older, .ends_by_itself = !is_older};
+    return toProblem(comparison, table.hasRecovery());
 }
 
 void StorageSharedMergeTree::shutdown(bool is_drop)

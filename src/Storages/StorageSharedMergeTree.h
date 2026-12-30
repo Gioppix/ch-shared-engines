@@ -420,8 +420,9 @@ private:
     /// Other Keepers can see from now on that the tables of this root are in use.
     void showSignOfLife() const;
     /// Why no objects may be deleted here at present, if that is so: nothing proves that Keeper has not started with an older copy of its data.
-    /// See `SharedMergeTreeMarks`. The proof counts for the session of `current`, and usually it is there already.
-    std::optional<String> findMarksObstacle(const SharedMergeTreeSession::Joined & current) const;
+    /// See `SharedMergeTreeMarks`. The proof counts for the session of `current`, and usually it is there already. If the problem ends by itself,
+    /// the next mark can bring the proof.
+    std::optional<SharedMergeTreeSession::RecoveryProblem> findMarksObstacle(const SharedMergeTreeSession::Joined & current) const;
     /// Throws then.
     void checkMarks(const SharedMergeTreeSession::Joined & current) const;
     /// The same for a statement, which cannot wait for the next mark.
