@@ -17,9 +17,15 @@ predecessors
 4	10
 4	10
 3 1 1 1
+-- Keeper starts with an older copy of its data, from before the third table, so it does not know what this one needs
+3 1
+-- and then without the dropped tables, as an empty one
+4	10
+3 1
 -- dropped, so nothing is left but what was decided
 1
 0 attempt end generation start
+0 attempt end generation predecessors start
 0 attempt end generation predecessors start
 0 after end predecessors start
 0

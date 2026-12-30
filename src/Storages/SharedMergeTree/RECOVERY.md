@@ -321,6 +321,24 @@ Whatever a stalled old writer puts under `recovery/<incarnation>/` later, the si
 - **Keeper restored from an old snapshot.** The core notices this while a process remembers (section 8). In addition, every join and every new session compares the end of the chain with Keeper, which works also if all processes were restarted (see "What is written"). Only a loss of entries that had not reached a delta stays unnoticed then, normally those of the last period. So the runbook says: after restoring a snapshot, always recover from object storage.
 - **A recovery by mistake.** See "Is the old side alive?" in step 1.
 
+### If Keeper starts with an older copy of its data
+
+It has the same `root id` as before, but it lacks what came later: entries, tables, references. The object storage has the newer state. So everything that deletes objects has to notice it, and none of it may trust Keeper alone:
+
+| What deletes | What stops it |
+|---|---|
+| The cleaner and the sweeps of a table in use | Each new session compares the log in Keeper with the chain in the object storage. If that one is newer, or the generation is closed, the table is readonly. Before each deletion, `lookBeforeDeletion` reads the end of the generation again |
+| Old bases and deltas | The same look |
+| The end of a `DROP TABLE` that was cut off | `end` is written once. If it names a successor, the nodes and the objects stay |
+| The cleaner of dropped tables | `end`, `after-drop`, the `root id`, and rule 5 of "Who may delete": Keeper has to know the last incarnation |
+| `SYSTEM RELEASE LOST TABLE` | This table has to be the last incarnation |
+
+**A Keeper that knows the last incarnation at all has all references that it will ever need**, even if this copy is older than its newest state. A new reference to an object needs a record that uses it already. So after its publication, an incarnation can only give up objects of others, never get more of them. And as long as its own entries are missing in Keeper, it is readonly and gives up nothing.
+
+**What this does not protect:** entries of the last period that the object storage never got. Their objects look like orphans, and a sweep deletes them after `shared_merge_tree_orphaned_objects_lifetime`, which is at least one day. And tables without recovery: nothing knows a newer state of them.
+
+After a `DROP TABLE` under such a Keeper, `SYSTEM RESTORE REPLICA` cannot bring the newer table back there: the lost one is in `dropped_tables`, and the references that would prove its objects are missing. Nothing is deleted, and an empty Keeper can recover the table.
+
 ## Joining with many parts
 
 A joining replica may read `segment` objects instead of single parts: list the names in Keeper, take record and small files from the segments **by name**, and read only what is missing from Keeper and the parts. This is safe because the record behind a name never changes (I7) and Keeper alone decides which names are live. A missing segment is only a cache miss. At 100,000 parts this is about 100 `GET` requests instead of 100,000 (*estimate*).

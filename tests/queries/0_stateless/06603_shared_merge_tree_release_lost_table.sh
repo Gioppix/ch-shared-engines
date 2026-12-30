@@ -77,6 +77,13 @@ function lose_and_recover()
     sql "SYSTEM RESTORE REPLICA t FORCE"
 }
 
+# The ids of the objects of these incarnations, as a list for `IN`.
+function get_uids()
+{
+    sql "SELECT concat('''', arrayStringConcat(groupUniqArray(replaceRegexpOne(_path, '.*/([0-9a-f]{32})/(i[0-9]+)/[^/]*$', '\\\\1-\\\\2')), ''','''), '''')
+        FROM $(objects "*/{$1}/*/*/*") FORMAT TSVRaw"
+}
+
 function is_registered()
 {
     sql "SELECT count() FROM system.shared_merge_tree_dropped WHERE incarnation = '$1'"
@@ -144,18 +151,45 @@ wait_for "SELECT count() = 1 FROM $(objects "*/$second/*/*/*")"
 show
 echo "$(count_blobs "$first") $(count_blobs "$second") $(is_registered "$first") $(is_registered "$second")"
 
+echo "-- Keeper starts with an older copy of its data, from before the third table, so it does not know what this one needs"
+sql "DETACH TABLE t"
+$CLICKHOUSE_KEEPER_CLIENT -q "rm '$root/tables/$third'"
+$CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path'"
+for uid in $(sql "SELECT name FROM system.zookeeper WHERE path = '$root/refs' AND name IN ($(get_uids "$first,$second"))"); do
+    $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$root/refs/$uid'"
+done
+for incarnation in $first $second; do
+    wait_for "SELECT count() = 1 FROM system.shared_merge_tree_dropped
+        WHERE incarnation = '$incarnation' AND last_error LIKE '%goes on as $third, but Keeper does not know that one%'"
+done
+echo "$(count_blobs "$first") $(count_blobs "$second")"
+
+echo "-- and then without the dropped tables, as an empty one"
+for incarnation in $first $second; do
+    # The cleaner can add its lease at the same moment.
+    for _ in {1..100}; do
+        [[ $(is_registered "$incarnation") == 0 ]] && break
+        $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$root/dropped_tables/$incarnation'" > /dev/null 2>&1
+    done
+done
+sql "ATTACH TABLE t"
+sql "SYSTEM RESTORE REPLICA t FORCE"
+fourth=$(get_incarnation)
+show
+echo "$(count_blobs "$first") $(count_blobs "$second")"
+
 echo "-- dropped, so nothing is left but what was decided"
-uids=$(sql "SELECT concat('''', arrayStringConcat(groupUniqArray(replaceRegexpOne(_path, '.*/([0-9a-f]{32})/(i[0-9]+)/[^/]*$', '\\\\1-\\\\2')), ''','''), '''') FROM $(objects "*/{$first,$second,$third}/*/*/*") FORMAT TSVRaw")
+uids=$(get_uids "$first,$second,$third,$fourth")
 sql "SELECT count() > 0 FROM system.zookeeper WHERE path = '$root/refs' AND name IN ($uids)"
 sql "DROP TABLE t SYNC"
-for incarnation in $first $second $third; do
+for incarnation in $first $second $third $fourth; do
     wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE incarnation = '$incarnation'"
 done
 # The registration of a predecessor can come after the one of the dropped table was seen to be gone.
-wait_for "SELECT count() = 0 FROM $(objects "*/{$first,$second,$third}/*/*/*")"
-wait_for "SELECT count() = 0 FROM $(objects "recovery/{$first,$second,$third}/tabl*")"
-for incarnation in $first $second $third; do
+wait_for "SELECT count() = 0 FROM $(objects "*/{$first,$second,$third,$fourth}/*/*/*")"
+wait_for "SELECT count() = 0 FROM $(objects "recovery/{$first,$second,$third,$fourth}/tabl*")"
+for incarnation in $first $second $third $fourth; do
     echo "$(count_blobs "$incarnation") $(show_recovery_objects "$incarnation")"
 done
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/refs' AND name IN ($uids)"
-sql "SELECT count() FROM $(objects "recovery_index/*/{$first,$second,$third}")"
+sql "SELECT count() FROM $(objects "recovery_index/*/{$first,$second,$third,$fourth}")"
