@@ -117,7 +117,12 @@ sql "INSERT INTO slow_1 SELECT 40 + number FROM numbers(20)"
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%too far behind the log%' FROM system.replicas WHERE database = currentDatabase() AND table = 'slow_2'"
 # The name is still there, so this is refused.
 sql "SYSTEM RESTORE REPLICA slow_2" | grep -oE "so there is nothing to restore|\((BAD_ARGUMENTS|TABLE_IS_READ_ONLY)\)" | sort -u
-sql "SYSTEM DROP REPLICA '2' FROM TABLE slow_1"
+# The refused statement can have started another attempt to join, and the replica is active until that has failed.
+for _ in {1..10}; do
+    output=$(sql "SYSTEM DROP REPLICA '2' FROM TABLE slow_1")
+    [[ "$output" == *"(TABLE_WAS_NOT_DROPPED)"* ]] || break
+done
+[[ -z "$output" ]] || echo "$output"
 sql "SYSTEM DISABLE FAILPOINT smt_load_parts_fail"
 sql "SYSTEM RESTORE REPLICA slow_2"
 sql "SELECT count() FROM slow_2 SETTINGS select_sequential_consistency = 1"
