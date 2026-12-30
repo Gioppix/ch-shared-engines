@@ -1347,7 +1347,8 @@ class Audit:
             blobs = read_manifest(content, uid)
         except ValueError:
             return None
-        if any(sizes.get(int(key.removeprefix(directory))) != number(size) for key, size, _ in blobs):
+        size_of = {f"{directory}{index}": size for index, size in sizes.items()}
+        if any(size_of.get(key) != number(size) for key, size, _ in blobs):
             return None
         if any(path == "data.packed" for _, _, path in blobs):
             return last + 1, sum(number(size) for _, size, _ in blobs)

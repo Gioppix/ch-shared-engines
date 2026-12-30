@@ -3023,6 +3023,7 @@ class AuditTest(unittest.TestCase):
             ("missing object", manifest(), ""),
             ("wrong size", {blob: b"data"} | manifest(size=5), ""),
             ("wrong owner", {blob: b"data"} | manifest(owner=UID), ""),
+            ("object of another insert", {blob: b"data", data: manifest()[data].replace(blob.encode(), BLOB.encode())}, ""),
         ):
             with self.subTest(name=name), patch.dict(self.objects, objects):
                 status, found = self.audit_recovered()
