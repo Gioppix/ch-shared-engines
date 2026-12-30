@@ -195,6 +195,12 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             if (found.is_replaced || found.version != read.version)
                 continue;
 
+            /// In the Keeper in which it was dropped, the table was not there any more before `end` was written.
+            if (chain->has_end)
+                return Problem{.reason = fmt::format(
+                    "The object storage says that the table {} was dropped or recovered, but Keeper still has it, for example because it was "
+                    "restored from an older snapshot. Whatever is written now would be lost, because the table cannot be recovered again",
+                    table.getMarker().incarnation), .is_keeper_behind = true};
             if (chain->id != *read.recovery.id)
                 return Problem{.reason = fmt::format(
                     "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
@@ -365,6 +371,14 @@ void SharedMergeTreeRecovery::look(const Joined & current)
         ;
 }
 
+void SharedMergeTreeRecovery::lookForEnd(const Joined & current)
+{
+    const auto end = storage.getRecoveryObjects(current.table->getMarker().incarnation).tryRead<IncarnationEnd>(incarnation_end_name);
+    if (end)
+        throwLostEntries(fmt::format("The object storage says that the table was {}",
+            end->successor ? "recovered as " + *end->successor : "dropped"));
+}
+
 void SharedMergeTreeRecovery::lookBeforeCommit()
 {
     if (!generation)
@@ -377,6 +391,8 @@ void SharedMergeTreeRecovery::lookBeforeCommit()
     if (!current || has_problem)
         throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED,
             "Nothing can be committed before the table was compared with the object storage in the next session");
+    /// It can arrive after the comparison.
+    lookForEnd(*current);
     look(*current);
 }
 
@@ -384,11 +400,7 @@ void SharedMergeTreeRecovery::lookBeforeDeletion(const Joined & current)
 {
     if (!current.table->hasRecovery())
         return;
-    const auto objects = storage.getRecoveryObjects(current.table->getMarker().incarnation);
-    if (const auto end = objects.tryRead<IncarnationEnd>(incarnation_end_name))
-        throw Exception(ErrorCodes::CORRUPTED_DATA,
-            "Nothing may be deleted, because the object storage says that the table {} was {}", current.table->getMarker().incarnation,
-            end->successor ? "recovered as " + *end->successor : "dropped");
+    lookForEnd(current);
     look(current);
 }
 

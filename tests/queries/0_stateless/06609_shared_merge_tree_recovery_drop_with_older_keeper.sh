@@ -105,3 +105,31 @@ $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/insert'"
 sql "$(sql "SELECT attach_query FROM system.shared_merge_tree_recoverable WHERE incarnation = '$incarnation' FORMAT TSVRaw")"
 sql "SYSTEM RESTORE REPLICA insert_1 FORCE"
 sql "SELECT count(), sum(k) FROM insert_1 SETTINGS enable_filesystem_cache = 0"
+
+echo "-- Keeper does not know that the table was dropped"
+create dropped_1 dropped 1
+sql "INSERT INTO dropped_1 VALUES (1)"
+find_objects dropped
+# After the table was compared with the object storage. Rows that a client takes for saved must not get into a table that nobody can recover.
+sql "INSERT INTO FUNCTION s3('${url}recovery/$incarnation/end', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+    SELECT concat('format version: 1\ndecision: dropped\nroot id: ', extract(x, 'root id: ([0-9a-f]{32})'), '\n')
+    FROM s3('${url}recovery/$incarnation/table', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')"
+end=$((SECONDS + 60))
+while ((SECONDS < end)) && [[ -z $(sql "INSERT INTO dropped_1 VALUES (2)") ]]; do :; done
+function show_refusal()
+{
+    wait_for "SELECT zookeeper_exception LIKE '%was dropped or recovered, but Keeper still has it%' FROM system.replicas
+        WHERE database = currentDatabase() AND table = 'dropped_1'"
+    sql "INSERT INTO dropped_1 VALUES (2)" | grep -oE "\([A-Z_]{4,}\)" | tail -n 1
+}
+show_refusal
+sql "DETACH TABLE dropped_1"
+sql "ATTACH TABLE dropped_1"
+show_refusal
+create dropped_2 dropped 1 | grep -oE "Cannot create a replica|was dropped or recovered, but Keeper still has it|\([A-Z_]{4,}\)" | sort -u
+# The audit after the test needs a table that is good.
+curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "${url}recovery/$incarnation/end"
+sql "DETACH TABLE dropped_1"
+sql "ATTACH TABLE dropped_1"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'dropped_1'"
+sql "SELECT min(k) FROM dropped_1"

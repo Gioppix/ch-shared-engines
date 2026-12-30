@@ -86,6 +86,11 @@ sql "SELECT count() FROM system.zookeeper WHERE path = '$root' AND name = 'a'"
 echo "-- a drop that was interrupted is finished by the next CREATE, which writes the end first"
 create b 1
 incarnation=$(get_incarnation b)
+function get_node()
+{
+    sql "SELECT value FROM system.zookeeper WHERE path = '$root/b${2:-}' AND name = '$1'"
+}
+older=$(get_node recovery)
 sql "DETACH TABLE b_1; ATTACH TABLE b_1"
 sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_end"
 sql "DROP TABLE b_1 SYNC" &
@@ -97,13 +102,26 @@ sql "CREATE TABLE b_3 (k UInt64) ENGINE = SharedMergeTree('$root/b', '3') ORDER 
     grep -oE "while finishing the drop of the previous table|has its data in the bucket|\([A-Z_]{4,}\)" | sort -u
 echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
-# A delta that this Keeper does not know. Others can have the table then, so there is no end.
+# Keeper can have started with an older copy of its data. Others can have the table then, so there is no end.
+function refuse_older()
+{
+    echo "$1"
+    create b 2 | grep -oE "is newer in the object storage than in Keeper|\([A-Z_]{4,}\)" | sort -u
+}
+recovery=$(get_node recovery)
+last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$root/b/log'")
+entry=$(get_node "$last" /log)
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$root/b/recovery' '$older'; rm '$root/b/log/$last'"
+refuse_older "the last entry is missing"
+$CLICKHOUSE_KEEPER_CLIENT -q "create '$root/b/log/$last' '$entry'; set '$root/b/recovery' '$(sed -E 's/id: [0-9a-f]{32}/id: 00000000000000000000000000000000/' <<< "$older")'"
+refuse_older "another entry at the position"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$root/b/recovery' '$recovery'"
 delta=$(sql "SELECT _file FROM s3('$prefix/recovery/$incarnation/delta-*', 'clickhouse', 'clickhouse', 'One')")
 position=$(sql "SELECT extract(value, 'position: ([0-9]+)') FROM system.zookeeper WHERE path = '$root/b' AND name = 'recovery'")
 newer="recovery/$incarnation/${delta%-*}-$(printf '%020d' "$position")"
 sql "INSERT INTO FUNCTION s3('$prefix/$newer', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
     SELECT x FROM s3('$prefix/recovery/$incarnation/$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')"
-create b 2 | grep -oE "is newer in the object storage than in Keeper|\([A-Z_]{4,}\)" | sort -u
+refuse_older "a delta after the last entry"
 delete_object "$newer"
 sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end"
 create b 2

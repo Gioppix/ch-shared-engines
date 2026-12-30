@@ -82,6 +82,8 @@ private:
     void writeBase(const Joined & current);
     /// Throws if the generation was closed.
     void look(const Joined & current);
+    /// Throws if the table was dropped or recovered. Then only an older copy of Keeper still has it.
+    void lookForEnd(const Joined & current);
     [[noreturn]] void throwLostEntries(const String & evidence);
     /// If Keeper has lost the table, the object storage can still tell which tables had this path.
     void writeIndexEntry(const SharedMergeTreeKeeper & table);
