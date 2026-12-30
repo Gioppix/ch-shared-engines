@@ -154,3 +154,7 @@ for table in last last_without_recovery; do sql "SYSTEM DROP REPLICA '1' FROM TA
 for table in last last_without_recovery released; do sql "DROP TABLE $table SYNC"; done
 wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE prefix LIKE '%$CLICKHOUSE_TEST_UNIQUE_NAME%'"
 sql "SELECT count() FROM $(objects "*/*/*/*/*") WHERE _path NOT LIKE '%/recovery%'"
+# These objects stay for ever, so that nobody recovers the tables. The audit does not know them, because it reads only one place.
+for object in $(sql "SELECT DISTINCT substring(_path, position(_path, '/') + 1) FROM $(objects "recovery/*/*")"); do
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$bucket$object"
+done
