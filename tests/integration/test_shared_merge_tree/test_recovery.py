@@ -535,7 +535,7 @@ def test_drop_does_not_wait_for_the_object_storage():
         "CREATE TABLE away (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/away', 'r1') ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000;"
         "CREATE TABLE away_without (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/away_without', 'r1') ORDER BY k "
-        "SETTINGS storage_policy = 's3';"
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 0;"
         "INSERT INTO away VALUES (1);"
         "INSERT INTO away_without VALUES (1);"
         "CREATE TABLE other (k UInt64) ENGINE = MergeTree ORDER BY k"
