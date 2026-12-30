@@ -76,6 +76,8 @@ private:
     /// With `write_mutex`. Writes the next entries of the log, and moves the position. Returns false if there are none. If another
     /// replica was faster, its delta counts.
     bool writeDelta(const Joined & current);
+    /// Whether the object storage lacks a replica that has joined. Its statement did not wait for that until the end.
+    bool lacksJoin(const Joined & current) const;
     /// Whether recovery would have to read many deltas.
     bool isBaseDue() const;
     /// Replaces all deltas by a new state, and deletes what is older.
@@ -105,6 +107,8 @@ private:
     /// Only for `run`: which version of `T/recovery` was seen last, and since when.
     std::optional<Int32> seen_version;
     Stopwatch since_seen;
+    /// `run` has to call `lacksJoin`: the session is new, or a statement has given up.
+    std::atomic<bool> may_lack_join = false;
     /// The time since the last attempt to write a base has failed. It is not repeated at once, because it reads all deltas.
     std::optional<Stopwatch> since_base_failed;
 

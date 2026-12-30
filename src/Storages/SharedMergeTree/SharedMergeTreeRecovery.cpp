@@ -244,7 +244,11 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
     }
     has_problem = false;
     if (!result && generation)
+    {
+        /// Also after a restart: then nobody knows how the statement has ended.
+        may_lack_join = true;
         task->schedule();
+    }
     return result;
 }
 
@@ -402,6 +406,16 @@ void SharedMergeTreeRecovery::lookBeforeDeletion(const Joined & current)
         return;
     lookForEnd(current);
     look(current);
+}
+
+bool SharedMergeTreeRecovery::lacksJoin(const Joined & current) const
+{
+    const auto read = current.table->readRecoveryLog(*current.keeper, current.epoch.marker_czxid, max_bytes_in_delta);
+    return std::ranges::any_of(read.entries, [](const auto & entry)
+    {
+        const auto type = parseRecord<LogEntry>(entry.text).type;
+        return type == "empty" || type == "close epoch";
+    });
 }
 
 bool SharedMergeTreeRecovery::writeDelta(const Joined & current)
@@ -580,6 +594,8 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
     }
     catch (Exception & e)
     {
+        may_lack_join = true;
+        task->schedule();
         e.addMessage("The table has the log entry {}, but the object storage does not have it yet. "
             "If Keeper is lost before that, a recovery can undo the change", entry);
         throw;
@@ -606,19 +622,23 @@ void SharedMergeTreeRecovery::run()
     {
         /// While the table is not used, this costs nothing.
         const auto current = storage.session->tryGetJoined();
+        /// Before anything is read, because a statement can set it again meanwhile.
+        const bool may_be_urgent = current && may_lack_join.exchange(false);
         if (current && storage.updater->getPosition() > position)
         {
             Coordination::Stat stat;
             const auto recovery = parseRecord<Recovery>(current->keeper->get(current->table->recoveryPath(), &stat));
             position = recovery.position;
             /// Every replica looks at this, and the first one that sees no progress for a whole period writes. After that, the others
-            /// see progress, so it is always the same one as long as it lives.
-            if (seen_version != stat.version)
+            /// see progress, so it is always the same one as long as it lives. Only a join does not wait: if Keeper starts with a copy from
+            /// before it, a `DROP TABLE` on another replica has to find it in the object storage.
+            const bool is_urgent = may_be_urgent && lacksJoin(*current);
+            if (!is_urgent && seen_version != stat.version)
             {
                 seen_version = stat.version;
                 since_seen.restart();
             }
-            else if (since_seen.elapsedMilliseconds() + next_run_ms / 2 >= period_ms)
+            else if (is_urgent || since_seen.elapsedMilliseconds() + next_run_ms / 2 >= period_ms)
             {
                 /// Otherwise a statement is writing. A thread of the pool does not wait for it, the next run looks again.
                 std::unique_lock lock(write_mutex, std::try_to_lock);
@@ -631,6 +651,8 @@ void SharedMergeTreeRecovery::run()
                     seen_version = stat.version;
                     since_seen.restart();
                 }
+                else if (is_urgent)
+                    may_lack_join = true;
             }
         }
         /// Only the replica that wrote the last delta does this. Statements do not wait for it.
@@ -651,7 +673,10 @@ void SharedMergeTreeRecovery::run()
     catch (...)
     {
         tryLogCurrentException(log, "Cannot write the log of the table to the object storage, will try again");
+        may_lack_join = true;
     }
+    if (may_lack_join)
+        next_run_ms = std::min(next_run_ms, max_retry_ms);
     task->scheduleAfter(next_run_ms);
 }
 
