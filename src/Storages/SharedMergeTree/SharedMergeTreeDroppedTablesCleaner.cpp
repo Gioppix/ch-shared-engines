@@ -325,6 +325,7 @@ private:
         }
         /// Nothing is left. The registration goes last: without it nobody would look for the other objects any more.
         checkDeletionIsEnabled();
+        checkMarks(root_id, recovery.has_recovery);
         /// A table without parts had no batch that has proven it, and a living one needs these objects.
         table.checkIsDropped(keeper);
         removeRecoveryObjects(registry, root_id);

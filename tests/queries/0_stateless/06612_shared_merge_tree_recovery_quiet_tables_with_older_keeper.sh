@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel
+# no-fasttest: needs S3
+# no-parallel: enables a failpoint, which works for all tables of the server, and ends its session with Keeper
+
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+# Keeper starts with an older copy of its data, and nothing has happened to these tables since the copy was made. So their own logs show no
+# difference, only the marks do. In the meantime, other tables can have begun to use their objects, or other servers can have joined them.
+# So nothing may be deleted. The marks belong to a bucket and a prefix, and this test has a prefix of its own.
+
+path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
+root=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.server_settings WHERE name = 'shared_merge_tree_root_path'")
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+}
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_dropped_tables_have_no_lifetime"' EXIT
+
+function wait_for()
+{
+    local end=$((SECONDS + 90))
+    while ((SECONDS < end)); do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+function get_incarnation()
+{
+    sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$1' AND name LIKE 'table-%'"
+}
+
+function create()
+{
+    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '$2') ORDER BY k
+        SETTINGS disk = disk(type = s3, endpoint = '$place', access_key_id = 'clickhouse', secret_access_key = 'clickhouse'),
+            shared_merge_tree_recovery_period_seconds = $3"
+}
+
+function objects()
+{
+    echo "s3('$place$1', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
+}
+
+# The parts of the table, whether the object storage says that it was dropped, and whether Keeper has it.
+function show()
+{
+    sql "SELECT (SELECT count() > 0 FROM $(objects "*/$2/*/*/*")), (SELECT count() FROM $(objects "recovery/$2/en*")),
+        (SELECT count() FROM system.zookeeper WHERE path = '$path/$1' AND name = 'table-$2')"
+}
+
+function is_registered()
+{
+    sql "SELECT count() FROM system.shared_merge_tree_dropped WHERE incarnation = '$1'"
+}
+
+sql "CREATE TABLE somewhere (k UInt64) ENGINE = SharedMergeTree('$path/somewhere', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+bucket=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
+    FROM system.zookeeper WHERE path = '$root/tables' AND name = '$(get_incarnation somewhere)'")
+place="$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")$CLICKHOUSE_TEST_UNIQUE_NAME/"
+
+for table in last released dropped; do create $table 1 1; done
+create last_without_recovery 1 0
+for table in last released dropped last_without_recovery; do sql "INSERT INTO $table VALUES (1)"; done
+last=$(get_incarnation last)
+last_without_recovery=$(get_incarnation last_without_recovery)
+dropped=$(get_incarnation dropped)
+lost=$(get_incarnation released)
+
+# A table that has replaced another one.
+$CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/released'"
+wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'released'"
+sql "DETACH TABLE released"
+sql "ATTACH TABLE released"
+sql "SYSTEM RESTORE REPLICA released FORCE"
+sql "SELECT count() FROM released SETTINGS enable_filesystem_cache = 0"
+# The lifetime of a dropped table holds the cleaner back until the copy is there.
+sql "DROP TABLE dropped SYNC"
+is_registered "$dropped"
+
+echo "-- a mark that this Keeper does not know"
+root_id=$(sql "SELECT extract(value, 'root id: ([0-9a-f]{32})') FROM system.zookeeper WHERE path = '$root' AND name = 'id'")
+cross="${place}recovery_cross/$root_id"
+number=$(sql "SELECT toUInt64OrZero(substring(max(_file), 6)) FROM $(objects "recovery_cross/$root_id/mark-*")")
+mark="$cross/mark-$(printf '%020d' $((number + 5)))"
+sql "INSERT INTO FUNCTION s3('$mark', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+    SELECT concat('format version: 1\nid: ', lower(hex(randomString(16))), '\n')"
+# What was proven counts for the session.
+sql "SYSTEM RECONNECT ZOOKEEPER"
+
+echo "-- the last replica of a table"
+sql "DROP TABLE last SYNC"
+show last "$last"
+sql "DROP TABLE last_without_recovery SYNC"
+show last_without_recovery "$last_without_recovery"
+
+echo "-- a lost table is released"
+sql "SYSTEM RELEASE LOST TABLE released" | grep -oE -m1 "Cannot release the lost tables. Keeper has started with an older copy of its data"
+is_registered "$lost"
+
+echo "-- the cleaner of dropped tables"
+sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
+wait_for "SELECT last_error LIKE '%Keeper has started with an older copy of its data%' FROM system.shared_merge_tree_dropped WHERE incarnation = '$dropped'"
+sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$dropped/after-drop")) FROM $(objects "*/$dropped/*/*/*")"
+
+echo "-- Keeper has all its data again"
+curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$mark"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+# The names of the replicas that were dropped are still in Keeper.
+create last 2 1
+create last_without_recovery 2 0
+sql "SELECT count() FROM last"
+sql "SELECT count() FROM last_without_recovery"
+sql "SYSTEM RELEASE LOST TABLE released"
+sql "SELECT count() FROM released SETTINGS enable_filesystem_cache = 0"
+for incarnation in $dropped $lost; do wait_for "SELECT count() = 0 FROM $(objects "recovery/$incarnation/tabl*")"; done
+sql "SELECT count() FROM $(objects "*/$dropped/*/*/*")"
+sql "SELECT count() > 0 FROM $(objects "*/$lost/*/*/*")"

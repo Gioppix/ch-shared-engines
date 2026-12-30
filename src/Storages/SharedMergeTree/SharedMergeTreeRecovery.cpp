@@ -588,9 +588,9 @@ void SharedMergeTreeRecovery::writeBase(const Joined & current)
     deltas_after_base = 0;
     LOG_DEBUG(log, "The object storage has the state {} of the table, written in {} ms", base->toString(), watch.elapsedMilliseconds());
     /// After the next base, the older ones are still there.
-    if (const auto obstacle = storage.findMarksObstacle(current))
+    if (const auto problem = storage.findMarksObstacle(current))
     {
-        LOG_DEBUG(log, "The older states and deltas stay. {}", *obstacle);
+        LOG_DEBUG(log, "The older states and deltas stay. {}", problem->reason);
         return;
     }
     removeReplacedRecoveryObjects(objects, generation, [&] { look(current); });
