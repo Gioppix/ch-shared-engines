@@ -10,7 +10,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 function cleanup()
 {
-    for name in smt_insert_pause_before_commit smt_sweep_pause_after_list; do
+    for name in smt_insert_pause_before_commit smt_sweep_pause_after_list smt_orphans_have_no_lifetime; do
         $CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -68,6 +68,9 @@ for i in 1 2; do
             shared_merge_tree_sweep_period = 1, shared_merge_tree_orphaned_objects_lifetime = 0,
             shared_merge_tree_max_orphaned_parts_in_sweep = 1"
 done
+
+# Where there are marks of the recovery, the age of an object counts from the newest one. Then the objects would be too young here.
+sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
 
 echo "-- a whole sweep between the upload and the commit"
 start_insert 0

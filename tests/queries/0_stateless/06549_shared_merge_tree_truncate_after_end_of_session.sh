@@ -37,7 +37,15 @@ sql "INSERT INTO $db.t VALUES (1, 1), (2, 2), (3, 3)"
 sql "SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit"
 (sql "TRUNCATE TABLE $db.t" | grep -q "Exception" && echo "refused") &
 timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE" || echo "timeout"
+entry=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '/test/$CLICKHOUSE_DATABASE/db/log'")
 sql "SYSTEM RECONNECT ZOOKEEPER"
+# Keeper can need the whole timeout of the last session until it deletes its nodes. Before that, no other replica can execute the entry, so
+# this one would go on.
+end=$((SECONDS + 120))
+until [[ $(sql "SELECT count() FROM system.zookeeper WHERE path = '/test/$CLICKHOUSE_DATABASE/db/log/$entry/active'") == 0 ]]; do
+    ((SECONDS < end)) || { echo "timeout: the last session has not ended"; break; }
+    sleep 0.1
+done
 for _ in {1..300}; do
     # Without a session it is refused. It is the same block each time, so it is added once.
     [[ -z $(sql "INSERT INTO $db.t VALUES (1, 11), (2, 12), (3, 13)") ]] && break

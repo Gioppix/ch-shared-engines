@@ -506,6 +506,48 @@ def test_new_replicas_of_a_shard_read_different_definitions():
         assert node.query("SELECT * FROM definitions.t") == "1\t0\t5\n"
 
 
+def test_new_replica_of_a_database_does_not_wait_for_the_object_storage():
+    """It creates its tables without a query, so nobody could end the wait, and the server could not stop. The join is written later."""
+    path = "/clickhouse/databases/no_wait"
+    node1.query(f"CREATE DATABASE no_wait ENGINE = Replicated('{path}', 's1', 'r1')")
+    node1.query(
+        "CREATE TABLE no_wait.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000"
+    )
+    table = node1.query("SELECT zookeeper_path FROM system.replicas WHERE database = 'no_wait'").strip()
+    node2.query("SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write")
+    try:
+        node2.query(f"CREATE DATABASE no_wait ENGINE = Replicated('{path}', 's1', 'r2')")
+        wait_for(node2, "SELECT count() FROM system.replicas WHERE database = 'no_wait' AND NOT is_readonly", "1\n")
+    finally:
+        node2.query("SYSTEM DISABLE FAILPOINT smt_recovery_client_repeats_write")
+    missing = (
+        f"SELECT (SELECT toInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '{table}/log') - "
+        f"(SELECT toInt64(extract(value, 'position: ([0-9]*)')) FROM system.zookeeper WHERE path = '{table}' AND name = 'recovery')"
+    )
+    wait_for(node1, missing, "0\n")
+    node1.query("INSERT INTO no_wait.t VALUES (1)")
+
+
+def test_drop_does_not_wait_for_the_object_storage():
+    """The server drops many tables at once and waits for all of them, so one whose object storage does not answer may not hold up the others."""
+    node1.query(
+        "CREATE TABLE away (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/away', 'r1') ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000;"
+        "INSERT INTO away VALUES (1);"
+        "CREATE TABLE other (k UInt64) ENGINE = MergeTree ORDER BY k"
+    )
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with cluster.pause_container("minio1"):
+            drop = pool.submit(node1.query, "DROP TABLE away SYNC")
+            wait_for(node1, "SELECT count() FROM system.dropped_tables WHERE table = 'away'", "1\n")
+            node1.query("DROP TABLE other SYNC", timeout=180)
+            assert not drop.done()
+        # It is repeated by itself.
+        drop.result(timeout=180)
+    assert node1.query("SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = 'away'") == "0\n"
+
+
 def test_statement_after_the_database_was_restored():
     """The log starts from the beginning again, so a new statement has a smaller number than the one from which the table was created."""
     path = "/clickhouse/databases/restored"

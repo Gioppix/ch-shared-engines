@@ -11,6 +11,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # SYSTEM RESTORE REPLICA is killed after the replica has joined, and before the object storage knows that. The table works, so the server writes
 # the join by itself, and does not wait for the period.
+# A `CREATE TABLE` in the same situation ends if somebody recovers the table in another Keeper meanwhile.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
 
@@ -67,3 +68,22 @@ sql "DETACH TABLE t2"
 sql "ATTACH TABLE t2"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't2'"
 sql "SELECT ($missing) > 0"
+
+echo "-- the table is recovered in another Keeper, while a new replica waits"
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write"
+output="$CLICKHOUSE_TMP/$CLICKHOUSE_TEST_UNIQUE_NAME.txt"
+sql "CREATE TABLE t3 (k UInt64) ENGINE = SharedMergeTree('$path', '3') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000" --max_execution_time 60 > "$output" &
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/members' AND name = '3'"
+incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%'")
+root=$(sql "SELECT value FROM system.server_settings WHERE name = 'shared_merge_tree_root_path'")
+url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/')
+    FROM system.zookeeper WHERE path = '$root/tables' AND name = '$incarnation'")
+url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
+sql "INSERT INTO FUNCTION s3('${url}recovery/$incarnation/generation-0000000001', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+    SELECT 'format version: 1\ndecision: closed\n'"
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_client_repeats_write"
+wait
+grep -oE "but the object storage does not have it yet|The table was recovered in another Keeper|\([A-Z_]{4,}\)" "$output" | awk '!seen[$0]++'
+rm "$output"
+sql "EXISTS TABLE t3"

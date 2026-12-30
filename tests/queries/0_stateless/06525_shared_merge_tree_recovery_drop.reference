@@ -41,5 +41,5 @@ it is not known whether there are others
 0
 (TABLE_IS_READ_ONLY)
 was recovered in another place, so its nodes stay here
-0
-0
+1
+f

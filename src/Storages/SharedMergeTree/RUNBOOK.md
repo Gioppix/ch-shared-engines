@@ -367,6 +367,8 @@ FROM system.shared_merge_tree_epochs WHERE database = 'db' AND table = 'events';
 | You see | It means | What to do |
 |---|---|---|
 | `last_cleaning_error` is not empty | the cleaner cannot delete | remove the cause it names. If it is the brake (`shared_merge_tree_delete_objects`), switch the deletion on again |
+| `last_cleaning_error` has "Nothing is deleted before it is proven that Keeper has not started with an older copy of its data" | the servers write a mark into the bucket every 30 seconds, and none of this session with Keeper is there yet | nothing in the first two minutes after a start or a lost session. If it stays, look in the log of the servers for `SharedMergeTreeSignOfLife`: usually the bucket refuses the writes |
+| `last_cleaning_error` has "Keeper has started with an older copy of its data" | the bucket has a mark that Keeper does not know. Tables can still be used, but nothing is deleted any more | do not drop any table, and see "Keeper has lost data" |
 | `last_cleaning_time` is old although the log grows, and there is no error | the cleaning was stopped with `SYSTEM STOP CLEANUP`, which leaves no error | `SYSTEM START CLEANUP` on all servers |
 | the same replica has `holds_cleaning = 1` and the same `applied` for more than three minutes | it does not follow | "A replica is behind", on that server |
 | an old entry in `oldest_entry_in_use` | a long query or a backup uses old parts | wait, or end the query (`system.processes` on that server) |
@@ -384,7 +386,7 @@ WHERE database = 'db' AND table = 'events' GROUP BY ALL;
 - **`waits for age`** is normal: 8 minutes for merged parts, one day for `DROP PARTITION` and `TRUNCATE`.
 - **`waits for replicas`:** `waits_for` names them. See "The log grows".
 - **`waits for references`:** another part still uses these objects, for example after a mutation. They go with that part.
-- **`last_sweep_error` in `system.shared_merge_tree_epochs`:** the daily search for objects that belong to nobody has found more than `shared_merge_tree_max_orphaned_parts_in_sweep` (1,000), and has deleted nothing. After a server was killed during many inserts this can be right. If you do not know the reason, do not raise the setting, and ask.
+- **`last_sweep_error` in `system.shared_merge_tree_epochs`:** the daily search for objects that belong to nobody has found more than `shared_merge_tree_max_orphaned_parts_in_sweep` (1,000), and has deleted nothing. After a server was killed during many inserts, or if many inserts have lost their session in Keeper, this can be right. If you do not know the reason, do not raise the setting, and ask.
 - **Dropped tables:** `system.shared_merge_tree_dropped`. Their objects stay for one day (`shared_merge_tree_dropped_tables_lifetime`).
 - **Detached parts** stay until `DROP DETACHED`: `system.detached_parts`.
 

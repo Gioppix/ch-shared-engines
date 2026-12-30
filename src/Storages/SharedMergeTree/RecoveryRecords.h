@@ -72,6 +72,29 @@ struct AfterDrop
     bool operator==(const AfterDrop &) const = default;
 };
 
+/// `mark-<number>` in `recovery_cross/<root id>/`: Keeper has announced this number with this id, see "If Keeper starts with an older copy of
+/// its data" in `RECOVERY.md`.
+struct Mark
+{
+    /// Random, because an older copy of Keeper announces the same numbers again.
+    String id;
+    Extensions extensions;
+
+    bool operator==(const Mark &) const = default;
+};
+
+/// The node `<root>/marks/<place>`: the last mark that was announced for this place in the object storage.
+struct AnnouncedMark
+{
+    UInt64 number = 0;
+    String id;
+    /// Of the mark before, which the object storage has. Only the first one has none.
+    std::optional<String> previous_id;
+    Extensions extensions;
+
+    bool operator==(const AnnouncedMark &) const = default;
+};
+
 /// `predecessors`: all incarnations before this one. The last one is the direct predecessor.
 struct Predecessors
 {
@@ -113,6 +136,9 @@ String getSegmentName(const StateName & state, UInt64 number);
 String getDeltaName(UInt64 generation, Int64 from);
 String getGenerationEndName(UInt64 generation);
 String getGenerationStartName(UInt64 generation);
+String getMarkName(UInt64 number);
+/// The number, or nothing if the name is not one of a mark.
+std::optional<UInt64> tryParseMarkName(std::string_view name);
 /// The object contains the `RootID` of the attempt.
 String getRecoveryAttemptName(const String & incarnation);
 /// The incarnation, or nothing if the name is not one of an attempt.
