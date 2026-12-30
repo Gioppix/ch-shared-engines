@@ -2829,6 +2829,31 @@ bool isReplicated(const ASTStorage & storage)
     return storage_name.starts_with("Replicated") || storage_name.starts_with("Shared");
 }
 
+/// Whether the rows of `AS SELECT` or `POPULATE` go to a `SharedMergeTree`: the new table, the inner table of a view, or its target.
+bool fillsSharedMergeTree(const ASTCreateQuery & create, const ContextPtr & context)
+{
+    auto is_shared = [](const ASTStorage & storage)
+    {
+        return storage.engine && storage.engine->name.starts_with("Shared") && storage.engine->name.ends_with("MergeTree");
+    };
+
+    if (create.storage && is_shared(*create.storage))
+        return true;
+    if (!create.targets)
+        return false;
+    for (const auto & inner_table_engine : create.targets->getInnerEngines())
+        if (is_shared(*inner_table_engine))
+            return true;
+
+    if (!create.hasTargetTableID(ViewTarget::To))
+        return false;
+    auto target_id = create.getTargetTableID(ViewTarget::To);
+    if (target_id.database_name.empty())
+        target_id.database_name = create.getDatabase();
+    const auto target = DatabaseCatalog::instance().tryGetTable(target_id, context);
+    return target && target->isSharedStorage();
+}
+
 /// Blocks dictionary creation in case `enable_xgboost` is disabled, or when ClickHouse wasn't built
 /// with XGBoost support
 void checkXGBoostLayoutIsAllowed(const ASTCreateQuery & create, [[maybe_unused]] const ContextPtr & context)
@@ -3339,6 +3364,24 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
             throw Exception(
                 ErrorCodes::SUPPORT_IS_DISABLED,
                 "CREATE CLONE AS is not supported with Replicated databases. Consider using separate CREATE and INSERT queries.");
+    }
+
+    /// Each server that executes the statement would insert its rows into the same table. Nobody can know here whether these are the same rows
+    /// on each server or rows of its own, for example of a local table, so it would also be wrong if only one server did it.
+    /// An entry in the log of a `Replicated` database was checked before it was written.
+    const bool is_for_several_servers = !create.cluster.empty() || getContext()->isDDLOrOnClusterInternal()
+        || (database && database->getEngineName() == "Replicated");
+    if (is_for_several_servers && !is_restore_from_backup && !getContext()->getZooKeeperMetadataTransaction()
+        && create.isCreateQueryWithImmediateInsertSelect() && fillsSharedMergeTree(create, getContext()))
+    {
+        std::string_view way = "Create the table empty, for example with EMPTY AS SELECT";
+        if (create.is_materialized_view)
+            way = "Create the view without POPULATE";
+        else if (create.replace_table)
+            way = "Create a second table that is empty, use EXCHANGE TABLES after it is filled";
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "Each server that executes this statement would insert the rows into the same SharedMergeTree table. {}, and fill it with "
+            "INSERT INTO ... SELECT on one server, or on each server if each one has rows of its own", way);
     }
 
     if (database && database->shouldReplicateQuery(getContext(), query_ptr))
