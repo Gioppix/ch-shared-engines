@@ -2,6 +2,7 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
+#include <DataTypes/NestedUtils.h>
 #include <Databases/DatabaseOnDisk.h>
 #include <Databases/DatabaseReplicated.h>
 #include <Databases/DatabaseReplicatedHelpers.h>
@@ -103,6 +104,19 @@ Strings getTTLs(const StorageInMemoryMetadata & metadata)
         result.push_back(column + " " + ttl->formatWithSecretsOneLine());
     std::ranges::sort(result);
     return result;
+}
+
+/// `prepare` puts the column in the place of a subcolumn. But the codec has to be checked with the type of the subcolumn.
+AlterCommands getCommandsToValidate(AlterCommands commands)
+{
+    for (auto & command : commands)
+    {
+        if (command.subcolumn_name.empty())
+            continue;
+        command.column_name = Nested::concatenateName(command.column_name, command.subcolumn_name);
+        command.subcolumn_name.clear();
+    }
+    return commands;
 }
 
 /// In an `ALTER` that also changes the structure. The comments of columns are a part of what it commits.
@@ -308,7 +322,7 @@ void StorageSharedMergeTree::alterSchema(
             old_metadata->getMetadataVersion(), checked_metadata->getMetadataVersion());
     /// With `enable_shared_storage_snapshot_in_query = 0` the query keeps no metadata, so both are the same, whatever the interpreter has seen.
     /// The commit checks that it is still this version.
-    commands.validate(shared_from_this(), query_context);
+    getCommandsToValidate(commands).validate(shared_from_this(), query_context);
     checkAlterIsPossible(commands, query_context);
 
     /// Both keep that they are prepared.
