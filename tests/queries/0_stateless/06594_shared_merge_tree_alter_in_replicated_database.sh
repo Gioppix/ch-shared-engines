@@ -38,7 +38,6 @@ function wait_for()
     local end=$((SECONDS + 120))
     while ((SECONDS < end)); do
         [[ $(sql "$1") == 1 ]] && return
-        [[ -n $2 ]] && sql "$2" > /dev/null
         sleep 0.1
     done
     echo "timeout: $1"
@@ -137,8 +136,7 @@ for recovery in 0 10000; do
     sql "SELECT 'waits', count() FROM system.processes WHERE query_id = '$query_id'"
     # The digest is the checksum of the definitions. With a wrong one, the database would take this replica for a lost one.
     digest=$(get_digest)
-    # This ends the ALTER, but it can still hold the table for a moment.
-    wait_for "SELECT count() = 0 FROM system.databases WHERE name = '$db'" "DETACH DATABASE $db"
+    sql "DETACH DATABASE $db"
     wait
     sql "ATTACH DATABASE $db"
     wait_for "SELECT count() FROM system.zookeeper WHERE path = '$db_path/replicas/s1|r1' AND name = 'active'"
