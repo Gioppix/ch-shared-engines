@@ -3,6 +3,7 @@
 #include <Core/Defines.h>
 #include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
 #include <IO/WriteBufferFromFileBase.h>
 #include <IO/WriteHelpers.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
@@ -100,6 +101,32 @@ void SharedMergeTreeRecoveryObjects::writeContent(const String & name, const Str
     auto out = storage->writeObject(StoredObject(directory + name), WriteMode::Rewrite, /*attributes=*/ {}, DBMS_DEFAULT_BUFFER_SIZE, settings);
     writeString(content, *out);
     out->finalize();
+}
+
+VectorWithMemoryTracking<SharedMergeTreeRecoveryObjects::ListedObject> SharedMergeTreeRecoveryObjects::listWithTimes(
+    const String & name_prefix, const std::optional<String> & start_after) const
+{
+    /// Behind all caches, because a cache lists nothing.
+    auto object_storage = storage;
+    while (auto underlying = object_storage->getUnderlying())
+        object_storage = std::move(underlying);
+    std::optional<String> start_key;
+    if (start_after && object_storage->supportsStartAfterListing())
+        start_key = directory + *start_after;
+
+    VectorWithMemoryTracking<ListedObject> objects;
+    for (auto it = object_storage->iterate(directory + name_prefix, /*max_keys=*/ 0, /*with_tags=*/ false, start_key); it->isValid(); it->next())
+    {
+        const auto object = it->current();
+        if (!object->relative_path.starts_with(directory))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The listing of {} contains {}", directory, object->relative_path);
+        auto name = object->relative_path.substr(directory.size());
+        if (!name.starts_with(name_prefix) || (start_after && name <= *start_after))
+            continue;
+        const bool has_time = object->metadata && object->metadata->is_last_modified_known;
+        objects.emplace_back(std::move(name), has_time ? object->metadata->last_modified.epochTime() : 0);
+    }
+    return objects;
 }
 
 VectorWithMemoryTracking<String> SharedMergeTreeRecoveryObjects::list() const

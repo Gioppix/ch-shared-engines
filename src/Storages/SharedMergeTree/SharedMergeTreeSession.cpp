@@ -482,7 +482,7 @@ void SharedMergeTreeSession::createOrJoin(
                 LOG_INFO(log, "Finishing the drop of the table {} at {} first", opened.table->getMarker().incarnation, identity.table_path);
                 try
                 {
-                    if (const auto reason = callbacks.finish_recovery(*keeper, opened, check_cancelled))
+                    if (const auto reason = callbacks.finish_recovery(keeper, opened, check_cancelled))
                         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
                             "The previous table {} {}, so its nodes stay here", opened.table->getMarker().incarnation, *reason);
                     opened.table->finishDrop(*keeper, check_cancelled);
@@ -1933,7 +1933,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             {
                 throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");
             });
-            if (callbacks.finish_recovery(*keeper, opened, check_cancelled))
+            if (callbacks.finish_recovery(keeper, opened, check_cancelled))
                 return;
             LOG_INFO(log, "Removing the nodes of the dropped table {} at {}", opened.table->getMarker().incarnation, identity.table_path);
             opened.table->finishDrop(*keeper, check_cancelled);
@@ -1996,8 +1996,11 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             case DropResult::NotCompared:
             {
                 /// With another disk, the comparison would say nothing about Keeper.
-                callbacks.check_object_storage(*opened.table);
-                const auto problem = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid);
+                if (opened.table->hasRecovery())
+                    callbacks.check_object_storage(*opened.table);
+                auto problem = callbacks.prove_keeper(keeper, *opened.table, check_cancelled);
+                if (!problem)
+                    problem = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid);
                 if (!problem)
                 {
                     is_compared = true;
