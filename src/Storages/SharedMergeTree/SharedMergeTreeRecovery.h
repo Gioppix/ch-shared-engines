@@ -109,6 +109,8 @@ private:
     std::atomic<Int64> missing_since_ms = 0;
     /// The start of the last look that has found nothing, by the monotonic clock.
     std::atomic<UInt64> last_look_ns = 0;
+    /// The same for `end`, which can arrive after the comparison.
+    std::atomic<UInt64> last_look_for_end_ns = 0;
     std::atomic<bool> has_problem = false;
 
     /// One delta of this process at a time. A statement that waits here often finds its entry in the delta of another one.
