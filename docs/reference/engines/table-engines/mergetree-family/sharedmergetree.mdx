@@ -32,7 +32,7 @@ SETTINGS storage_policy = 's3';
 - The table needs a disk that is backed by object storage. All replicas have to use the same bucket and prefix. Never let servers with a copy of this ClickHouse Keeper write there, for example in a test environment. They would delete objects that these tables still need.
 - The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
 - The database has to be `Atomic` or `Replicated`.
-- If the rows cannot be loaded again, create the table with `shared_merge_tree_recovery_period_seconds = 30`. Only such a table can be recovered if ClickHouse Keeper loses its data, and this cannot be turned on later. See [Recover tables after ClickHouse Keeper has lost its data](#recover-tables).
+- If the rows cannot be loaded again, create the table with `shared_merge_tree_recovery_period_seconds = 30`. Only such a table can be recovered if ClickHouse Keeper loses its data, and this cannot be turned on later. **For now, such a table has to be dropped before you update the servers,** see [Recover tables after ClickHouse Keeper has lost its data](#recover-tables).
 
 The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower.
 
@@ -94,6 +94,12 @@ An `ALTER` that rewrites parts waits until all earlier mutations of the table ar
 ```sql
 ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout = 3600;
 ```
+
+### Inserts during an ALTER {#inserts-during-an-alter}
+
+An `ALTER` that rewrites parts or changes a `TTL` stops the inserts that are running at this moment. They end with `METADATA_MISMATCH` and have to be repeated. Other changes, such as `ADD COLUMN`, `UPDATE` or `DELETE`, do not disturb them.
+
+**With `async_insert = 1` and `wait_for_async_insert = 0`, no client gets this error, and the rows are lost.** So use `wait_for_async_insert = 1`, the default, or stop these inserts before such an `ALTER`, and then run `SYSTEM FLUSH ASYNC INSERT QUEUE` on each server, because the rows can still be in its queue. `system.asynchronous_insert_log` shows the inserts that have failed, if this log is enabled on the server.
 
 ### In a Replicated database {#changes-in-a-replicated-database}
 
@@ -323,8 +329,10 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 30;
 ```
 
 - **Create every table with it that you cannot load again. It cannot be turned on later.** For a table that exists already, create a new one and [copy the partitions](#copy-partitions-from-another-table).
+- **For now, such a table does not survive an update of ClickHouse.** The format of the recovery is not final, so another version can refuse the table. Drop it before the update, with the version that has made it, and make a [backup](#back-up-a-table) before that if you cannot load the rows again.
 - The object storage has to support conditional writes (`If-None-Match`). `CREATE` tests this and is refused otherwise.
-- Statements that remove or change data, such as `DROP PARTITION`, `ALTER` or `UPDATE`, return only after the object storage has got them. This takes a moment longer. Inserts do not wait.
+- Statements that remove or change data, such as `DROP PARTITION` or `ALTER TABLE ... UPDATE`, return only after the object storage has got them. This takes a moment longer.
+- **Inserts do not wait. After a complete loss of ClickHouse Keeper, confirmed inserts of about the last 30 seconds (the time in the setting) come back only when you attach the parts that are offered,** see step 9 below and [Unconfirmed inserts](#unconfirmed-inserts). While the object storage is slow or refuses writes, these are the inserts of a longer time. `recovery_delay` in `system.shared_merge_tree_epochs` shows how long.
 - `shared_merge_tree_orphaned_objects_lifetime` has to be at least one day for such a table. A loss that nobody notices in this time costs the inserts that Keeper has forgotten.
 - It does not protect from the loss of the bucket. For that, make a [backup](#back-up-a-table).
 
@@ -333,7 +341,7 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 30;
 | Before the loss | After the recovery |
 |---|---|
 | Rows that were inserted earlier than about the last period | They are in the table |
-| Inserts of about the last period, also if the client got no error | They are [detached parts](#unconfirmed-inserts), and you decide about each of them |
+| Inserts of about the last period, also if the client got no error | They are [detached parts](#unconfirmed-inserts), and come back only when you attach them |
 | Other statements that have returned without an error | They stay done |
 | A statement that was still running | It is done or not. A lost `ALTER` has to be repeated |
 | Mutations that were not done | They go on |
@@ -439,7 +447,7 @@ The script `utils/shared-merge-tree/restore_dropped_parts.py` can rebuild the pa
 - The entry of the statement is still in the log of the table. `restore_dropped_parts.py --path <path of the table> --list` shows the entries.
 - The deletion of none of its parts has begun. A replica marks parts in ClickHouse Keeper before it deletes their first object, and the script refuses marked parts, even if all their objects are still there. To stop the deletion later does not remove the mark.
 
-So be quick, and do all three steps of the previous section. The first one alone keeps the objects, but a replica can still mark the parts. The second and the third one prevent that.
+So be quick, and do all three steps of [Stop the deletion of objects](#stop-the-deletion-of-objects). The first one alone keeps the objects, but a replica can still mark the parts. The second and the third one prevent that.
 
 1. Stop the deletion, as described above.
 2. Run the script. Its header describes the arguments.
@@ -464,6 +472,8 @@ These statements end with an error and change nothing.
 | `ATTACH PARTITION ... FROM` a `Shared*` table into a table of another engine | `INSERT ... SELECT`, or `BACKUP` and `RESTORE` |
 | `ATTACH PART ... FROM` a directory | Attach the part to a `MergeTree` table, and use `ATTACH PARTITION ... FROM` |
 | `RENAME` if the path of the table contains the macro `{database}` or `{table}` | A path with `{uuid}` |
-| `UNIQUE KEY`, streaming queries and `OPTIMIZE ... DRY RUN` | |
+| A disk of the type `encrypted` | The server-side encryption of the object storage |
+| `CREATE TEMPORARY TABLE` with this engine | Another engine, such as `Memory` or `MergeTree` |
+| `UNIQUE KEY`, `FORGET PARTITION`, `OPTIMIZE ... DRY RUN`, transactions, and streaming queries, also those of an incremental refreshable materialized view | |
 | The settings `leader_election`, `table_disk`, `table_readonly`, `allow_remote_fs_zero_copy_replication` and `index_granularity_bytes = 0`, and a change of `index_granularity` | |
 | Replicas of one table in databases of different kinds, one `Atomic` and one `Replicated`, and a database with the engine `Ordinary` | |

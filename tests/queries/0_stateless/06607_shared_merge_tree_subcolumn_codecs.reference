@@ -1,0 +1,6 @@
+t1	{'meta.seq':'CODEC(T64, LZ4)','value':'CODEC(Gorilla(8), ZSTD(1))'}
+t2	{'meta.seq':'CODEC(T64, LZ4)','value':'CODEC(Gorilla(8), ZSTD(1))'}
+t1	{'value':'CODEC(Gorilla(8), ZSTD(1))'}
+t2	{'value':'CODEC(Gorilla(8), ZSTD(1))'}
+{'value':'CODEC(Gorilla(8), ZSTD(1))'}
+100	4950

@@ -290,9 +290,13 @@ class Bucket:
         if size == 0:
             return b""
         options = {} if size is None else {"Range": f"bytes=0-{size - 1}"}
-        response = self.client.get_object(Bucket=self.bucket, Key=key, **options)
-        with response["Body"] as stream:
-            return stream.read()
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=key, **options)
+            with response["Body"] as stream:
+                return stream.read()
+        except Exception as error:
+            # Not a `ValueError`, which says that the content is wrong. Without the content the audit cannot go on.
+            raise RuntimeError(f"cannot read {key} ({type(error).__name__}): {error}") from error
 
     def inventory(self):
         objects = {}
@@ -2305,12 +2309,19 @@ def repeat_audit(make, seconds):
             about = audit.errors.about
             reason = " ".join(str(error).split()) or type(error).__name__
             changed = {}
+            in_time = time.monotonic() < end
             try:
-                if time.monotonic() < end:
+                if in_time:
                     changed = audit.find_changes()
             finally:
                 again = changed and (about in changed or about == SEVERAL_TABLES)
                 if not again:
+                    if not in_time:
+                        print(
+                            f"audit does not start again: the {seconds} seconds for it are over, "
+                            "and nobody has checked whether a change is the reason",
+                            file=sys.stderr,
+                        )
                     for finding in sorted([*audit.errors, *kept.values()]):
                         print("found by the incomplete audit:", finding, file=sys.stderr)
             if not again:

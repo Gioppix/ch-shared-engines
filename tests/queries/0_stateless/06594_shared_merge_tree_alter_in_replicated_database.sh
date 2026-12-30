@@ -3,7 +3,7 @@
 # no-fasttest: needs S3
 # no-parallel: failpoints
 # no-replicated-database: creates its own databases with this engine
-# long: a replica writes its position every 10 to 20 seconds
+# long: a replica writes its position every 30 to 60 seconds
 
 # Otherwise the output of a statement has log lines of the server, which can name other errors than the one it ends with.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal

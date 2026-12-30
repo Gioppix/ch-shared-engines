@@ -1,0 +1,5 @@
+-- a view that joins its source sees the rows of the block
+1	1
+-- the rows of a stream that goes on
+100
+101

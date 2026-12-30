@@ -9,10 +9,12 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import reconcile
+from botocore.exceptions import ClientError
 from kazoo.exceptions import NoNodeError
+from urllib3.exceptions import ProtocolError
 
 from reconcile import Audit, Bucket, KeeperSnapshot, main
 from records import lines, packed_file, part_name, read_log, read_manifest, read_part, read_retired, record, siphash128
@@ -538,6 +540,17 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(bucket.read("key", 2), b"da")
         bucket.client.get_object.assert_called_with(Bucket="b", Key="key", Range="bytes=0-1")
 
+        # The errors of the client do not say which object it was. The first one comes if the connection breaks.
+        body = MagicMock()
+        body.__enter__.return_value.read.side_effect = ProtocolError("Connection broken")
+        bucket.client.get_object.return_value = {"Body": body}
+        with self.assertRaisesRegex(RuntimeError, r"^cannot read a/0 \(ProtocolError\): Connection broken$"):
+            bucket.read("a/0")
+        missing = ClientError({"Error": {"Code": "NoSuchKey", "Message": "gone"}}, "GetObject")
+        bucket.client.get_object.side_effect = missing
+        with self.assertRaisesRegex(RuntimeError, r"^cannot read a/1 \(ClientError\): .*\(NoSuchKey\).* gone$"):
+            bucket.read("a/1")
+
     def test_keeper_snapshot(self):
         client = Mock()
         snapshot = KeeperSnapshot(client, ROOT)
@@ -859,6 +872,8 @@ class AuditTest(unittest.TestCase):
             self.audit(meanwhile=trim)
         with patch.dict(self.nodes), self.assertRaisesRegex(ValueError, f"node disappeared {first}"):
             self.audit(meanwhile=trim, repeat=0)
+        over = self.notes.getvalue()
+        self.assertRegex(over, "^audit does not start again: the 0 seconds for it are over, .+\n$")
         with patch.dict(self.nodes):
             self.assertEqual(self.audit(meanwhile=trim, repeat=60), (0, ""))
         self.assertEqual(self.notes.getvalue(), f"audit starts again: node disappeared {first}\n")

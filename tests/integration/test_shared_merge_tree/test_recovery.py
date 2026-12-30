@@ -392,9 +392,13 @@ def test_shards_with_one_table():
     for node in (node1, node2):
         node.query(update, settings=settings)
     # Both execute the statement of the third shard at the same time. The slower one is refused, and has to report the statement nevertheless.
-    node1.query("SYSTEM ENABLE FAILPOINT smt_mutation_pause_before_commit")
+    # Both have to look into the table before the first commit. Otherwise the slower one finds the statement there and does not begin.
+    for node in (node1, node2):
+        node.query("SYSTEM ENABLE FAILPOINT smt_mutation_pause_before_commit")
     node3.query(update, settings={"mutations_sync": 1, "distributed_ddl_task_timeout": 0})
-    node1.query("SYSTEM WAIT FAILPOINT smt_mutation_pause_before_commit PAUSE")
+    for node in (node1, node2):
+        node.query("SYSTEM WAIT FAILPOINT smt_mutation_pause_before_commit PAUSE")
+    node2.query("SYSTEM DISABLE FAILPOINT smt_mutation_pause_before_commit")
     log = "/clickhouse/databases/one_table/log"
     entry = node3.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{log}'").strip()
     reports = f"SELECT name FROM system.zookeeper WHERE path = '{log}/{entry}/finished' ORDER BY name"
@@ -409,9 +413,12 @@ def test_shards_with_one_table():
 
     # The first shard stops before the first of its two commits, and goes on when the second one has finished the statement.
     node1.query("INSERT INTO one_table.t (k, v) VALUES (4, 4)")
-    node1.query("SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit")
+    for node in (node1, node2):
+        node.query("SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit")
     node3.query("TRUNCATE TABLE one_table.t", settings={"distributed_ddl_task_timeout": 0})
-    node1.query("SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE")
+    for node in (node1, node2):
+        node.query("SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE")
+    node2.query("SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit")
     entry = node3.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{log}'").strip()
     reports = f"SELECT name FROM system.zookeeper WHERE path = '{log}/{entry}/finished' ORDER BY name"
     wait_for(node1, reports, "s2|2\ns3|3\n")

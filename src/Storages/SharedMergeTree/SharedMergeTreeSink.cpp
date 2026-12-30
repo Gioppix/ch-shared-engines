@@ -81,12 +81,14 @@ namespace FailPoints
 
 namespace Setting
 {
+    extern const SettingsUInt64 input_format_max_block_wait_ms;
     extern const SettingsFloat insert_keeper_fault_injection_probability;
     extern const SettingsUInt64 insert_keeper_fault_injection_seed;
     extern const SettingsUInt64 insert_keeper_max_retries;
     extern const SettingsUInt64 insert_keeper_retry_initial_backoff_ms;
     extern const SettingsUInt64 insert_keeper_retry_max_backoff_ms;
     extern const SettingsUInt64 max_insert_delayed_streams_for_parallel_write;
+    extern const SettingsBool wait_for_part_commit_in_dependent_materialized_views;
 }
 
 using namespace SharedMergeTree;
@@ -133,6 +135,7 @@ SharedMergeTreeSink::SharedMergeTreeSink(
     , max_parts_per_block(max_parts_per_block_)
     , context(std::move(context_))
     , deduplicate((*storage.getSettings())[MergeTreeSetting::replicated_deduplication_window] != 0)
+    , commits_each_block(context->getSettingsRef()[Setting::input_format_max_block_wait_ms] != 0)
     , fault_injection(ZooKeeperWithFaultInjection::createInstance(
         static_cast<double>(context->getSettingsRef()[Setting::insert_keeper_fault_injection_probability]),
         context->getSettingsRef()[Setting::insert_keeper_fault_injection_seed],
@@ -154,6 +157,12 @@ SharedMergeTreeSink::~SharedMergeTreeSink()
     for (auto & new_part : delayed_parts)
         if (new_part.temp_part)
             new_part.temp_part->cancel();
+}
+
+void SharedMergeTreeSink::setHasDependentMaterializedViews(bool has_dependent_views)
+{
+    if (has_dependent_views && context->getSettingsRef()[Setting::wait_for_part_commit_in_dependent_materialized_views])
+        commits_each_block = true;
 }
 
 void SharedMergeTreeSink::onStart()
@@ -254,7 +263,7 @@ void SharedMergeTreeSink::consume(Chunk & chunk)
         streams += part_streams;
     }
 
-    if (max_streams == 0)
+    if (max_streams == 0 || commits_each_block)
         finishDelayedParts();
 }
 
@@ -497,6 +506,8 @@ bool SharedMergeTreeSink::removeDuplicates(NewPart & new_part, const Strings & d
             element.table_name = table_id.table_name;
             element.table_uuid = table_id.uuid;
             element.partition_id = partition_id;
+            element.partition = new_part.block.partition.serializeToString(
+                MergeTreePartition::adjustPartitionKey(metadata_snapshot, context).sample_block);
             element.part_format = {MergeTreeDataPartType::Unknown, MergeTreeDataPartStorageType::Unknown};
             element.deduplication_block_ids = duplicates;
             element.rows = rows;
