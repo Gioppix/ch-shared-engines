@@ -40,6 +40,9 @@ PART = (
     f"name: p_1_1_1\nuid: {UID}\nrows: 1\nbytes: 4\nuncompressed bytes: 4\nmetadata version: 0\n"
     f"partition: 00\nchecksum: FAFAFAFAFAFAFAFAFAFAFAFAFAFAFAFA\ncreated: 1\nstorage: packed\nhead: 1\t2\nmetadata hash: {HASH}\nown blobs: 1\nown bytes: 4\nblob: {BLOB}\t4\tdata.packed\n"
 )
+# When all objects were written, if a test says nothing else.
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+WRITTEN = int(NOW.timestamp())
 SCHEMA = b"metadata format version: 1\nmode: 0\nsign column: \nprimary key: a\n"
 
 
@@ -707,8 +710,9 @@ class AuditTest(unittest.TestCase):
         rewritten_objects=(),
         repeat=None,
         pause=lambda: None,
+        times=None,
     ):
-        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        now = NOW
         stat = SimpleNamespace(
             czxid=1,
             mzxid=1,
@@ -772,8 +776,10 @@ class AuditTest(unittest.TestCase):
                 meanwhile()
                 gone.update(before - self.nodes.keys())
             later = modified + timedelta(seconds=30 * (bucket.inventory.call_count - 1))
+            seconds = times or {}
             return {
-                k: (len(v), later if k in rewritten_objects else modified, "etag") for k, v in self.objects.items()
+                k: (len(v), later if k in rewritten_objects else modified + timedelta(seconds=seconds.get(k, 0)), "etag")
+                for k, v in self.objects.items()
             }, uploads
 
         client = Mock()
@@ -2928,9 +2934,10 @@ class AuditTest(unittest.TestCase):
         }
         return lost, own + name
 
-    def audit_recovered(self):
-        # The tokens are there before the table.
-        return self.audit(creation_ids={"/t/deduplication_hashes/p_7": 0})
+    def audit_recovered(self, times=None):
+        # The tokens are there before the table, and the objects of the lost one before the recovery.
+        times = {f"recovery/{INC}/generation-0000000001": 10} | (times or {})
+        return self.audit(creation_ids={"/t/deduplication_hashes/p_7": 0}, times=times)
 
     def test_recovered_table(self):
         lost, first = self.recover()
@@ -3017,6 +3024,46 @@ class AuditTest(unittest.TestCase):
         with patch.dict(self.nodes, {f"/root/refs/{UID}/{clone}": f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"}):
             self.assertIn("reference mismatch", self.audit_recovered()[1])
 
+    def test_inserts_that_are_not_offered(self):
+        """A confirmed insert that is newer than the state would be gone, and nobody would notice it."""
+        self.recover()
+        uid = UID.replace("-i0", "-i1")
+        blob = BLOB.replace("/i0/", "/i1/")
+        archive = self.objects[BLOB]
+        data = blob.removesuffix("0") + "1"
+
+        def manifest(size=4, files=(("a.bin", 0),), owner=uid):
+            blobs = "".join(f"blob: {blob.removesuffix('0')}{index}\t{size}\t{path}\n" for path, index in files)
+            return {data: encode(f"uid: {owner}\n{blobs}file: insert_tokens.txt\t0\n\n")}
+
+        message = f"{INC} had 1 finished inserts with {{}} objects and {{}} bytes of {WRITTEN} that are not in its chain, but the first state of {NEXT} offers only 0: {uid}"
+        for name, objects, expected in (
+            ("packed", {blob: archive}, message.format(1, len(archive))),
+            ("full", {blob: b"data"} | manifest(), message.format(2, 4)),
+            ("packed with a manifest", {blob: archive} | manifest(len(archive), (("data.packed", 0),)), message.format(2, len(archive))),
+            # The client has no answer to these.
+            ("cut archive", {blob: archive[:20]}, ""),
+            ("archive without its end", {blob: pack({"insert_tokens.txt": b"", "data.bin": b"data"})[:-1]}, ""),
+            ("archive with something behind its end", {blob: archive + b"x"}, ""),
+            ("no manifest", {blob: b"data"}, ""),
+            ("archive of a projection", {blob: pack({"data.bin": b"x"})}, ""),
+            # The server names these as damaged.
+            ("missing object", manifest(), ""),
+            ("wrong size", {blob: b"data"} | manifest(size=5), ""),
+            ("wrong owner", {blob: b"data"} | manifest(owner=UID), ""),
+            ("object of another insert", {blob: b"data", data: manifest()[data].replace(blob.encode(), BLOB.encode())}, ""),
+        ):
+            with self.subTest(name=name), patch.dict(self.objects, objects):
+                status, found = self.audit_recovered()
+                self.assertEqual((status, found), (1, expected) if expected else (0, ""))
+                self.assertEqual("which has not finished or is damaged" in self.output.getvalue(), not expected)
+        # Of two inserts, one is offered.
+        with patch.dict(self.objects, {blob: archive, blob.replace("/i1/", "/i2/"): archive}):
+            self.assertIn(f"{INC} had 2 finished inserts", self.audit_recovered()[1])
+            # The recovery had closed the table before.
+            self.assertIn(f"{INC} had 1 finished inserts", self.audit_recovered(times={blob: 10})[1])
+            self.assertIn("which has finished after the recovery began", self.output.getvalue())
+
     def test_unconfirmed_parts(self):
         """An insert was newer than the state of the lost table."""
         _, first = self.recover()
@@ -3025,7 +3072,7 @@ class AuditTest(unittest.TestCase):
         size = len(self.objects[BLOB])
         part = self.nodes["/t/parts/p_1_1_1"].split("dep: ")[0].replace(f"{WRITER}-c0", uid).replace("p_1_1_1", "p_3_3_0")
         part = part.replace("own blobs: 0", "own blobs: 1").replace("own bytes: 0", f"own bytes: {size}").replace(BLOB, copy)
-        part += "unconfirmed: open\t5\n"
+        part += f"unconfirmed: open\t{WRITTEN}\n"
         self.nodes[f"/t/detached/{uid}"] = part
         self.nodes["/t/block_numbers/p"] = self.nodes["/t/block_numbers/p"].replace("base: 3", "base: 4")
         segment = first.replace("first-", "segment-") + "-0"
@@ -3038,14 +3085,17 @@ class AuditTest(unittest.TestCase):
             }
 
         # Written after an `ALTER` that was lost.
-        newer = part.replace("metadata version: 0", "metadata version: 9").replace("open\t5\n", "open\t5\t0\n")
+        newer = part.replace("metadata version: 0", "metadata version: 9").replace(f"open\t{WRITTEN}\n", f"open\t{WRITTEN}\t0\n")
         with patch.dict(self.objects, add(newer)), patch.dict(self.nodes, {f"/t/detached/{uid}": newer}):
             self.assertEqual(self.audit_recovered(), (0, ""))
-        for wrong in (newer.replace("open\t5\t0\n", "open\t5\n"), newer.replace("open\t5\t0\n", "open\t5\t8\n")):
+        for wrong in (newer.replace(f"open\t{WRITTEN}\t0\n", f"open\t{WRITTEN}\n"), newer.replace(f"open\t{WRITTEN}\t0\n", f"open\t{WRITTEN}\t8\n")):
             with patch.dict(self.objects, add(wrong)), patch.dict(self.nodes, {f"/t/detached/{uid}": wrong}):
                 self.assertIn(f"p_3_3_0 does not say that {INC} had the metadata version 0", self.audit_recovered()[1])
         with patch.dict(self.objects, add(part)):
             self.assertEqual(self.audit_recovered(), (0, ""))
+            # The offered one is another insert of the same size.
+            lost = f"{INC} had 1 finished inserts with 1 objects and {size} bytes of {WRITTEN - 1} that are not in its chain"
+            self.assertIn(lost, self.audit_recovered(times={BLOB.replace("/i0/", "/i1/"): -1})[1])
             with patch.dict(self.objects):
                 del self.objects[copy]
                 self.assertIn(f"missing blob {NEXT}/{uid} index=0, found 0/1", self.audit_recovered()[1])
@@ -3077,7 +3127,7 @@ class AuditTest(unittest.TestCase):
         with patch.dict(self.objects, add(old, "p_1_1_0")), patch.dict(self.nodes, {f"/t/detached/{uid}": old}):
             self.assertIn(f"unconfirmed p_1_1_0 is in detached of the first state of {NEXT}", self.audit_recovered()[1])
         # Without the key, it is a part that the lost table did not have.
-        plain = part.replace("unconfirmed: open\t5\n", "")
+        plain = part.replace(f"unconfirmed: open\t{WRITTEN}\n", "")
         with patch.dict(self.objects, add(plain)), patch.dict(self.nodes, {f"/t/detached/{uid}": plain}):
             self.assertIn(f"p_3_3_0 is in detached of the first state of {NEXT}, but {INC} did not have it", self.audit_recovered()[1])
 
@@ -3085,8 +3135,8 @@ class AuditTest(unittest.TestCase):
             read_part(lines(encode(part.replace("unconfirmed: open", f"unconfirmed: {status}"))))
         for before, after in (
             ("unconfirmed: open", "unconfirmed: perhaps"),
-            ("open\t5\n", "open\t5\t0\n"),
-            ("open\t5\n", "open\n"),
+            (f"open\t{WRITTEN}\n", f"open\t{WRITTEN}\t0\n"),
+            (f"open\t{WRITTEN}\n", "open\n"),
             ("p_3_3_0", "p_3_4_0"),
             ("p_3_3_0", "p_3_3_1"),
             ("-c1\n", "-m1\n"),

@@ -466,8 +466,8 @@ def small_file(manifest, name):
     return None
 
 
-def packed_file(archive, name):
-    """The contents of a file in an archive such as `data.packed`. Nothing if its index does not have it."""
+def packed_places(archive):
+    """Offset and size of each file in an archive such as `data.packed`."""
     index = BytesIO(archive)
 
     def take(size):
@@ -490,10 +490,17 @@ def packed_file(archive, name):
         places[path] = struct.unpack("<QQ", take(16))
         # The uncompressed size.
         take(8 * version)
+    for path, (offset, size) in places.items():
+        require(index.tell() <= offset and offset + size <= len(archive), f"{path!r} is outside of its packed archive")
+    return places
+
+
+def packed_file(archive, name):
+    """The contents of a file in an archive such as `data.packed`. Nothing if its index does not have it."""
+    places = packed_places(archive)
     if name.encode() not in places:
         return None
     offset, size = places[name.encode()]
-    require(index.tell() <= offset and offset + size <= len(archive), f"{name} is outside of its packed archive")
     return archive[offset : offset + size]
 
 
