@@ -15,3 +15,5 @@ Cannot release the lost tables. Keeper has started with an older copy of its dat
 1
 0
 1
+-- a table that was dropped and cleaned, but this Keeper still has it, so only `end` is left
+1

@@ -1214,7 +1214,8 @@ private:
         zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
         bool dropping, const String & replica, OpenResult * result);
     TableState readTable(zkutil::ZooKeeper & keeper, bool dropping = false) const;
-    /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join.
+    /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join, although that can append an
+    /// `empty` entry.
     void checkNotReplaced(Coordination::Requests & ops) const;
     void checkCreation(const Creation & creation) const;
     /// The beginning of the multi that takes the path, for `CREATE` and for a recovery.

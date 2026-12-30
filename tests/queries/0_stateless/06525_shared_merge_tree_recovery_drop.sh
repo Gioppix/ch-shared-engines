@@ -174,7 +174,6 @@ delete_object "recovery/$incarnation/end"
 create f 2
 sql "SELECT k FROM f_2"
 sql "SYSTEM DROP REPLICA '1' FROM TABLE f_2"
-sql "DROP TABLE f_2 SYNC"
 
 echo "-- the table was recovered in another place, so its nodes and objects stay"
 create c 1
@@ -195,4 +194,5 @@ sql "SELECT count() FROM system.tables WHERE database = currentDatabase()"
 delete_object "recovery/$incarnation/end"
 create c 2
 sql "DROP TABLE c_2 SYNC"
-sql "SELECT count() FROM system.zookeeper WHERE path = '$root'"
+# This one stays for the audit.
+sql "SELECT name FROM system.zookeeper WHERE path = '$root'"

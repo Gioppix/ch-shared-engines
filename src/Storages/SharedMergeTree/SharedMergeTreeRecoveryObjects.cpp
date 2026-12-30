@@ -110,12 +110,15 @@ VectorWithMemoryTracking<SharedMergeTreeRecoveryObjects::ListedObject> SharedMer
     auto object_storage = storage;
     while (auto underlying = object_storage->getUnderlying())
         object_storage = std::move(underlying);
+    /// Others can list only a whole directory, for example a local disk. Then the names are compared below.
+    const bool can_list_range = object_storage->supportsStartAfterListing();
     std::optional<String> start_key;
-    if (start_after && object_storage->supportsStartAfterListing())
+    if (start_after && can_list_range)
         start_key = directory + *start_after;
+    const auto prefix = can_list_range ? directory + name_prefix : directory;
 
     VectorWithMemoryTracking<ListedObject> objects;
-    for (auto it = object_storage->iterate(directory + name_prefix, /*max_keys=*/ 0, /*with_tags=*/ false, start_key); it->isValid(); it->next())
+    for (auto it = object_storage->iterate(prefix, /*max_keys=*/ 0, /*with_tags=*/ false, start_key); it->isValid(); it->next())
     {
         const auto object = it->current();
         if (!object->relative_path.starts_with(directory))

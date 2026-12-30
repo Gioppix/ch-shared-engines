@@ -64,14 +64,15 @@ function is_registered()
 sql "CREATE TABLE somewhere (k UInt64) ENGINE = SharedMergeTree('$path/somewhere', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
 bucket=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
     FROM system.zookeeper WHERE path = '$root/tables' AND name = '$(get_incarnation somewhere)'")
-place="$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")$CLICKHOUSE_TEST_UNIQUE_NAME/"
+bucket=$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")
+place="$bucket$CLICKHOUSE_TEST_UNIQUE_NAME/"
 
-for table in last released dropped; do create $table 1 1; done
+for table in last released gone; do create $table 1 1; done
 create last_without_recovery 1 0
-for table in last released dropped last_without_recovery; do sql "INSERT INTO $table VALUES (1)"; done
+for table in last released gone last_without_recovery; do sql "INSERT INTO $table VALUES (1)"; done
 last=$(get_incarnation last)
 last_without_recovery=$(get_incarnation last_without_recovery)
-dropped=$(get_incarnation dropped)
+gone=$(get_incarnation gone)
 lost=$(get_incarnation released)
 
 # A table that has replaced another one.
@@ -82,8 +83,8 @@ sql "ATTACH TABLE released"
 sql "SYSTEM RESTORE REPLICA released FORCE"
 sql "SELECT count() FROM released SETTINGS enable_filesystem_cache = 0"
 # The lifetime of a dropped table holds the cleaner back until the copy is there.
-sql "DROP TABLE dropped SYNC"
-is_registered "$dropped"
+sql "DROP TABLE gone SYNC"
+is_registered "$gone"
 
 echo "-- a mark that this Keeper does not know"
 root_id=$(sql "SELECT extract(value, 'root id: ([0-9a-f]{32})') FROM system.zookeeper WHERE path = '$root' AND name = 'id'")
@@ -107,8 +108,8 @@ is_registered "$lost"
 
 echo "-- the cleaner of dropped tables"
 sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
-wait_for "SELECT last_error LIKE '%Keeper has started with an older copy of its data%' FROM system.shared_merge_tree_dropped WHERE incarnation = '$dropped'"
-sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$dropped/after-drop")) FROM $(objects "*/$dropped/*/*/*")"
+wait_for "SELECT last_error LIKE '%Keeper has started with an older copy of its data%' FROM system.shared_merge_tree_dropped WHERE incarnation = '$gone'"
+sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$gone/after-drop")) FROM $(objects "*/$gone/*/*/*")"
 
 echo "-- Keeper has all its data again"
 curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$mark"
@@ -120,6 +121,24 @@ sql "SELECT count() FROM last"
 sql "SELECT count() FROM last_without_recovery"
 sql "SYSTEM RELEASE LOST TABLE released"
 sql "SELECT count() FROM released SETTINGS enable_filesystem_cache = 0"
-for incarnation in $dropped $lost; do wait_for "SELECT count() = 0 FROM $(objects "recovery/$incarnation/tabl*")"; done
-sql "SELECT count() FROM $(objects "*/$dropped/*/*/*")"
+for incarnation in $gone $lost; do wait_for "SELECT count() = 0 FROM $(objects "recovery/$incarnation/tabl*")"; done
+sql "SELECT count() FROM $(objects "*/$gone/*/*/*")"
 sql "SELECT count() > 0 FROM $(objects "*/$lost/*/*/*")"
+
+echo "-- a table that was dropped and cleaned, but this Keeper still has it, so only \`end\` is left"
+create cleaned 1 1
+cleaned=$(get_incarnation cleaned)
+sql "SYSTEM STOP CLEANUP cleaned"
+sql "INSERT INTO FUNCTION s3('${place}recovery/$cleaned/end', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+    SELECT 'format version: 1\ndecision: dropped\nroot id: $root_id\n'"
+sql "DETACH TABLE cleaned"
+for object in $(sql "SELECT DISTINCT substring(_path, position(_path, '/') + 1)
+    FROM $(objects "{recovery/$cleaned/*,recovery_index/*/$cleaned}") WHERE _file != 'end'"); do
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$bucket$object"
+done
+sql "ATTACH TABLE cleaned"
+wait_for "SELECT zookeeper_exception LIKE '%was dropped or recovered, but Keeper still has it%' FROM system.replicas
+    WHERE database = currentDatabase() AND table = 'cleaned'"
+sql "DROP TABLE cleaned SYNC"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path/cleaned' AND name = 'table-$cleaned'"
+$CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/cleaned'; rm '$root/tables/$cleaned'"

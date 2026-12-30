@@ -57,10 +57,6 @@ public:
     void lookBeforeCommit();
     /// After the last read that decides which objects can go, and before they are deleted.
     void lookBeforeDeletion(const Joined & current);
-    /// After the list of the objects that belong to nobody, and before they are deleted. A delta can arrive after `check`, from a server that has
-    /// read the log before Keeper has started with an older copy of its data. It names parts that this Keeper does not know. But objects that
-    /// are at least one day old belong to a commit whose delta has arrived by now.
-    void compareBeforeSweep(const Joined & current);
 
     /// Returns when the object storage has this entry, so that a recovery does not undo it. The entry is committed, so nothing that this
     /// throws may make the caller do the same again. If the table cannot go on, this is `UNKNOWN_STATUS_OF_TRANSACTION`.
