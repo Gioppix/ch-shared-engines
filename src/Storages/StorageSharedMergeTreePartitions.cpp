@@ -1092,26 +1092,28 @@ void StorageSharedMergeTree::checkPartCanBeDropped(const String & part_name, Con
     if (!limit)
         return;
 
-    const auto partition_id = MergeTreePartInfo::fromPartName(part_name, format_version).getPartitionId();
+    const auto info = MergeTreePartInfo::fromPartName(part_name, format_version);
+    const auto partition_id = info.getOriginalPartitionId();
     auto check_cancelled = [query_status = query_context->getProcessListElementSafe()]
     {
         if (query_status)
             query_status->checkTimeLimit(OverflowMode::THROW);
     };
-    auto find_part = [&](const auto & parts)
+    checkHasReadParts();
+    auto snapshot = updater->getSnapshot({partition_id});
+    const auto & parts = info.isPatch() ? snapshot.patches : snapshot.parts;
+    auto find_part = [&]
     {
         return std::ranges::find(parts, part_name, [](const auto & state) -> const String & { return state.record->name; });
     };
-    checkHasReadParts();
-    auto snapshot = updater->getSnapshot({partition_id});
-    auto part = find_part(snapshot.parts);
-    if (part == snapshot.parts.end())
+    auto part = find_part();
+    if (part == parts.end())
     {
         /// Another replica can have added it a moment ago.
         snapshot = updater->applyToHead(session->getJoined(), {partition_id}, check_cancelled);
-        part = find_part(snapshot.parts);
+        part = find_part();
     }
-    if (part == snapshot.parts.end())
+    if (part == parts.end())
         throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "There is no part {} in {}. It can have been merged", part_name, getStorageID().getNameForLogs());
     const auto table_id = getStorageID();
     getContext()->checkPartitionCanBeDropped(table_id.database_name, table_id.table_name, part->record->bytes, limit);
