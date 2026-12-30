@@ -73,8 +73,8 @@ void DDLOnClusterQueryStatusSource::addStatusOfOtherHosts()
     if (!is_executed_for_other_hosts || (!num_hosts_succeeded && !num_hosts_not_finished))
         return;
     first_exception->addMessage(
-        "Of the {} servers of the cluster, {} have executed the query without an error or waited until another one had done so, and {} have not "
-        "finished it yet. So look at the table before you repeat the query",
+        "Of the {} servers of the cluster, {} have no error: each has executed the query or has only waited until another one had ended it. "
+        "{} have not finished it yet. So look at the table before you repeat the query",
         waiting_hosts.size(), num_hosts_succeeded, num_hosts_not_finished);
 }
 

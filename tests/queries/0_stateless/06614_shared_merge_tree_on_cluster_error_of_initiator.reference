@@ -7,5 +7,5 @@ KEEPER_EXCEPTION
 the servers of the cluster execute it nevertheless
 2
 -- this server does not have the table, but another one has executed the statement
-Of the 2 servers of the cluster, 1 have executed the query without an error or waited until another one had done so, and 0 have not finished it yet
+Of the 2 servers of the cluster, 1 have no error: each has executed the query or has only waited until another one had ended it. 0 have not finished it yet
 UNKNOWN_TABLE
