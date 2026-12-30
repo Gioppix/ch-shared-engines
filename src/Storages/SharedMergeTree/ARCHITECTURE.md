@@ -1349,7 +1349,7 @@ The head is found without listing the log, which can have 100,000 names. One mul
 | `SharedMergeTreeMaxTimeSinceCleaning` above a day | nothing is deleted, the storage grows: a round has stopped, nobody cleans, or a sweep has found too many orphans | `last_cleaning_error` and `last_sweep_error` in `system.shared_merge_tree_epochs`, then `waits_for` in `system.shared_merge_tree_garbage` |
 | a row in `system.shared_merge_tree_dropped` with `removing records` for more than two hours, or older than 10 days (nine times `shared_merge_tree_dropped_tables_lifetime`, and a day) | a drop has stopped, or the data stays: another table uses it, no server has a table on that disk, or a table with recovery was recovered, or its object `table` is missing or describes another one | `last_error` on all servers, then `<root>/refs` |
 | `SharedMergeTreeMaxUnresolvedAttempts` stays above 0 | commits with an unknown outcome cannot be resolved | `unresolved_attempts` in `system.shared_merge_tree_epochs`, read with `clusterAllReplicas` |
-| objects found by sweeps | an attempt was not discarded, or a defect | the log of `last_cleaning_replica` |
+| objects found by sweeps | the reply to a commit was lost together with the session, an attempt was not discarded, or a defect | the log of `last_cleaning_replica` |
 
 **Behaviour under stress**
 
@@ -1381,7 +1381,7 @@ The numbers are permanent. A dropped invariant leaves a gap.
 | I5 | Each send of a commit is either committed or absent, and this never changes. A uid is committed at most once. A discarded uid is never sent again, and only a discarded uid is deleted as a failed attempt. |
 | I6 | A merge or mutation commits only if exactly its inputs are live at that moment. |
 | I7 | Part names never recur in an incarnation. Object keys never recur at all. |
-| I8 | A blob is deleted only if its uid is reclaimable, or discarded, or final and without owner, or belongs to a dropped incarnation and has no reference. |
+| I8 | A blob is deleted only if its uid is reclaimable, or discarded and no reply about it was lost together with its session (section 6), or final and without owner, or belongs to a dropped incarnation and has no reference. |
 | I9 | "Unreachable" and "final and without owner" are permanent, and observing `reclaimable` as described in section 10 implies unreachable. |
 | I10 | A uid whose blobs another part uses has a reference from that part. No reference outlives its referrer. Exception: references of a record that was damaged when its table was dropped, until step 4 of the drop (section 7) |
 | I11 | The live set equals the fold of the log to the head. |
