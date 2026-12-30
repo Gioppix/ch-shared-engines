@@ -2,12 +2,14 @@
 
 This document extends `ARCHITECTURE.md` in the same directory. "Section" followed by a number means a section there. The layout constraints C1 to C13 in section 19 are what this design needs from the first format version.
 
-**Status on 2026-12-30:** built for tables that are created with it, R1 to R6b in "Order of the work". It is off by default, and its format is still a draft. This document also describes what does not exist yet:
+**Status on 2026-12-30:** built for tables that are created with it, R1 to R6b in "Order of the work". It is off by default, and its format is still a draft. This document also describes what does not exist:
 
-- turning recovery on or off for a table that exists, and a move of parts between two tables if one of them has recovery. Both are refused, see "Interaction with garbage collection"
+- turning recovery on or off for a table that exists, and a move of parts between two tables if one of them has recovery. Both are refused and not planned, see "Interaction with garbage collection"
+- lightweight updates, which the first table below names. They are refused
 - joining from `segment` objects, see "Joining with many parts"
 - `SYSTEM RESTORE REPLICA ... FROM DROPPED`, the way back after a `DROP TABLE` by mistake
 - the sweep for blobs without an owner in a table with recovery. Until then they stay in the bucket
+- the whole protection if Keeper starts with an older copy of its data. Until then I21 and I33 do not always hold in this case: an insert whose reply was lost deletes its objects, although a delta can name them, and a cleaner trusts such a Keeper if the table itself has not changed since the copy was made
 
 Keeper with three nodes survives the loss of one. This document is about losing all of them, or getting an old snapshot back.
 
@@ -34,7 +36,7 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 | A server that commits, for each table | 2 `GET` in at most four minutes, for the end of the generation and for `end` |
 | A `CREATE TABLE` or `SYSTEM RESTORE REPLICA` that gives a name an owner it did not have | 1 `PUT` and 1 `GET` before it returns, like a statement of the third row. Not the `CREATE TABLE` that makes a new table |
 
-**The 30 s are a schedule, not a limit.** While object storage throttles or fails, the recovery position falls behind. The delay is the age of the first entry that it lacks. It is shown as `recovery_delay` in `system.shared_merge_tree_epochs`, and the metric `SharedMergeTreeMaxRecoveryDelay` raises an alert. The log then grows, and beyond the limit of section 10 inserts are delayed and then rejected. Inserts never wait for the position, and no setting changes that. A period of 0 turns recovery off for a table: then only the objects `table` and `end` are written, and neither statements nor cleaning wait.
+**The 30 s are a schedule, not a limit.** While object storage throttles or fails, the recovery position falls behind. The delay is the age of the first entry that it lacks. It is shown as `recovery_delay` in `system.shared_merge_tree_epochs`, and the metric `SharedMergeTreeMaxRecoveryDelay` raises an alert. The log then grows, and beyond the limit of section 10 inserts are delayed and then rejected. Inserts never wait for the position, and no setting changes that. **A table that was created with a period of 0 has no recovery:** only the object `table` is written, and neither statements nor cleaning wait. Only the value at `CREATE` decides that.
 
 ## What is written
 
@@ -43,7 +45,7 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten, e
 | Object | Content | Written |
 |---|---|---|
 | `table` | `T`, `<root>`, `root id`, shards, creation time. This is the marker of section 4 | at `CREATE`, or by a recovery |
-| `delta-<generation>-<from>` | the log entries after `from`, as they are in Keeper, up to the head at that time, or fewer if they have more than 8 MB. **Written once** | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default), and by each statement of the third row above before it returns. The code waits after every commit, except where it says that this is an insert, a merge or a mutation of a part |
+| `delta-<generation>-<from>` | the log entries after `from`, as they are in Keeper, up to the head at that time, or fewer if they have more than 8 MB. **Written once** | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 0 by default, which means no recovery, and 30 is recommended), and by each statement of the third row above before it returns. The code waits after every commit, except where it says that this is an insert, a merge or a mutation of a part |
 | `base-<generation>-<position>-<id>` | a later state, always at the last position of a delta: the `id` of the entry there, schema, names of live parts, detached parts, unfinished mutations, `next` and `altered` of `T/mutations`, tokens, epochs with their marks | after as many entries as a tenth of the live parts, but at least 1,000, or after 1,000 deltas. By the replica that has written the last delta |
 | `segment-<generation>-<position>-<id>-<number>` | records of up to 1,000 parts. The name begins with the one of its base | before its base. Never used by another one |
 | `predecessors` | all incarnations before this one. **Permanent** | by a recovery, before it copies anything |
