@@ -56,6 +56,11 @@ function read_object()
     sql "SELECT * FROM s3('$prefix/$1', 'clickhouse', 'clickhouse', 'LineAsString', 'x String')"
 }
 
+function delete_object()
+{
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$prefix/$1"
+}
+
 function count_objects()
 {
     sql "SELECT count() FROM s3('$prefix/$1', 'clickhouse', 'clickhouse', 'One')"
@@ -92,6 +97,14 @@ sql "CREATE TABLE b_3 (k UInt64) ENGINE = SharedMergeTree('$root/b', '3') ORDER 
     grep -oE "while finishing the drop of the previous table|has its data in the bucket|\([A-Z_]{4,}\)" | sort -u
 echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
+# A delta that this Keeper does not know. Others can have the table then, so there is no end.
+delta=$(sql "SELECT _file FROM s3('$prefix/recovery/$incarnation/delta-*', 'clickhouse', 'clickhouse', 'One')")
+position=$(sql "SELECT extract(value, 'position: ([0-9]+)') FROM system.zookeeper WHERE path = '$root/b' AND name = 'recovery'")
+newer="recovery/$incarnation/${delta%-*}-$(printf '%010d' "$position")"
+sql "INSERT INTO FUNCTION s3('$prefix/$newer', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+    SELECT x FROM s3('$prefix/recovery/$incarnation/$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')"
+create b 2 | grep -oE "is newer in the object storage than in Keeper|\([A-Z_]{4,}\)" | sort -u
+delete_object "$newer"
 sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end"
 create b 2
 wait
@@ -103,12 +116,24 @@ echo "-- the object that identifies the table is missing: the drop ends with the
 create d 1
 incarnation=$(get_incarnation d)
 content=$(sql "SELECT base64Encode(x) FROM s3('$prefix/recovery/$incarnation/table', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')")
-curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$prefix/recovery/$incarnation/table"
+delete_object "recovery/$incarnation/table"
 sql "DROP TABLE d_1 SYNC" | grep -oE "/table of the table at|\([A-Z_]{4,}\)" | sort -u
 echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/table', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT base64Decode('$content')"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$root' AND name = 'd'"
 echo "$(count_objects "recovery/$incarnation/end*")"
+
+echo "-- the same if the state of the table cannot be read, because then nobody knows whether Keeper has everything"
+create e 1
+incarnation=$(get_incarnation e)
+start=$(sql "SELECT _file FROM s3('$prefix/recovery/$incarnation/start-*', 'clickhouse', 'clickhouse', 'One')")
+content=$(sql "SELECT base64Encode(x) FROM s3('$prefix/recovery/$incarnation/$start', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')")
+delete_object "recovery/$incarnation/$start"
+sql "DROP TABLE e_1 SYNC" | grep -oE "it is not known whether there are others|\([A-Z_]{4,}\)" | sort -u
+sql "SELECT count() FROM system.zookeeper WHERE path = '$root/e' AND name LIKE 'dropping-%'"
+sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/$start', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT base64Decode('$content')"
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$root' AND name = 'e'"
+count_objects "recovery/$incarnation/end*"
 
 echo "-- the table was recovered in another place, so its nodes and objects stay"
 create c 1
@@ -122,7 +147,7 @@ count_objects "recovery/$incarnation/delta-*"
 create c 2 | grep -oE "was recovered in another place, so its nodes stay here|\([A-Z_]{4,}\)" | sort -u
 sql "SELECT count() FROM system.tables WHERE database = currentDatabase()"
 # The audit does not know such a table yet.
-curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$prefix/recovery/$incarnation/end"
+delete_object "recovery/$incarnation/end"
 create c 2
 sql "DROP TABLE c_2 SYNC"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root'"

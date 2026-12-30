@@ -199,11 +199,12 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
                 return Problem{.reason = fmt::format(
                     "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
                     "snapshot. According to Keeper, the object storage has the log up to the entry {} with the id {}, but it does not. "
-                    "The table has to be recovered from the object storage", read.recovery.position, *read.recovery.id)};
+                    "The table has to be recovered from the object storage", read.recovery.position, *read.recovery.id), .is_keeper_behind = true};
             if (!startsWith(found.entries, chain->entries))
                 return Problem{.reason = fmt::format(
                     "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
-                    "snapshot. {}. The table has to be recovered from the object storage", describeEntry(chain->entries, found.entries))};
+                    "snapshot. {}. The table has to be recovered from the object storage", describeEntry(chain->entries, found.entries)),
+                    .is_keeper_behind = true};
 
             /// The table exists, and this replica has not committed anything yet.
             writeIndexEntry(table);

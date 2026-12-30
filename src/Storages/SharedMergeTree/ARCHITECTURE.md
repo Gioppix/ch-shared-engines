@@ -876,7 +876,7 @@ All in one session. If the session changes, start again.
 
    So a join either comes before a `DROP TABLE` or a new format, and is seen by it, or fails.
 
-   **In a table with recovery, a name that is new appends an `empty` entry** in the same multi, with the fence 0 of the new epoch. A name that exists appends `close epoch` anyway, or its first join did. So the state in the object storage gets newer with each replica, and a Keeper that starts with an older copy of its data is found out, although it does not know the replica (`RECOVERY.md`, "If Keeper starts with an older copy of its data").
+   **In a table with recovery, a name that is new or gets another owner appends an `empty` entry** in the same multi, with the fence 0 of the new epoch. If the multi closes the epoch of the previous owner, `close epoch` is this entry. So the state in the object storage gets newer with each replica, and a Keeper that starts with an older copy of its data is found out, although it does not know the replica (`RECOVERY.md`, "If Keeper starts with an older copy of its data").
 2. Read `parts`, `detached`, `log`, `mutations`, `metadata`, `columns` and `epochs/<e>` in one multi-read. Keeper executes the reads of a multi-read under one lock, so they show one state.
 3. Read the records in batches and add the parts as unopened. Opening them runs in parallel, so a part that cannot be read does not stop the join.
 4. Apply the log to the head.
@@ -1553,7 +1553,7 @@ Required: all except `partition` and `minmax` (both absent without a partition k
 | `mutation` | `UPDATE`, `DELETE`, `MATERIALIZE` and similar | `mutation` |
 | `forget mutation` | `KILL MUTATION`, the cleaner | `forget mutation` |
 | `close epoch` | the cleaner, a join, a clean shutdown | `closed` |
-| `empty` | the cleaner, and the first join of a name in a table with recovery (section 8) | none |
+| `empty` | the cleaner, and a join of a new name or a new owner in a table with recovery (section 8) | none |
 
 **Details of entries**
 

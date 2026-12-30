@@ -4492,13 +4492,26 @@ TEST_F(SharedMergeTreeRecoverableKeeperTest, FirstJoinIsInTheLog)
     EXPECT_EQ(joined_entry.epoch, owner.epoch);
     EXPECT_EQ(joined_entry.replica, "r1");
 
-    /// After a restart only the end of the previous epoch is new.
-    zk->remove(table.activePath(owner.epoch));
-    const auto close = closeEntry(table.newEpoch(*zk));
+    /// The owner of the name stays the same, so nobody has to know about this one.
+    ASSERT_EQ(table.closeOwnEpoch(*zk, joined, closeEntry()), SharedMergeTreeKeeper::CloseResult::Closed);
     auto next = owner;
-    next.epoch = close.epoch;
-    table.join(*zk, next, record, JoinMode::Attach, &close, observe());
+    next.epoch = table.newEpoch(*zk);
+    const auto again = table.join(*zk, next, record, JoinMode::Attach);
     EXPECT_EQ(countEntries(), 3);
+
+    auto close = closeEntry(next.epoch);
+    close.closed = next.epoch;
+    ASSERT_EQ(table.closeOwnEpoch(*zk, again, close), SharedMergeTreeKeeper::CloseResult::Closed);
+    EXPECT_EQ(countEntries(), 4);
+
+    /// Another table takes over the name, and its epoch is closed already.
+    next.epoch = table.newEpoch(*zk);
+    next.table_uuid = String(32, 'f');
+    table.join(*zk, next, record, JoinMode::TakeOverInactive);
+    ASSERT_EQ(countEntries(), 5);
+    const auto taken = parseRecord<LogEntry>(zk->get(table.logPath(4)));
+    EXPECT_EQ(taken.type, "empty");
+    EXPECT_EQ(taken.epoch, next.epoch);
 }
 
 /// An insert from before a recovery that nobody knew to be confirmed.

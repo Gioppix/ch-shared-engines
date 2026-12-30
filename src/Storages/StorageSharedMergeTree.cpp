@@ -245,6 +245,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         SharedMergeTreeSession::Callbacks
         {
             .check_table = [this](const auto & table, auto check) { checkTable(table, check); },
+            .check_object_storage = [this](const auto & table) { checkObjectStorage(table); },
             .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
             .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
             .check_recovery = [this](auto & keeper, const auto & table, Int64 marker_czxid)

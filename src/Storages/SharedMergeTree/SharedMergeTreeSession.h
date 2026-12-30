@@ -95,6 +95,8 @@ public:
         String reason;
         /// The table was recovered in another Keeper. Then it can still be joined and read here.
         bool is_replaced = false;
+        /// The object storage has entries of the log that Keeper does not have.
+        bool is_keeper_behind = false;
         bool ends_by_itself = false;
     };
 
@@ -122,6 +124,8 @@ public:
     {
         /// Throws if the disk of this server does not fit the table, or its definition.
         std::function<void(const SharedMergeTreeKeeper::OpenResult &, StructureCheck)> check_table;
+        /// Only the part of it about the disk.
+        std::function<void(const SharedMergeTreeKeeper &)> check_object_storage;
         /// For a table with the feature `Format::recovery`.
         std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
         /// Even a CREATE with recovery off must look for a previous table that can be recovered.
