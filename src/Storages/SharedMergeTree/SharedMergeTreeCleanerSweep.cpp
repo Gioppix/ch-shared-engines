@@ -51,6 +51,8 @@ constexpr size_t objects_between_checks = 1000;
 constexpr size_t orphans_in_one_step = 100;
 /// After an error, a refused deletion, or while the deletion is held back.
 constexpr Int64 retry_seconds = 3600;
+/// The servers write the next mark after so much time.
+constexpr Int64 wait_for_mark_seconds = 30;
 /// The quiet period: an upload that was given up can arrive so many periods after the last write. A later one has to wait for a write.
 constexpr Int64 idle_periods = 7;
 
@@ -117,6 +119,15 @@ bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
     /// If something throws, the next try begins from the start, and not in the next round already.
     delaySweep(std::min(retry_seconds, getSweepPeriod()));
     auto sweep = std::exchange(current_sweep, {});
+    /// If the sweep was requested, it still is then.
+    auto wait_for_mark = [&]
+    {
+        delaySweep(wait_for_mark_seconds);
+        current_sweep = std::move(sweep);
+        return false;
+    };
+    if (isWaitingForMark())
+        return wait_for_mark();
     if (!findObstacle().empty())
     {
         is_sweep_requested_now = false;
@@ -125,6 +136,8 @@ bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
     if (!sweep)
     {
         sweep = beginSweep(joined);
+        if (isWaitingForMark())
+            return wait_for_mark();
         if (!sweep)
             return getSweepDelayMs() != UInt64{0};
     }
@@ -171,6 +184,15 @@ bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
     }
     if (!sweep->orphans.empty())
     {
+        /// The sweep can have begun some rounds ago, in another session.
+        if (!checkMarks(*joined))
+        {
+            rememberError(marks_obstacle->reason);
+            if (isWaitingForMark())
+                return wait_for_mark();
+            current_sweep = std::move(sweep);
+            return true;
+        }
         storage.recovery->compareBeforeSweep(*joined);
         const auto lease = takeLease(*joined);
         if (!lease)
@@ -243,13 +265,25 @@ std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSwee
         }
     }
 
+    /// Before the list, because the newest mark tells the age of the objects.
+    if (!checkMarks(*joined))
+    {
+        rememberError(marks_obstacle->reason);
+        is_sweep_requested_now &= isWaitingForMark();
+        return {};
+    }
+    /// Both times are by the clock of the object storage then. The one of Keeper can be wrong by days if it has started from a copy of its data on
+    /// another machine, and the objects of inserts that this copy lacks would look old at once.
+    Int64 max_modification_time = storage.getTimeOfNewestMark(*joined).value_or(now) - lifetime;
+    fiu_do_on(FailPoints::smt_orphans_have_no_lifetime, { max_modification_time = now; });
+
     auto sweep = std::make_shared<Sweep>();
     sweep->object_storage = storage.overlay_disk->getObjectStorage();
     while (auto underlying = sweep->object_storage->getUnderlying())
         sweep->object_storage = std::move(underlying);
     sweep->prefix = storage.getObjectPath("");
     sweep->started = now;
-    sweep->max_modification_time = now - lifetime;
+    sweep->max_modification_time = max_modification_time;
     for (const auto & part : storage.updater->getSnapshot().parts)
         sweep->live.insert(part.record->uid);
     is_sweep_requested_now = false;

@@ -158,6 +158,11 @@ private:
     bool keepLease(const Joined & current, HeldLease & held);
     /// Why no garbage with parts may go now, or nothing.
     std::string_view findObstacle() const;
+    /// Whether it is proven that Keeper has not started with an older copy of its data, see `SharedMergeTreeMarks`. Otherwise nothing is deleted
+    /// in this round. It costs a few requests in some minutes for all tables together, so only when there is something to delete.
+    bool checkMarks(const Joined & current);
+    /// The next mark will show it.
+    bool isWaitingForMark() const { return marks_obstacle && marks_obstacle->ends_by_itself; }
     void countDeletedObjects(UInt64 count);
     /// So that the last entry can go, too.
     void appendEmptyEntry(const Joined & current, Int64 newest_entry);
@@ -262,6 +267,8 @@ private:
     /// Of the round that runs just now, for `T/last_cleaning`. The first error is kept.
     bool had_lease = false;
     String round_error;
+    /// The answer of `checkMarks` in this round, if nothing may be deleted.
+    std::optional<SharedMergeTreeSession::RecoveryProblem> marks_obstacle;
 
     /// Only for `task`.
     SharedMergeTreeKeeper::Holding holding;
