@@ -648,8 +648,9 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Def
     {
         const auto path = table.logPath(recovery.position);
         String data;
+        String format;
         /// Entries are removed only after recovery was turned on, so somebody else was faster.
-        if (!keeper.tryGet(path, data))
+        if (!keeper.tryGet(path, data) || !keeper.tryGet(table.tablePath() + "/format", format))
             return;
         const auto entry = parseRecord<LogEntry>(data);
         if (entry.id != recovery.id)
@@ -659,7 +660,7 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Def
         TableState nothing;
         nothing.incarnation = table.getMarker().incarnation;
         /// Only a replica can add one, and nobody joins before recovery is on.
-        nothing.features = parseRecord<SharedMergeTree::Format>(keeper.get(table.tablePath() + "/format")).features;
+        nothing.features = parseRecord<SharedMergeTree::Format>(format).features;
         nothing.generation = recovery.generation;
         nothing.definition = definition.create_query;
         StateFold fold(std::move(nothing), definition.token_window);
