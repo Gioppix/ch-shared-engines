@@ -439,7 +439,15 @@ def test_deletion_is_switched_off():
         node.query("DROP TABLE d SYNC")
 
 
-def test_sweep_deletes_only_what_nobody_can_own():
+@pytest.fixture
+def orphans_have_no_lifetime():
+    """With marks of the recovery, the age of an object counts from the newest one, and then the objects of a test would be too young."""
+    node2.query("SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime")
+    yield
+    node2.query("SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime")
+
+
+def test_sweep_deletes_only_what_nobody_can_own(orphans_have_no_lifetime):
     """Sweeps run every second and do not wait for the objects to get old. One server hangs between the upload of a part and its
     commit until its epoch is closed, and another one is killed at the same point. In between, the bucket gets objects that look
     like the ones of the table."""
@@ -478,8 +486,6 @@ def test_sweep_deletes_only_what_nobody_can_own():
             "shared_merge_tree_sweep_period = 1, shared_merge_tree_orphaned_objects_lifetime = 0"
         )
     incarnation = node1.query(f"SELECT substring(name, 7) FROM system.zookeeper WHERE path = '{path}' AND name LIKE 'table-%'").strip()
-    # With marks of the recovery, the age of an object counts from the newest one, and then the objects would be too young.
-    node2.query("SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime")
     node2.query("INSERT INTO s VALUES (0)")
     live = list_objects()
     assert len(live) == 1
