@@ -448,6 +448,21 @@ void SharedMergeTreeRecovery::lookBeforeDeletion(const Joined & current)
     look(current);
 }
 
+void SharedMergeTreeRecovery::compareBeforeSweep(const Joined & current)
+{
+    if (!current.table->hasRecovery())
+        return;
+    std::optional<Compared> compared;
+    if (const auto problem = compare(*current.keeper, *current.table, current.epoch.marker_czxid, compared))
+    {
+        has_problem = true;
+        storage.session->schedule();
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The objects that seem to belong to nobody stay. {}", problem->reason);
+    }
+    if (!compared)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The recovery of the table is not on, so the objects that seem to belong to nobody stay");
+}
+
 bool SharedMergeTreeRecovery::lacksJoin(const Joined & current) const
 {
     const auto read = current.table->readRecoveryLog(*current.keeper, current.epoch.marker_czxid, max_bytes_in_delta);

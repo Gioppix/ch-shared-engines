@@ -11,7 +11,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # An insert is committed, and its reply is lost. Then Keeper starts with a copy of its data from before the insert, so the next session says
 # that the insert has failed. But another replica has read the entry before, and its delta arrives in the object storage after that. A
-# recovery takes the part from the delta, so its objects must still be there.
+# recovery takes the part from the delta, so its objects must still be there. Neither the insert nor a sweep may delete them.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 root="/clickhouse/shared_merge_tree"
@@ -25,7 +25,7 @@ function sql()
 function disable_failpoints()
 {
     for name in smt_commit_write_zk_fail_after_op smt_keep_unknown_outcome smt_insert_pause_before_resolve smt_insert_pause_before_send \
-        smt_updater_pause smt_session_pause; do
+        smt_updater_pause smt_session_pause smt_orphans_have_no_lifetime; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -33,7 +33,7 @@ trap disable_failpoints EXIT
 
 function wait_for()
 {
-    local end=$((SECONDS + 60))
+    local end=$((SECONDS + 120))
     while ((SECONDS < end)); do
         [[ $(sql "$1") == 1 ]] && return
         sleep 0.1
@@ -129,6 +129,14 @@ for t in given_up refused; do
 
     # Now the delta of the other server arrives.
     sql "INSERT INTO FUNCTION s3('${url}recovery/$incarnation/$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT base64Decode('$content')"
+    if [[ $t == given_up ]]; then
+        # For this Keeper, the objects of the part belong to nobody. The other replica has compared the log before the delta was there. In the
+        # second case, its own insert is another entry with the same number, so it stops anyway.
+        sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
+        sql "SYSTEM START CLEANUP ${t}_2"
+        wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '${t}_2'"
+        sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
+    fi
     keeper "rmr '$path/$t' 1000"
     sql "DETACH TABLE ${t}_2"
     sql "ATTACH TABLE ${t}_2"
