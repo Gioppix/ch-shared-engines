@@ -29,6 +29,7 @@ public:
     ~SharedMergeTreeSink() override;
 
     String getName() const override { return "SharedMergeTreeSink"; }
+    void setHasDependentMaterializedViews(bool has_dependent_views) override;
 
 private:
     struct NewPart
@@ -106,6 +107,8 @@ private:
     const ContextPtr context;
     /// Of the table. An insert can switch it off as well.
     const bool deduplicate;
+    /// Not only when the next block comes: that can take long in a stream, and a view of this block can read the table.
+    bool commits_each_block;
     /// Gets the session before each request. One for all parts, so that a seed gives the same faults again.
     const std::shared_ptr<ZooKeeperWithFaultInjection> fault_injection;
     /// Evaluated on the thread of the query, and thrown when the sink starts.

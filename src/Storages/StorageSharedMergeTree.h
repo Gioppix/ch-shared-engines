@@ -486,6 +486,10 @@ private:
     PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
     /// Compares the object of a tiny part or projection with its archive in the memory of this server. Does nothing for others.
     void checkArchiveInMemory(const IMergeTreeDataPart & part) const;
+    CheckResult checkPart(const DataPartPtr & part) const;
+    /// Throws if a failed check says nothing about the part, because other replicas do not keep its objects for this one any more.
+    /// Otherwise it returns the explanation for a missing object. Asks for the present exception.
+    std::exception_ptr explainFailedCheck(const IMergeTreeDataPart & part) const;
     SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
     /// As the join does it later. Before that, because this server reads the uncertain inserts with its own definition of the table, and the
     /// first state of the new table, which contains their partitions, is written only once. Throws if the definition is the one of another table.

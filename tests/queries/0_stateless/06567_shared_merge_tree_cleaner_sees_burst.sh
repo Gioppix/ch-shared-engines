@@ -66,7 +66,7 @@ sql "WITH
             WHERE event_time >= toDateTime($start) AND type = 'Request' AND op_num = 'Create' AND path = '$path/log/log-') AS many_entries,
         (SELECT min(event_time) FROM system.zookeeper_log WHERE event_time > many_entries AND type = 'Request' AND op_num = 'Remove'
             AND startsWith(path, '$path/log/log-')) AS removed
-    SELECT 'soon:', arrayMax(arrayDifference(arraySort(arrayConcat(
+    SELECT 'soon:', removed > many_entries AND many_entries >= toDateTime($start) AND arrayMax(arrayDifference(arraySort(arrayConcat(
         [toUnixTimestamp64Milli(assumeNotNull(many_entries))], groupArray(toUnixTimestamp64Milli(event_time)), [toUnixTimestamp64Milli(assumeNotNull(removed))])))) <= 10000
     FROM system.zookeeper_log WHERE event_time BETWEEN many_entries AND removed AND type = 'Request' AND op_num = 'Exists' AND path = '$path/retired' FORMAT TSV"
 
