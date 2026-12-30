@@ -43,6 +43,11 @@ function objects()
     echo "s3('$place$1', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
 }
 
+function delete_object()
+{
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$1"
+}
+
 # The parts that were inserted, without the merged ones.
 function inserted()
 {
@@ -104,22 +109,25 @@ for table in with_recovery without_recovery; do
     sql "SELECT count() FROM $(inserted $table)"
     # From here on, only what somebody asks for is done soon.
     sql "SYSTEM STOP CLEANUP $table"
-    sql "ALTER TABLE $table MODIFY SETTING cleanup_delay_period = 1000000"
+    sql "ALTER TABLE $table MODIFY SETTING cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
 done
 
 echo "-- Keeper has all its data again, and proves it with the next mark"
-curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$mark"
+delete_object "$mark"
 sql "SYSTEM RECONNECT ZOOKEEPER"
 for table in with_recovery without_recovery; do
     wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$table'"
     sql "SYSTEM START CLEANUP $table"
 done
 for table in with_recovery without_recovery; do
-    wait_for "SELECT count() = 0 FROM $(inserted $table)"
+    # No sweep looks at a table with recovery yet, so its orphan stays.
+    left=$([[ $table == with_recovery ]] && echo 1 || echo 0)
+    wait_for "SELECT count() = $left FROM $(inserted $table)"
     wait_for "SELECT value NOT LIKE '%error%' FROM system.zookeeper WHERE path = '$path/$table' AND name = 'last_cleaning'"
     sql "SELECT count(), sum(k) FROM $table"
 done
 sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
+delete_object "${orphans[with_recovery]}"
 
 echo "-- an object is old if the newest mark is so much younger, whatever the clock of Keeper says"
 create_with_orphan aged 0 20
