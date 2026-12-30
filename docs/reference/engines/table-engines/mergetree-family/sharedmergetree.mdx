@@ -29,7 +29,7 @@ SETTINGS storage_policy = 's3';
 ```
 
 - The arguments are the path in ClickHouse Keeper and the name of the replica, as for [`ReplicatedMergeTree`](/reference/engines/table-engines/mergetree-family/replication). Without them, the defaults of the server are used.
-- The table needs a disk that is backed by object storage. All replicas have to use the same bucket and prefix.
+- The table needs a disk that is backed by object storage. All replicas have to use the same bucket and prefix. Never let servers with a copy of this ClickHouse Keeper write there, for example in a test environment. They would delete objects that these tables still need.
 - The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
 - The database has to be `Atomic` or `Replicated`.
 - If the rows cannot be loaded again, create the table with `shared_merge_tree_recovery_period_seconds = 30`. Only such a table can be recovered if ClickHouse Keeper loses its data, and this cannot be turned on later. See [Recover tables after ClickHouse Keeper has lost its data](#recover-tables).

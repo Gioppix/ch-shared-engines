@@ -10,6 +10,7 @@ For the person who operates servers with `SharedMergeTree` tables. Each part say
 - **Never change nodes in ClickHouse Keeper by hand.** For a replica that is gone there is `SYSTEM DROP REPLICA`.
 - **Never restore ClickHouse Keeper from a snapshot while servers with these tables run**, see "Keeper has lost data".
 - **Never start a copy of a server beside the original**, for example from a snapshot of its disk or of the whole virtual machine. The copy has the identity of the original.
+- **Never let a second ClickHouse Keeper with a copy of the data work on the same bucket**, for example in a test environment that was made from snapshots of Keeper and of the servers. Its servers take the objects for their own. They merge, clean up and drop tables by what the copy says, and so they **delete objects that the original tables still need**. That happens without any `DROP`, and the original notices it only when a query fails. For a test environment, use `BACKUP` and `RESTORE` with a bucket of its own. If such a copy has to be started nevertheless, give it a key that can only read the original bucket, and set `skip_access_check` to `1` for this disk in its config. Otherwise its server does not start, because it writes a test object first.
 - **Never change `shared_merge_tree_root_path`** while there are tables.
 - **No `SYSTEM RESTART REPLICA` in a `Replicated` database** while somebody changes its tables. Restart the server instead.
 
