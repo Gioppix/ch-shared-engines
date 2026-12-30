@@ -100,6 +100,10 @@ for table in with_recovery without_recovery; do
     create_with_orphan $table $([[ $table == with_recovery ]] && echo 1 || echo 0) 86400
     sql "SYSTEM STOP CLEANUP $table"
     merge_two_parts $table 3
+    # The cleaner never removes the newest entry of the log. If it belonged to the merge, a round would only append another entry after it.
+    sql "INSERT INTO $table VALUES (5)"
+    # A replica reports only every 10 to 20 seconds which entries it has applied. Before that, a round finds nothing that could go.
+    wait_for "SELECT countIf(state = 'ready') = 3 FROM system.shared_merge_tree_garbage WHERE database = currentDatabase() AND table = '$table'"
     sql "SELECT count() FROM $(inserted $table)"
 done
 
@@ -131,8 +135,8 @@ for table in with_recovery without_recovery; do
     sql "SYSTEM START CLEANUP $table"
 done
 for table in with_recovery without_recovery; do
-    # No sweep looks at a table with recovery yet, so its orphan stays.
-    left=$([[ $table == with_recovery ]] && echo 1 || echo 0)
+    # The part of the last insert. No sweep looks at a table with recovery yet, so its orphan stays as well.
+    left=$([[ $table == with_recovery ]] && echo 2 || echo 1)
     wait_for "SELECT count() = $left FROM $(inserted $table)"
     wait_for "SELECT value NOT LIKE '%error%' FROM system.zookeeper WHERE path = '$path/$table' AND name = 'last_cleaning'"
     sql "SELECT count(), sum(k) FROM $table"
