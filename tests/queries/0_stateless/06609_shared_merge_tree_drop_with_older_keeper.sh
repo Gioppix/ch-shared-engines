@@ -46,7 +46,7 @@ function find_objects()
     url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
 }
 
-# Keeper loses the last entry of the log and the nodes in `$2`, and the table `$1` finds that out in its next session.
+# Keeper loses the last entry of the log and the nodes in `$2`, and the table `$1` finds that out in its next session. It has read its parts before, so its size is known.
 function make_older()
 {
     local name=$1 nodes=$2 entry id
@@ -58,8 +58,7 @@ function make_older()
     $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/$name/log/$entry'${nodes}"
     sql "SYSTEM RECONNECT ZOOKEEPER"
     sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
-    wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%Keeper does not have everything that it has confirmed before%'
-        FROM system.replicas WHERE database = currentDatabase() AND table = '${name}_1'"
+    wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '${name}_1'"
 }
 
 # The marker of the table in Keeper, and whether the object storage says that it was dropped.

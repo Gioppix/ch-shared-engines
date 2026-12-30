@@ -267,6 +267,18 @@ std::optional<String> SharedMergeTreeRecovery::writeEndOfDroppedTable(
     using LogOf = SharedMergeTreeKeeper::LogOf;
     const auto & incarnation = table.getMarker().incarnation;
     const auto log = getLogger("SharedMergeTreeRecovery");
+    auto decide = [&](const IncarnationEnd & end) -> std::optional<String>
+    {
+        if (!end.successor)
+            return {};
+        LOG_WARNING(log, "The dropped table {} was recovered as {}, so its nodes at {} and its objects stay",
+            incarnation, *end.successor, table.tablePath());
+        return "was recovered in another place";
+    };
+    /// Then the deltas can be deleted already, and nobody would delete another one.
+    if (const auto end = objects.tryRead<IncarnationEnd>(incarnation_end_name))
+        return decide(*end);
+
     /// Others can still have the table, although Keeper does not know them.
     auto keep = [&](const String & evidence)
     {
@@ -315,13 +327,8 @@ std::optional<String> SharedMergeTreeRecovery::writeEndOfDroppedTable(
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the end of the dropped table {} is written", incarnation);
     });
 
-    const auto end = objects.writeOnce(
-        incarnation_end_name, IncarnationEnd{.decision = "dropped", .root_id = table.getMarker().root_id, .successor = {}, .extensions = {}});
-    if (!end.successor)
-        return {};
-    LOG_WARNING(log, "The dropped table {} was recovered as {}, so its nodes at {} and its objects stay",
-        incarnation, *end.successor, table.tablePath());
-    return "was recovered in another place";
+    return decide(objects.writeOnce(
+        incarnation_end_name, IncarnationEnd{.decision = "dropped", .root_id = table.getMarker().root_id, .successor = {}, .extensions = {}}));
 }
 
 void SharedMergeTreeRecovery::throwReplaced()
