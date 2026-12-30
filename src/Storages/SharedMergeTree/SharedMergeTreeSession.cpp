@@ -562,7 +562,18 @@ void SharedMergeTreeSession::createOrJoin(
         {
             const auto pause_ms = join(keeper, std::move(opened), mode, observation);
             if (!pause_ms)
+            {
+                /// If Keeper starts with a copy from before this join, only the object storage can show that. So the statement does not succeed
+                /// before it can, and before Keeper has answered once more in the session of the join. In another session, the table is
+                /// compared again.
+                callbacks.wait_for_recovery([&]
+                {
+                    check_cancelled();
+                    if (keeper->expired())
+                        throw Coordination::Exception(Error::ZSESSIONEXPIRED);
+                });
                 return;
+            }
             sleepForMilliseconds(std::min<UInt64>(1000, *pause_ms));
         }
         catch (const Coordination::Exception & e)

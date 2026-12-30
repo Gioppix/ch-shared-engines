@@ -30,7 +30,7 @@ function wait_for()
     echo "timeout: $1"
 }
 
-# With such a long period, no delta is written by itself.
+# With such a long period, no delta is written by itself. Only the `CREATE` of a second replica writes one.
 function create()
 {
     sql "CREATE TABLE $1_$2 (k UInt64) ENGINE = SharedMergeTree('$root/$1', '$2') ORDER BY k
@@ -100,7 +100,7 @@ sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE '
 # A delta that this Keeper does not know. Others can have the table then, so there is no end.
 delta=$(sql "SELECT _file FROM s3('$prefix/recovery/$incarnation/delta-*', 'clickhouse', 'clickhouse', 'One')")
 position=$(sql "SELECT extract(value, 'position: ([0-9]+)') FROM system.zookeeper WHERE path = '$root/b' AND name = 'recovery'")
-newer="recovery/$incarnation/${delta%-*}-$(printf '%010d' "$position")"
+newer="recovery/$incarnation/${delta%-*}-$(printf '%020d' "$position")"
 sql "INSERT INTO FUNCTION s3('$prefix/$newer', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
     SELECT x FROM s3('$prefix/recovery/$incarnation/$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')"
 create b 2 | grep -oE "is newer in the object storage than in Keeper|\([A-Z_]{4,}\)" | sort -u

@@ -132,6 +132,8 @@ public:
         std::function<SharedMergeTreeRecoveryObjects(const String & table_path)> get_recovery_index;
         /// In each new session, before anything is committed in it.
         std::function<std::optional<RecoveryProblem>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &, Int64 marker_czxid)> check_recovery;
+        /// After `CREATE` has joined. Returns when the object storage has the entry of the join, and Keeper knows that.
+        std::function<void(const std::function<void()> & check_cancelled)> wait_for_recovery;
         /// After the last replica has left a table, and before its nodes are removed. Returns why they have to stay, if that is so.
         std::function<std::optional<String>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper::OpenResult &, const std::function<void()> & check_cancelled)>
             finish_recovery;

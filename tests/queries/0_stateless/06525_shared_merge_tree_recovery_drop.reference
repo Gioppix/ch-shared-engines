@@ -1,7 +1,7 @@
 -- the last replica writes the entries of the log
 1
-0 0
-1 1
+1 0
+2 1
 to: the last entry before the drop
 decision: dropped
 0

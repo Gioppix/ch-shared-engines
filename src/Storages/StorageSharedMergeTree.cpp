@@ -252,6 +252,13 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             {
                 return recovery->check(keeper, table, marker_czxid);
             },
+            .wait_for_recovery = [this](const auto & check_cancelled)
+            {
+                /// The entry 0 is the creation and the entry 1 the first join. Then the table has neither rows nor another replica yet, and
+                /// nothing is lost with them.
+                if (const auto position = updater->getPosition(); position > 1)
+                    recovery->waitForEntry(position, check_cancelled);
+            },
             .finish_recovery = [this](auto & keeper, const auto & opened, const auto & check_cancelled)
             {
                 return recovery->finishDroppedTable(keeper, *opened.table, opened.marker_czxid, check_cancelled);
@@ -754,6 +761,9 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
         /// Now it can join like a replica that has only lost its name. The table can also be gone again already.
         result = session->restore(check_cancelled);
     }
+
+    /// Like `CREATE`, see `SharedMergeTreeSession::createOrJoin`.
+    recovery->waitForEntry(updater->getPosition(), check_cancelled);
 
     /// After a restart, nothing but the definition tells whether this is the table that the replica had before. The operator can see it here.
     if (const auto & table = result.table)

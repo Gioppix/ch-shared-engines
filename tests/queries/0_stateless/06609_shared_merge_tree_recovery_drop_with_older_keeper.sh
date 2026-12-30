@@ -31,11 +31,10 @@ function wait_for()
     echo "timeout: $1"
 }
 
-# With such a period, the object storage gets each entry of the log soon.
 function create()
 {
     sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$2', '$1') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = $3"
 }
 
 function find_objects()
@@ -75,11 +74,12 @@ function show_end()
 }
 
 echo "-- a second replica has joined, and Keeper does not know it"
-create joined_1 joined
+# With such a long period, the object storage has the join only because the statement has waited for it.
+create joined_1 joined 10000
 sql "INSERT INTO joined_1 SELECT number FROM numbers(4)"
 find_objects joined
 remember_position joined
-create joined_2 joined
+create joined_2 joined 10000
 epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/joined/members' AND name = 'joined_2'")
 [[ $epoch =~ ^[0-9a-f]{32}$ ]] || exit 1
 make_older joined "; rm '$path/joined/members/joined_2'; rmr '$path/joined/epochs/$epoch'"
@@ -92,7 +92,7 @@ sql "SYSTEM RESTORE REPLICA joined_2 FORCE"
 sql "SELECT count(), sum(k) FROM joined_2 SETTINGS enable_filesystem_cache = 0"
 
 echo "-- Keeper does not know the last insert"
-create insert_1 insert
+create insert_1 insert 1
 sql "INSERT INTO insert_1 VALUES (1)"
 find_objects insert
 remember_position insert
