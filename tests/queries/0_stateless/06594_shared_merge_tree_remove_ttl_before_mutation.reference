@@ -1,0 +1,8 @@
+-- MATERIALIZE TTL, and a later mutation does not wait for ever
+5	15
+-- MATERIALIZE TTL alone changes nothing then, and the part can be backed up, detached and attached
+5	10
+0
+5	10
+-- the same TTL again: the bounds from before the UPDATE do not count
+5	10

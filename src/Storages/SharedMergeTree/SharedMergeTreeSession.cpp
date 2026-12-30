@@ -1857,7 +1857,8 @@ bool SharedMergeTreeSession::isOnlyLocal(bool on_all_replicas) const
         /// Nobody has joined the table yet that a recovery makes, and `leave` changes nothing. But by the time when another server of a `Replicated`
         /// database drops it too, the recovery can be finished.
         /// Not covered, as for a missing table: a `SYSTEM RESTORE REPLICA` of the same table on this server that ends between this check and the
-        /// shutdown. Then this can be the only replica, and the table is dropped without a check of its size.
+        /// shutdown. Then this can be the only replica, and the table is dropped without a check of its size. The same holds for `TRUNCATE`, which
+        /// waits until the replica has joined.
         case OpenState::Recovery:
             return !on_all_replicas;
         case OpenState::Damaged:
