@@ -478,6 +478,8 @@ def test_sweep_deletes_only_what_nobody_can_own():
             "shared_merge_tree_sweep_period = 1, shared_merge_tree_orphaned_objects_lifetime = 0"
         )
     incarnation = node1.query(f"SELECT substring(name, 7) FROM system.zookeeper WHERE path = '{path}' AND name LIKE 'table-%'").strip()
+    # With marks of the recovery, the age of an object counts from the newest one, and then the objects would be too young.
+    node2.query("SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime")
     node2.query("INSERT INTO s VALUES (0)")
     live = list_objects()
     assert len(live) == 1

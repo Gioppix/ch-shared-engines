@@ -55,6 +55,8 @@ constexpr Int64 retry_seconds = 3600;
 constexpr Int64 wait_for_mark_seconds = 30;
 /// The quiet period: an upload that was given up can arrive so many periods after the last write. A later one has to wait for a write.
 constexpr Int64 idle_periods = 7;
+/// The age of an object counts from the newest mark, which is some seconds old itself. So an object looks younger than it is.
+constexpr Int64 max_age_of_mark_seconds = 4 * wait_for_mark_seconds;
 
 }
 
@@ -255,7 +257,7 @@ std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSwee
         if (*times.swept + period > now)
             wait = *times.swept + period - now;
         /// An object that arrived at the end of the quiet period has to become old before the last sweep.
-        else if (*times.swept > times.last_change + idle_periods * period + lifetime)
+        else if (*times.swept > times.last_change + idle_periods * period + lifetime + max_age_of_mark_seconds)
             wait = period;
         if (wait)
         {
