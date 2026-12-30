@@ -183,7 +183,7 @@ def test_each_shard_executes_an_update_once():
     node2.query("SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position")
     node1.query(update, settings=settings)
     wait_for(node2, "SELECT v FROM updates.t", "5\n")
-    node2.query("DETACH DATABASE updates")
+    node2.query("DETACH DATABASE updates SYNC")
     node2.query("SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position")
     node2.query("ATTACH DATABASE updates")
     check(5)
@@ -313,7 +313,7 @@ def test_shards_with_one_table():
     for shard, node in enumerate(nodes, start=1):
         node.query(f"CREATE DATABASE one_table ENGINE = Replicated('/clickhouse/databases/one_table', 's{shard}', '{{replica}}')")
     sync_database(node2, "one_table")
-    node2.query("DETACH DATABASE one_table")
+    node2.query("DETACH DATABASE one_table SYNC")
     node1.query(
         "CREATE TABLE one_table.t (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{one}', '{replica}') PARTITION BY k ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
@@ -374,7 +374,7 @@ def test_replica_repeats_statements_that_are_older_than_the_table(name):
     for shard, node in enumerate((node1, node2), start=1):
         node.query(f"CREATE DATABASE {name} {database.replace('{shard}', f's{shard}')}")
     sync_database(node2, name)
-    node2.query(f"DETACH DATABASE {name}")
+    node2.query(f"DETACH DATABASE {name} SYNC")
 
     statements = {
         "truncated": f"TRUNCATE TABLE {name}.truncated",

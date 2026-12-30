@@ -62,7 +62,7 @@ function get_digest()
 
 for i in 1 2; do sql "CREATE DATABASE ${CLICKHOUSE_DATABASE}_shard$i ENGINE = Replicated('$db_path', 's$i', 'r1')"; done
 # A table has the same UUID in each shard, so one server cannot have both. It is enough that the other shard is registered.
-sql "DETACH DATABASE $other_db"
+sql "DETACH DATABASE $other_db SYNC"
 
 for recovery in 0 10000; do
     echo "-- recovery period $recovery"
@@ -136,7 +136,8 @@ for recovery in 0 10000; do
     sql "SELECT 'waits', count() FROM system.processes WHERE query_id = '$query_id'"
     # The digest is the checksum of the definitions. With a wrong one, the database would take this replica for a lost one.
     digest=$(get_digest)
-    sql "DETACH DATABASE $db"
+    # `SYNC` waits until the `ALTER` has released the table. Otherwise the statement can be refused.
+    sql "DETACH DATABASE $db SYNC"
     wait
     sql "ATTACH DATABASE $db"
     wait_for "SELECT count() FROM system.zookeeper WHERE path = '$db_path/replicas/s1|r1' AND name = 'active'"

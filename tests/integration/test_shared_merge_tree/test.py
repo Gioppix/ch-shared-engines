@@ -671,7 +671,7 @@ def test_partition_commands_of_a_view():
     node1.query("ALTER TABLE views.v ATTACH PARTITION 4 FROM default.other, ATTACH PARTITION 5 FROM default.other")
     node2.query("SYSTEM SYNC DATABASE REPLICA views")
     assert node1.query(content) == "4\t[4]\n5\t[5]\n"
-    node2.query("DETACH DATABASE views")
+    node2.query("DETACH DATABASE views SYNC")
     node1.query("ALTER TABLE views.v MOVE PARTITION 4 TO TABLE default.other", settings={"distributed_ddl_output_mode": "none_only_active"})
     node1.query("INSERT INTO views.source VALUES (4, 100)")
     node2.query("ATTACH DATABASE views")
