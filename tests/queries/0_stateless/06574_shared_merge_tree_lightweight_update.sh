@@ -38,6 +38,22 @@ function count_patches()
     sql "SELECT 'patches', count() FROM system.parts WHERE database = currentDatabase() AND table = 'r2' AND active AND partition_id LIKE 'patch-%-$1'"
 }
 
+# For a table in another database. A dropped table with rows would leave objects behind until the cleaner of the server gets to them.
+quick_settings="storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, max_bytes_to_merge_at_max_space_in_pool = 1,
+    cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0, shared_merge_tree_dropped_parts_lifetime = 0"
+
+function remove_rows()
+{
+    local log end=$((SECONDS + 120))
+    log="$(sql "SELECT zookeeper_path FROM system.replicas WHERE database = '$1' AND table = 't'")/log"
+    sql "ALTER TABLE $1.t DROP PARTITION ALL"
+    while ((SECONDS < end)); do
+        [[ $(sql "SELECT countIf(value LIKE '%remove: %') = 0 FROM system.zookeeper WHERE path = '$log'") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: the objects of $1.t are still there"
+}
+
 # Of the table `r2` or a part of it. The arguments are the name of the backup and the partition.
 function backup()
 {
@@ -156,7 +172,7 @@ db="${CLICKHOUSE_DATABASE}_one_shard"
 db_path="/test/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/one_shard"
 ddl="--distributed_ddl_output_mode none"
 sql "CREATE DATABASE $db ENGINE = Replicated('$db_path', 's1', 'r1')"
-$CLICKHOUSE_CLIENT $ddl -q "CREATE TABLE $db.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS $settings"
+$CLICKHOUSE_CLIENT $ddl -q "CREATE TABLE $db.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS $quick_settings"
 sql "INSERT INTO $db.t VALUES (1, 1)"
 marker="SELECT value FROM system.zookeeper WHERE name LIKE 'table-%'
     AND path = (SELECT zookeeper_path FROM system.replicas WHERE database = '$db' AND table = 't')"
@@ -166,6 +182,7 @@ sql "UPDATE $db.t SET v = 2 WHERE 1"
 sql "SELECT v FROM $db.t"
 after=$(sql "$marker")
 [[ $after == "$before" ]] || echo "another marker: $after"
+remove_rows "$db"
 sql "DROP DATABASE $db SYNC"
 
 echo "-- with several shards it is refused"
@@ -173,10 +190,11 @@ db="${CLICKHOUSE_DATABASE}_two_shards"
 for i in 1 2; do sql "CREATE DATABASE ${db}_$i ENGINE = Replicated('/test/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/two_shards', 's$i', 'r1')"; done
 # One server cannot have the table of both shards.
 sql "DETACH DATABASE ${db}_2"
-$CLICKHOUSE_CLIENT $ddl --distributed_ddl_task_timeout 0 -q "CREATE TABLE ${db}_1.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS $settings"
+$CLICKHOUSE_CLIENT $ddl --distributed_ddl_task_timeout 0 -q "CREATE TABLE ${db}_1.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k SETTINGS $quick_settings"
 sql "INSERT INTO ${db}_1.t VALUES (1, 1)"
 sql "UPDATE ${db}_1.t SET v = 2 WHERE 1" 2>&1 | grep -o -m1 "lightweight updates in a Replicated database"
 sql "SELECT v FROM ${db}_1.t"
+remove_rows "${db}_1"
 sql "DROP DATABASE ${db}_1 SYNC"
 sql "ATTACH DATABASE ${db}_2"
 sql "DROP DATABASE ${db}_2 SYNC"
