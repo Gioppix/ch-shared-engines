@@ -114,7 +114,7 @@ sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
 sql "CREATE TABLE waker (k UInt64) ENGINE = SharedMergeTree('$path/somewhere', '2') ORDER BY k SETTINGS storage_policy = 's3_cache'"
 sql "DROP TABLE waker SYNC"
 wait_for "SELECT last_error LIKE '%Keeper has started with an older copy of its data%' FROM system.shared_merge_tree_dropped WHERE incarnation = '$gone'"
-sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$gone/after-drop")) FROM $(objects "*/$gone/*/*/*")"
+sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$gone/after-d*")) FROM $(objects "*/$gone/*/*/*")"
 
 echo "-- Keeper has all its data again"
 curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$mark"

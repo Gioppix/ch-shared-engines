@@ -33,6 +33,16 @@ function wait_for()
     echo "timeout: $1"
 }
 
+# After `SYSTEM RECONNECT ZOOKEEPER`, the table can still have the old session for a moment. A round that is requested then only comes after the period.
+function wait_for_session()
+{
+    wait_for "SELECT count() FROM system.zookeeper WHERE name = 'active' AND path IN (
+            SELECT concat('$path/$1/epochs/', name) FROM system.zookeeper WHERE path = '$path/$1/epochs')
+        AND ephemeralOwner = (SELECT client_id FROM system.zookeeper_connection WHERE name = 'default')"
+    # The server uses this session now.
+    wait_for "SYSTEM SYNC REPLICA $1; SELECT 1"
+}
+
 function get_incarnation()
 {
     sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$1' AND name LIKE 'table-%'"
@@ -103,7 +113,7 @@ sql "INSERT INTO FUNCTION s3('$mark', 'clickhouse', 'clickhouse', 'RawBLOB', 'x 
 sql "SYSTEM RECONNECT ZOOKEEPER"
 sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
 for table in with_recovery without_recovery; do
-    wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$table'"
+    wait_for_session "$table"
     sql "SYSTEM START CLEANUP $table"
     # It is written at the end of a round, after the sweep.
     wait_for "SELECT value LIKE '%Keeper has started with an older copy of its data%' FROM system.zookeeper WHERE path = '$path/$table' AND name = 'last_cleaning'"
@@ -117,7 +127,7 @@ echo "-- Keeper has all its data again, and proves it with the next mark"
 delete_object "$mark"
 sql "SYSTEM RECONNECT ZOOKEEPER"
 for table in with_recovery without_recovery; do
-    wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '$table'"
+    wait_for_session "$table"
     sql "SYSTEM START CLEANUP $table"
 done
 for table in with_recovery without_recovery; do
