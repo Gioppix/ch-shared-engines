@@ -249,7 +249,8 @@ sql "ATTACH TABLE u_1"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
 sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
 sql "SYSTEM START CLEANUP u_1"
-for _ in {1..300}; do
+# The sweep can wait for the next mark first, which comes every 30 seconds.
+for _ in {1..1200}; do
     [[ $(count_data_objects u) -lt $before ]] && break
     sleep 0.1
 done
