@@ -27,8 +27,9 @@ sql "CREATE MATERIALIZED VIEW blocks_to_counts TO counts AS
     SELECT b.k AS k, count() AS rows FROM blocks AS b INNER JOIN source AS s ON s.g = b.g GROUP BY b.k"
 trap 'sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"' EXIT
 sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
+# With one thread the view would always run after the commit.
 sql "INSERT INTO source SELECT 1, 0 SETTINGS wait_for_part_commit_in_dependent_materialized_views = 1,
-    max_insert_delayed_streams_for_parallel_write = 100, max_threads = 4" &
+    max_insert_delayed_streams_for_parallel_write = 100, parallel_view_processing = 1, max_threads = 4" &
 sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
 # A view that does not wait for the commit finds nothing in this time.
 sleep 1
@@ -44,12 +45,13 @@ mkfifo "$fifo"
 sql "INSERT INTO stream FORMAT JSONEachRow" --max_insert_delayed_streams_for_parallel_write 100 --input_format_connection_handling 1 \
     --input_format_max_block_wait_ms 200 --min_insert_block_size_bytes 0 --min_insert_block_size_rows 0 < "$fifo" &
 exec {stream_fd}>"$fifo"
-# More than the buffer of a pipe, so the client has begun to read when this ends.
-$CLICKHOUSE_LOCAL -q "SELECT number AS k, repeat('x', 1000) AS s FROM numbers(100) FORMAT JSONEachRow" >&"$stream_fd"
+# More than the buffer of a pipe, so the client has begun to read when this ends. Without the last newline: the client would take it for the
+# beginning of the next row, and wait for the rest before it sends the block.
+$CLICKHOUSE_LOCAL -q "SELECT number AS k, repeat('x', 1000) AS s FROM numbers(100) FORMAT JSONEachRow" | head -c -1 >&"$stream_fd"
 end=$((SECONDS + 60))
 while [[ $(sql "SELECT count() FROM stream") != 100 ]] && ((SECONDS < end)); do sleep 0.1; done
 sql "SELECT count() FROM stream"
-echo '{"k": 100, "s": ""}' >&"$stream_fd"
+printf '\n{"k": 100, "s": ""}\n' >&"$stream_fd"
 exec {stream_fd}>&-
 wait
 rm -f "$fifo"
