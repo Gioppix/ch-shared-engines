@@ -309,8 +309,7 @@ StorageMergeTreeIndex::StorageMergeTreeIndex(
     const StorageMetadataPtr & source_metadata_snapshot_,
     const ColumnsDescription & columns,
     bool with_marks_,
-    bool with_minmax_,
-    ContextPtr context)
+    bool with_minmax_)
     : StorageWithCommonVirtualColumns(table_id_)
     , source_table(source_table_)
     , with_marks(with_marks_)
@@ -320,9 +319,6 @@ StorageMergeTreeIndex::StorageMergeTreeIndex(
     const auto * merge_tree = castStorage<MergeTreeData>(source_table, DeferredTable::Load).get();
     if (!merge_tree)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Storage MergeTreeIndex expected MergeTree table, got: {}", source_table->getName());
-
-    data_parts = merge_tree->getDataPartsVectorForIntrospection({MergeTreeData::DataPartKind::Regular}, context);
-    std::erase_if(data_parts, [](const MergeTreeData::DataPartPtr & part) { return part->isEmpty(); });
 
     key_sample_block = std::make_shared<const Block>(source_metadata_snapshot->getPrimaryKey().sample_block);
 
@@ -360,6 +356,7 @@ public:
         const StorageSnapshotPtr & storage_snapshot_,
         const ContextPtr & context_,
         SharedHeader sample_block,
+        MergeTreeData::DataPartsVector data_parts_,
         std::shared_ptr<StorageMergeTreeIndex> storage_)
         : SourceStepWithFilter(
             std::move(sample_block),
@@ -367,6 +364,7 @@ public:
             query_info_,
             storage_snapshot_,
             context_)
+        , data_parts(std::move(data_parts_))
         , storage(std::move(storage_))
         , log(&Poco::Logger::get("StorageMergeTreeIndex"))
     {
@@ -375,6 +373,7 @@ public:
     void applyFilters(ActionDAGNodes added_filter_nodes) override;
 
 private:
+    MergeTreeData::DataPartsVector data_parts;
     std::shared_ptr<StorageMergeTreeIndex> storage;
     Poco::Logger * log;
     ExpressionActionsPtr virtual_columns_filter;
@@ -476,20 +475,25 @@ void StorageMergeTreeIndex::readImpl(
             "Reading the index could violate the row policy",
             source_storage_id.getNameForLogs());
 
+    /// Only now, because it can wait, and an error can name a part.
+    auto data_parts = castStorage<MergeTreeData>(source_table, DeferredTable::Load)->getDataPartsVectorForIntrospection(
+        {MergeTreeData::DataPartKind::Regular}, context);
+    std::erase_if(data_parts, [](const MergeTreeData::DataPartPtr & part) { return part->isEmpty(); });
+
     auto sample_block = std::make_shared<const Block>(storage_snapshot->getSampleBlockForColumns(column_names));
 
     auto this_ptr = std::static_pointer_cast<StorageMergeTreeIndex>(shared_from_this());
 
     auto reading = std::make_unique<ReadFromMergeTreeIndex>(
         column_names, query_info, storage_snapshot,
-        std::move(context), std::move(sample_block), std::move(this_ptr));
+        std::move(context), std::move(sample_block), std::move(data_parts), std::move(this_ptr));
 
     query_plan.addStep(std::move(reading));
 }
 
 void ReadFromMergeTreeIndex::initializePipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &)
 {
-    auto filtered_parts = VirtualColumnUtils::filterDataPartsWithExpression(storage->data_parts, virtual_columns_filter);
+    auto filtered_parts = VirtualColumnUtils::filterDataPartsWithExpression(data_parts, virtual_columns_filter);
 
     LOG_DEBUG(log, "Reading index{}{} from {} parts of table {}",
         storage->with_marks ? " with marks" : "",

@@ -1,0 +1,14 @@
+1
+-- the second part is not open
+mergeTreeIndex: (ACCESS_DENIED), with the name of the part: 0
+mergeTreeAnalyzeIndexes: (ACCESS_DENIED), with the name of the part: 0
+mergeTreeAnalyzeIndexesUUID: (ACCESS_DENIED), with the name of the part: 0
+-- it cannot be opened
+mergeTreeIndex: (ACCESS_DENIED), with the name of the part: 0
+mergeTreeAnalyzeIndexes: (ACCESS_DENIED), with the name of the part: 0
+mergeTreeAnalyzeIndexesUUID: (ACCESS_DENIED), with the name of the part: 0
+-- it is open, and the user may read the table
+2
+mergeTreeIndex: 2, with the name of the part: 0
+mergeTreeAnalyzeIndexes: 2, with the name of the part: 0
+mergeTreeAnalyzeIndexesUUID: 2, with the name of the part: 0
