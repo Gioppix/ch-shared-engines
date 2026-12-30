@@ -130,6 +130,11 @@ sql "DROP TABLE r1 SYNC"
 echo "-- another table takes the name of a replica that is gone"
 create r1 1
 sql "DETACH TABLE r1"
+# This server still has r1.
+expect REPLICA_ALREADY_EXISTS create r2 1
+# So the name has to belong to another server, which is gone.
+member=$(sql "SELECT replaceRegexpOne(value, 'server: [0-9a-f]+', 'server: 5e1f0c3a9b7d4e2f8a6c0b1d3f5e7a90') FROM system.zookeeper WHERE path = '$path/t/members' AND name = '1'")
+keeper "set '$path/t/members/1' '$member'"
 create r2 1
 replicas
 sql "ATTACH TABLE r1"
