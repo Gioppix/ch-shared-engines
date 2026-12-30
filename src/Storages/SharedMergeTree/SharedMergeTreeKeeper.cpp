@@ -1081,11 +1081,13 @@ Requests SharedMergeTreeKeeper::prepareJoin(
         makeCheckRequest(list + "/" + owner.epoch, -1, true),
         makeSetRequest(tablePath() + "/epochs", "", -1)};
 
+    bool closes_epoch = false;
     if (previous)
     {
         ops.emplace_back(checkIdentity(name, stat.czxid, stat.version));
         if (state.open)
         {
+            closes_epoch = true;
             /// A copy on a different volume has both UUIDs. Another table
             /// on this server can have the same data directory.
             const bool same_directory = own_name && record.data_directory && record.data_directory == state.data_directory;
@@ -1106,21 +1108,20 @@ Requests SharedMergeTreeKeeper::prepareJoin(
         ops.emplace_back(makeSetRequest(name, serializeRecord(updated), stat.version));
     }
     else
-    {
         persistent(ops, name, serializeRecord(owner));
-        if (table.has_recovery)
-        {
-            /// If Keeper starts with a copy from before this join, nothing else would show that it is too old. Then the only other replica
-            /// could take itself for the last one, and its `DROP TABLE` would delete the data.
-            LogEntry entry;
-            entry.type = "empty";
-            entry.epoch = owner.epoch;
-            entry.id = AttemptID{owner.epoch, 'f', 0}.toString();
-            entry.replica = record.replica;
-            entry.created = record.created;
-            checkNotReplaced(ops);
-            appendLog(ops, tablePath(), serializeRecord(entry));
-        }
+
+    if (table.has_recovery && !own_name && !closes_epoch)
+    {
+        /// If Keeper starts with a copy from before this join, nothing else would show that it is too old. Then the only other replica, or the
+        /// previous owner of the name, could take itself for the last one, and its `DROP TABLE` would delete the data.
+        LogEntry entry;
+        entry.type = "empty";
+        entry.epoch = owner.epoch;
+        entry.id = AttemptID{owner.epoch, 'f', 0}.toString();
+        entry.replica = record.replica;
+        entry.created = record.created;
+        checkNotReplaced(ops);
+        appendLog(ops, tablePath(), serializeRecord(entry));
     }
 
     persistent(ops, path, serializeRecord(record));

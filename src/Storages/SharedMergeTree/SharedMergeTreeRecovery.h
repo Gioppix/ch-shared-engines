@@ -39,6 +39,9 @@ public:
 
     /// Before anything is committed in a new session. Returns why nothing may be committed, if that is so.
     std::optional<Problem> check(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid);
+    /// The entry 0 creates the table, or says that it was recovered, and the entry 1 is the first join. Then there is no other replica yet that could
+    /// drop the table, so nothing is lost with these two, and nobody waits for them.
+    static constexpr Int64 first_join_entry = 1;
     /// Something was found in the current session that `check` has to look at.
     bool hasProblem() const { return has_problem; }
     /// Of the table that was checked last.
@@ -80,17 +83,21 @@ private:
     UInt64 getPeriodMs() const;
 
     /// With `write_mutex`. Writes the next entries of the log up to `last_entry`, or as many as fit into one delta, and moves the position.
-    /// Returns false if there are none. If another replica was faster, its delta counts. With `seen`, only if `T/recovery` still has this version, otherwise it returns false. `seen` gets
-    /// the present one.
+    /// Returns false if there are none. If another replica was faster, its delta counts. With `seen`, only if `T/recovery` still has this
+    /// version, otherwise it returns false. `seen` gets the present one.
     bool writeDelta(const Joined & current, Int64 last_entry, std::optional<Int32> * seen = nullptr);
     /// The position of a table only goes up. That of another incarnation at the same path means nothing here.
     void advancePosition(const String & incarnation, Int64 new_position);
+    /// The last entry of a replica that has joined, if the object storage lacks it. Its statement did not wait for that until the end.
+    std::optional<Int64> findMissingJoin(const Joined & current) const;
     /// Whether recovery would have to read many deltas.
     bool isBaseDue() const;
     /// Replaces all deltas by a new state, and deletes what is older.
     void writeBase(const Joined & current);
     /// Throws if the generation was closed.
     void look(const Joined & current);
+    /// Throws if the table was dropped or recovered. Then only an older copy of Keeper still has it.
+    void lookForEnd(const Joined & current);
     [[noreturn]] void throwLostEntries(const String & evidence);
     /// If Keeper has lost the table, the object storage can still tell which tables had this path.
     void writeIndexEntry(const SharedMergeTreeKeeper & table);
@@ -112,6 +119,8 @@ private:
     std::atomic<Int64> missing_since_ms = 0;
     /// The start of the last look that has found nothing, by the monotonic clock.
     std::atomic<UInt64> last_look_ns = 0;
+    /// The same for `end`, which can arrive after the comparison.
+    std::atomic<UInt64> last_look_for_end_ns = 0;
     std::atomic<bool> has_problem = false;
 
     /// One delta of this process at a time. A statement that waits here often finds its entry in the delta of another one.
@@ -121,6 +130,8 @@ private:
     std::optional<Int32> seen_version;
     String seen_epoch;
     Stopwatch since_seen;
+    /// `run` has to call `findMissingJoin`: the session is new, or a statement has given up.
+    std::atomic<bool> may_lack_join = false;
     /// The time since the last attempt to write a base has failed. It is not repeated at once, because it reads all deltas.
     std::optional<Stopwatch> since_base_failed;
 

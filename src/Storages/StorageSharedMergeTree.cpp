@@ -245,11 +245,17 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         SharedMergeTreeSession::Callbacks
         {
             .check_table = [this](const auto & table, auto check) { checkTable(table, check); },
+            .check_object_storage = [this](const auto & table) { checkObjectStorage(table); },
             .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
             .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
             .check_recovery = [this](auto & keeper, const auto & table, Int64 marker_czxid)
             {
                 return recovery->check(keeper, table, marker_czxid);
+            },
+            .wait_for_recovery = [this](const auto & check_cancelled)
+            {
+                if (const auto position = updater->getPosition(); position > SharedMergeTreeRecovery::first_join_entry)
+                    recovery->waitForEntry(position, check_cancelled);
             },
             .finish_recovery = [this](auto & keeper, const auto & opened, const auto & check_cancelled)
             {
@@ -762,6 +768,9 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
         /// Now it can join like a replica that has only lost its name. The table can also be gone again already.
         result = session->restore(check_cancelled);
     }
+
+    /// Like `CREATE`, see `SharedMergeTreeSession::createOrJoin`.
+    recovery->waitForEntry(updater->getPosition(), check_cancelled);
 
     /// After a restart, nothing but the definition tells whether this is the table that the replica had before. The operator can see it here.
     if (const auto & table = result.table)

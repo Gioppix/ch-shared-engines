@@ -10,6 +10,7 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/threadPoolCallbackRunner.h>
 
+#include <algorithm>
 #include <utility>
 
 
@@ -290,7 +291,10 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
             step = findNextStep(objects, *first, beginning, last_position, names);
         }
         if (step == Step::End)
+        {
+            result.has_end = std::ranges::contains(names, incarnation_end_name);
             return result;
+        }
     }
 }
 

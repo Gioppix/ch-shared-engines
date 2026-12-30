@@ -1,0 +1,8 @@
+-- same_session
+1
+1
+-- after_restart
+1
+2
+-- an insert waits for the period, also after a restart
+1

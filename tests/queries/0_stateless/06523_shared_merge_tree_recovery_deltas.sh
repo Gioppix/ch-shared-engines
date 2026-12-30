@@ -119,7 +119,7 @@ function close_generation()
 }
 
 echo "-- inserts do not wait, a statement does"
-# The period is long, so only the statements write.
+# The period is long, so only the statements write, and the `CREATE` of the second replica.
 create t 1 10000
 create t 2 10000
 sql "INSERT INTO t_1 SELECT number FROM numbers(6)"
@@ -130,17 +130,19 @@ check_waited t
 count_deltas t
 
 echo "-- a delta contains the entries as they are in Keeper"
-sql "SELECT count() > 0, countIf(position((SELECT x FROM s3('$(get_directory t)/delta-0000000001-00000000000000000000', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')), value) = 0)
+sql "SELECT count() > 0, countIf(position((SELECT arrayStringConcat(groupArray(x)) FROM s3('$(get_directory t)/delta-*', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')), value) = 0)
     FROM system.zookeeper WHERE path = '$root/t/log' AND toUInt64(substring(name, 5)) BETWEEN 1 AND $(get_position t)"
 
 echo "-- a writer stops after its delta: the next one goes on from there"
 before=$(get_position t)
+deltas=$(count_deltas t)
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
 sql "ALTER TABLE t_1 DROP PARTITION 1" &
 for _ in {1..300}; do
-    [[ $(count_deltas t) == 2 ]] && break
+    [[ $(count_deltas t) == $((deltas + 1)) ]] && break
     sleep 0.1
 done
+[[ $(count_deltas t) == $((deltas + 1)) ]] || echo "the delta was not written"
 [[ $(get_position t) == "$before" ]] || echo "the position has moved"
 sql "INSERT INTO t_2 VALUES (10)"
 jobs -r | wc -l

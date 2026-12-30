@@ -580,7 +580,18 @@ void SharedMergeTreeSession::createOrJoin(
         {
             const auto pause_ms = join(keeper, std::move(opened), mode, observation);
             if (!pause_ms)
+            {
+                /// If Keeper starts with a copy from before this join, only the object storage can show that. So the statement does not succeed
+                /// before it can, and before Keeper has answered once more in the session of the join. In another session, the table is
+                /// compared again.
+                callbacks.wait_for_recovery([&]
+                {
+                    check_cancelled();
+                    if (keeper->expired())
+                        throw Coordination::Exception(Error::ZSESSIONEXPIRED);
+                });
                 return;
+            }
             sleepForMilliseconds(std::min<UInt64>(1000, *pause_ms));
         }
         catch (const Coordination::Exception & e)
@@ -1984,18 +1995,20 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
                 continue;
             case DropResult::NotCompared:
             {
+                /// With another disk, the comparison would say nothing about Keeper.
+                callbacks.check_object_storage(*opened.table);
                 const auto problem = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid);
                 if (!problem)
                 {
                     is_compared = true;
                     continue;
                 }
-                if (problem->ends_by_itself)
-                    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                        "Replica {} is the last one of the table at {} that Keeper knows, and it is not known yet whether there are others. {}",
+                if (!problem->is_replaced && !problem->is_keeper_behind)
+                    throw Exception(problem->ends_by_itself ? ErrorCodes::TABLE_IS_READ_ONLY : ErrorCodes::CORRUPTED_DATA,
+                        "Replica {} is the last one of the table at {} that Keeper knows, and it is not known whether there are others. {}",
                         identity.replica, identity.table_path, problem->reason);
-                LOG_WARNING(log, "Replica {} is the last one of the table {} at {} that Keeper knows, but Keeper cannot be trusted. So only the "
-                    "local table is removed. Its nodes in Keeper and all of its objects stay, and it can be recovered with SYSTEM RESTORE REPLICA. {}",
+                LOG_WARNING(log, "Replica {} is the last one of the table {} at {} that this Keeper knows, but others can have the table. So only "
+                    "the local table is removed, and its nodes in Keeper and all of its objects stay. {}",
                     identity.replica, opened.table->getMarker().incarnation, identity.table_path, problem->reason);
                 return;
             }
