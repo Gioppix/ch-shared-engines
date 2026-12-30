@@ -41,7 +41,8 @@ function update_on_cluster()
 {
     local cluster=$1 table=$2 entry host number=2
     shift 2
-    sql "ALTER TABLE $table ON CLUSTER $cluster UPDATE v = v + 1 WHERE 1" > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE.out" &
+    # The result has a row with the error of each server. Without it, only the exception is left.
+    sql "ALTER TABLE $table ON CLUSTER $cluster UPDATE v = v + 1 WHERE 1 FORMAT Null" > "$CLICKHOUSE_TMP/$CLICKHOUSE_DATABASE.out" &
     wait_for "SELECT uniqExact(entry) FROM system.distributed_ddl_queue WHERE query LIKE '% TABLE $CLICKHOUSE_DATABASE.$table %'" 1
     entry=$(sql "SELECT DISTINCT entry FROM system.distributed_ddl_queue WHERE query LIKE '% TABLE $CLICKHOUSE_DATABASE.$table %'")
     wait_for "SELECT count() FROM system.zookeeper WHERE path = '$queue/$entry/finished'" 1
