@@ -59,7 +59,7 @@ void BackgroundJobsAssignee::trigger()
     holder->schedule();
 }
 
-void BackgroundJobsAssignee::postpone(bool refused_by_executor)
+void BackgroundJobsAssignee::postpone(bool refused_by_executor, std::optional<double> max_sleep_seconds)
 {
     std::lock_guard lock(holder_mutex);
 
@@ -71,7 +71,7 @@ void BackgroundJobsAssignee::postpone(bool refused_by_executor)
 
     size_t next_time_to_execute = static_cast<size_t>(
         1000 * (data.getBiasBackoffSeconds() + std::min(
-            sleep_settings.task_sleep_seconds_when_no_work_max,
+            std::min(sleep_settings.task_sleep_seconds_when_no_work_max, max_sleep_seconds.value_or(sleep_settings.task_sleep_seconds_when_no_work_max)),
             sleep_settings.thread_sleep_seconds_if_nothing_to_do * std::pow(sleep_settings.task_sleep_seconds_when_no_work_multiplier, backoff_steps))
         + random_addition));
 
