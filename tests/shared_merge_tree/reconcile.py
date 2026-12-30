@@ -2057,6 +2057,8 @@ class Audit:
                             continue
             self.orphan(path, timestamp)
         self.errors.about = None
+        # Whoever counts the objects does not want the marks, because their number depends only on the time.
+        self.objects = {path: found for path, found in self.objects.items() if path not in self.marks}
         for (source, owner), (count, size) in sorted(self.borrowed.items()):
             blobs = self.lost_blobs.get((source, owner), {})
             total = sum(blobs.values())
@@ -2263,8 +2265,7 @@ class Audit:
             print(f"retained incarnations={len(self.retained)} objects={count} bytes={total}")
         print(
             f"tables={len(self.tables)} parts={len(self.parts)} refs={len(self.refs)} "
-            # Not the marks, because their number depends only on the time.
-            f"objects={len(self.objects) - len(self.marks)} uploads={len(uploads)} errors={len(self.errors)}"
+            f"objects={len(self.objects)} uploads={len(uploads)} errors={len(self.errors)}"
         )
         for error in sorted(self.errors):
             print(error)

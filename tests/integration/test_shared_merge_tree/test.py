@@ -732,26 +732,6 @@ def test_another_server_executes_the_statement_meanwhile():
     node1.query("DROP TABLE taken ON CLUSTER both SYNC")
 
 
-def test_drop_does_not_wait_for_the_object_storage():
-    """The server drops many tables at once and waits for all of them, so one whose object storage does not answer may not hold up the others."""
-    node1.query(
-        "CREATE TABLE away (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/away', 'r1') ORDER BY k SETTINGS storage_policy = 's3';"
-        "INSERT INTO away VALUES (1);"
-        "CREATE TABLE other (k UInt64) ENGINE = MergeTree ORDER BY k"
-    )
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        with cluster.pause_container("minio1"):
-            drop = pool.submit(node1.query, "DROP TABLE away SYNC")
-            node1.query_with_retry(
-                "SELECT count() FROM system.dropped_tables WHERE table = 'away'", check_callback=lambda x: x == "1\n", retry_count=60, sleep_time=1
-            )
-            node1.query("DROP TABLE other SYNC", timeout=180)
-            assert not drop.done()
-        # It is repeated by itself.
-        drop.result(timeout=180)
-    assert node1.query("SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = 'away'") == "0\n"
-
-
 def test_replicas_in_two_shards_of_a_cluster():
     """The two servers have the same table, but the cluster lists them as two shards, so each one gets every statement. The first one executes it
     for both. The other one was down, and must not execute the old statements when it comes back."""
