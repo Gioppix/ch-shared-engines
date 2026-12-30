@@ -33,6 +33,9 @@ is newer in the object storage than in Keeper
 it is not known whether there are others
 0
 1
+-- the table was recovered in another place before the drop: only the local table goes
+3	0
+1
 -- the table was recovered in another place, so its nodes and objects stay
 3
 0
