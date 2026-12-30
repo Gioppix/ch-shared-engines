@@ -11,6 +11,7 @@
 #include <Common/ZooKeeper/ZooKeeper.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 
 
@@ -64,6 +65,11 @@ const Response & getRead(const Requests & requests, const Responses & responses,
 [[noreturn]] void throwDropped(const String & table)
 {
     throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} was dropped while it was cleaned", table);
+}
+
+[[noreturn]] void throwRecoveredElsewhere(const String & table)
+{
+    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} was recovered in another Keeper, so nothing is deleted here", table);
 }
 
 /// A path without the marker can belong to another table. An absent node there is no proof of anything.
@@ -337,6 +343,21 @@ SharedMergeTreeKeeper::GarbageList SharedMergeTreeKeeper::findGarbage(
     return result;
 }
 
+std::optional<String> SharedMergeTreeKeeper::findFeatureWithoutSweep(const Format & format)
+{
+    /// Each one with the places that can name an object of a table with this feature, beyond the ones that `findOrphans` reads:
+    /// - The recovery. The log in the object storage can name a part that this Keeper does not know, so a sweep compares the two
+    ///   (`compareBeforeSweep`). And the parts of a table that was recovered in another Keeper use the objects of this one. That shows in
+    ///   `T/replaced` and in the object storage (`lookBeforeDeletion`). An uncertain insert that this table has got from a recovery is a
+    ///   detached part with its own objects. A copy of one from a server that has lost the race for the recovery belongs to nobody.
+    /// A feature that is not here stops the sweep, also if this server knows it.
+    static constexpr std::array features_with_sweep{Format::recovery};
+    for (const auto & feature : format.features)
+        if (!std::ranges::contains(features_with_sweep, feature))
+            return feature;
+    return {};
+}
+
 SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
     zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const UIDs & candidates, const std::function<UIDs()> & get_live) const
 {
@@ -367,9 +388,9 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
     }
     if (dynamic_cast<const Coordination::GetResponse &>(*responses[0]).stat.czxid != joined.marker_czxid)
         throwDropped(tablePath());
-    /// With a feature, for example the recovery, other places can name an object, too.
-    if (!parseRecord<Format>(dynamic_cast<const Coordination::GetResponse &>(*responses[4]).data).features.empty())
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot say which objects of the table {} belong to nobody, because it has features", tablePath());
+    if (const auto feature = findFeatureWithoutSweep(parseRecord<Format>(dynamic_cast<const Coordination::GetResponse &>(*responses[4]).data)))
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+            "Cannot say which objects of the table {} belong to nobody, because it has the feature `{}`", tablePath(), *feature);
     const auto open = toSet(dynamic_cast<const Coordination::ListResponse &>(*responses[1]).names);
     auto closed = toSet(dynamic_cast<const Coordination::ListResponse &>(*responses[2]).names);
     for (const auto & epoch : parseRecord<ClosedEpochs>(dynamic_cast<const Coordination::GetResponse &>(*responses[3]).data).epochs)
@@ -479,9 +500,14 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
             throw Exception(ErrorCodes::CORRUPTED_DATA, "There are references to {}, which has no record", uids[i]);
     }
 
-    /// After a drop, missing records would prove nothing.
-    auto last_reads = keeper.tryGet(Strings{markerPath()});
+    /// After a drop, missing records would prove nothing. After a recovery in another Keeper, the parts there use the objects of this table.
+    auto last_reads = keeper.tryGet(Strings{markerPath(), replacedPath()});
     checkMarkerRead(last_reads[0], markerPath(), joined.marker_czxid, tablePath());
+    if (last_reads[1].error != Error::ZNONODE)
+    {
+        checkRead(last_reads[1], replacedPath());
+        throwRecoveredElsewhere(tablePath());
+    }
     return result;
 }
 
@@ -519,7 +545,7 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
         if (reads.at(1)->error != Error::ZNONODE)
         {
             checkRead(*reads[1], requests[1]->getPath());
-            throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "The table {} was recovered in another Keeper, so nothing is deleted here", tablePath());
+            throwRecoveredElsewhere(tablePath());
         }
         const auto & list = getRead<Coordination::GetResponse>(requests, reads, 2);
         result.list = parseRecord<Cleaning>(list.data);
@@ -1067,7 +1093,7 @@ SharedMergeTreeKeeper::SweepTimes SharedMergeTreeKeeper::readSweepTimes(zkutil::
         result.has_error = last.sweep_error.has_value();
     }
     checkRead(reads[2], paths[2]);
-    result.has_features = !parseRecord<Format>(reads[2].data).features.empty();
+    result.feature_without_sweep = findFeatureWithoutSweep(parseRecord<Format>(reads[2].data));
     /// Without entries that wait for cleaning, a replica writes its position only after a discard. An entry or an epoch can be gone
     /// since the lists were read. Then there is another one that is newer.
     for (size_t i = first_position - 1; i < paths.size(); ++i)
