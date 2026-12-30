@@ -27,9 +27,11 @@ sql "CREATE MATERIALIZED VIEW blocks_to_counts TO counts AS
     SELECT b.k AS k, count() AS rows FROM blocks AS b INNER JOIN source AS s ON s.g = b.g GROUP BY b.k"
 trap 'sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"' EXIT
 sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
-# With one thread the view would always run after the commit.
-sql "INSERT INTO source SELECT 1, 0 SETTINGS wait_for_part_commit_in_dependent_materialized_views = 1,
-    max_insert_delayed_streams_for_parallel_write = 100, parallel_view_processing = 1, max_threads = 4" &
+# With one thread, or if the rows are collected for the view, it would always run after the commit.
+sql "INSERT INTO source SELECT 1, 0" --wait_for_part_commit_in_dependent_materialized_views 1 \
+    --max_insert_delayed_streams_for_parallel_write 100 --parallel_view_processing 1 --max_threads 4 \
+    --min_insert_block_size_rows 0 --min_insert_block_size_bytes 0 \
+    --min_insert_block_size_rows_for_materialized_views 0 --min_insert_block_size_bytes_for_materialized_views 0 &
 sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
 # A view that does not wait for the commit finds nothing in this time.
 sleep 1
