@@ -4,6 +4,8 @@
 Pass the HTTP ports of two servers of a disposable test cluster with one Keeper and the policy `s3_cache`. In each direction one server
 writes every kind of log entry of the frozen format, for packed and for full parts, and the other one follows.
 
+With `--recovery` it does the same with tables that can be recovered from the object storage. Both versions have to know this feature.
+
 With `--switch COMMAND` the older server is updated and downgraded in place, too. `COMMAND new` and `COMMAND old` have to restart it with
 that program and return. The tables stay for `reconcile.py`.
 """
@@ -45,10 +47,10 @@ class Server:
             raise AssertionError(f"{self.revision} {sql}\nExpected {expected!r}, got {result!r}")
 
 
-def exercise(writer, reader, packed):
+def exercise(writer, reader, packed, recovery):
     table = "upgrade_" + uuid.uuid4().hex
     other = table + "_other"
-    print(f"{writer.revision} -> {reader.revision}, {table}, packed={packed}", flush=True)
+    print(f"{writer.revision} -> {reader.revision}, {table}, packed={packed}, recovery={recovery}", flush=True)
 
     def path(name):
         return f"/clickhouse/tables/{name}"
@@ -66,7 +68,7 @@ def exercise(writer, reader, packed):
                 ENGINE = SharedMergeTree('{path(name)}', '{replica}') PARTITION BY p ORDER BY k
                 SETTINGS storage_policy = 's3_cache', min_rows_for_full_part_storage = 0,
                     min_bytes_for_full_part_storage = {2**40 if packed else 0},
-                    shared_merge_tree_recovery_period_seconds = 0, old_parts_lifetime = 0,
+                    shared_merge_tree_recovery_period_seconds = {30 if recovery else 0}, old_parts_lifetime = 0,
                     shared_merge_tree_dropped_parts_lifetime = 0, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0
             """)
             server.query(f"SYSTEM STOP CLEANUP {name}")
@@ -91,12 +93,14 @@ def exercise(writer, reader, packed):
     write(f"ALTER TABLE {table} REPLACE PARTITION 1 FROM {other}")
     rows(table, "1\t3\t30")
     write(f"ALTER TABLE {other} DROP PARTITION 1")
-    write(f"ALTER TABLE {table} MOVE PARTITION 1 TO TABLE {other}")
-    rows(table, "")
-    rows(other, "1\t3\t30")
-    write(f"ALTER TABLE {other} MOVE PARTITION 1 TO TABLE {table}")
-    rows(table, "1\t3\t30")
-    rows(other, "")
+    # A move is refused if one of the tables has recovery.
+    if not recovery:
+        write(f"ALTER TABLE {table} MOVE PARTITION 1 TO TABLE {other}")
+        rows(table, "")
+        rows(other, "1\t3\t30")
+        write(f"ALTER TABLE {other} MOVE PARTITION 1 TO TABLE {table}")
+        rows(table, "1\t3\t30")
+        rows(other, "")
     write(f"ALTER TABLE {table} ADD COLUMN extra UInt64 DEFAULT k + 1")
     reader.query(f"SYSTEM SYNC REPLICA {table}")
     reader.expect(f"SELECT extra FROM {table}", "4")
@@ -112,6 +116,8 @@ def exercise(writer, reader, packed):
 
     expected = {"create", "insert", "mutation", "forget mutation", "mutate", "merge", "detach", "attach",
                 "replace", "move in", "move out", "alter", "drop"}
+    if recovery:
+        expected -= {"move in", "move out"}
     seen = entries()
     if expected - seen:
         raise AssertionError(f"Missing log entries from {writer.revision}: {expected - seen}")
@@ -170,12 +176,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--old-port", type=int, required=True)
     parser.add_argument("--new-port", type=int, required=True)
+    parser.add_argument("--recovery", action="store_true")
     parser.add_argument("--switch", metavar="COMMAND")
     args = parser.parse_args()
     old, new = Server(args.old_port), Server(args.new_port)
     if old.revision == new.revision:
         raise ValueError(f"Both servers have revision {old.revision}")
-    tables = [exercise(writer, reader, packed) for writer, reader in ((old, new), (new, old)) for packed in (True, False)]
+    tables = [
+        exercise(writer, reader, packed, recovery)
+        for recovery in ((False, True) if args.recovery else (False,))
+        for writer, reader in ((old, new), (new, old))
+        for packed in (True, False)
+    ]
     if args.switch:
         for program in ("new", "old"):
             switch(args.switch, program, old, new, tables)
