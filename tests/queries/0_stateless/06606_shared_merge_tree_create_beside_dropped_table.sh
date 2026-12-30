@@ -42,7 +42,8 @@ sql "SELECT count(), sum(k) FROM t"
 
 echo "-- detached"
 sql "DETACH TABLE t"
-create_is_refused t
+# The database refuses the same name before it asks the engine.
+create t 1 | grep -o -m1 "TABLE_ALREADY_EXISTS"
 create_is_refused new
 sql "ATTACH TABLE t"
 sql "INSERT INTO t VALUES (1001)"
