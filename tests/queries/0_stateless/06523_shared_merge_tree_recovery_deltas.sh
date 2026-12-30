@@ -107,10 +107,16 @@ function remove_object()
     curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$1"
 }
 
-# Without the state of the table.
+# Without the state of the table. With a second argument, one client looks so many times. Prints each number that it has seen.
 function count_data_objects()
 {
-    sql "SELECT count() FROM s3('$(get_directory "$1" | sed 's|/recovery/|/*/|')/**', 'clickhouse', 'clickhouse', 'One') WHERE _path NOT LIKE '%/recovery/%'"
+    local count query
+    count="SELECT count() FROM s3('$(get_directory "$1" | sed 's|/recovery/|/*/|')/**', 'clickhouse', 'clickhouse', 'One') WHERE _path NOT LIKE '%/recovery/%'"
+    query=$count
+    for _ in $(seq 2 "${2:-1}"); do
+        query+="; SELECT sleep(0.1) FORMAT Null; $count"
+    done
+    sql "$query" | uniq
 }
 
 function close_generation()
@@ -235,10 +241,7 @@ sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The object storage has the log entry $((position + 1)), but Keeper does not have it. The table has to be recovered%'
     FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
-for _ in {1..20}; do
-    [[ $(count_data_objects u) == "$before" ]] || { echo "objects were deleted"; break; }
-    sleep 0.1
-done
+[[ $(count_data_objects u 20) == "$before" ]] || echo "objects were deleted"
 # Now Keeper is right, and the insert has failed. But the session that has sent it is over, so only a sweep deletes the objects.
 remove_object "$delta"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
