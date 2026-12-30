@@ -334,7 +334,7 @@ It has the same `root id` as before, but it lacks what came later: entries, tabl
 - *When:* the server whose turn it is to rewrite `alive` also announces a mark, every 30 seconds. Whoever needs a proof and finds no mark at all announces one itself.
 - *Old marks* are deleted after a proof, but never the newest one. `alive` stays an object of its own: an older Keeper cannot write marks any more, but a recovery has to see that its servers are still there.
 
-A place has marks from its first table with recovery on, for ever. **Then the rule holds for all tables of this `<root>` there, also for those without recovery.** Without marks, tables without recovery are treated as before, because their object storage need not support conditional writes.
+A place has marks from its first table with recovery on, for ever. **Then the rule holds for all tables of this `<root>` there, also for those without recovery.** Without marks, tables without recovery are treated as before, because their object storage need not support conditional writes. **A place has no marks only if there is no node and a list from the beginning is empty.** An older copy can lack the node, and a list that starts at the number of the node can be empty although there is one.
 
 **The proof,** all of it after the Keeper session has begun:
 
@@ -370,7 +370,7 @@ The order matters: if the node was read only before the list, a mark that was an
 | The end of a `DROP TABLE` that was cut off, also by `CREATE` | The proof, before `end`. A delta that does not match stops it too |
 | The cleaner of dropped tables | The proof before each batch, before `after-drop`, and before it removes references of others. "Who may delete" stays as it is |
 | `SYSTEM RELEASE LOST TABLE` | The proof before anything is registered. Otherwise the statement fails |
-| An insert, a merge or a mutation that has failed: its own objects | **Only if the commit was never sent, or if Keeper has refused it in the session that has sent it.** If the reply was lost, the next session can tell the client that it has failed, but with recovery the objects stay for the sweep. No proof helps here: this Keeper can be older by just this insert, and a delta that names it can still be on its way (found by judge-opus). The objects of a merged part without rows can always go |
+| An insert, a merge or a mutation that has failed: its own objects | **Only if the commit was never sent, or if Keeper has refused each request with it in the session that has sent that request.** An insert can send its commit several times. If one reply was lost, that counts until the end, also if Keeper refuses a later request. The next session can tell the client that the insert has failed, but the objects stay for the sweep. This holds for tables without recovery too: if Keeper gets its data back, the table still needs them. No proof helps here: this Keeper can be older by just this insert, and a delta that names it can still be on its way (found by judge-opus). The objects of a merged part without rows can always go |
 | The object `table` of a `CREATE` that has failed | Only in the session in which Keeper has refused the table. Otherwise it stays and does no harm |
 | Scratch objects | Nothing, no decision depends on them |
 
@@ -431,7 +431,7 @@ Two kinds of information are lost with the disks of all servers, and they have d
 | I35 | Where there are marks, objects are deleted, and `end` with `dropped` and `after-drop` with `deleted` are written, only after a proof in the same Keeper session that this Keeper is not older than the newest mark in the object storage. Whatever such a decision depends on, and what the object storage does not show in another way, is there before its statement answers. |
 | I32 | The tree of a recovery equals the candidate in `start-1` when it is published. Only `closed_epochs` can have more: the epochs of workers that have lost. |
 
-**Not protected:** loss of the bucket. Inserts that servers with a returned old Keeper still acknowledge, see "What is guaranteed, and what is not": they stay in the old incarnation and can be read there. Inserts that a returned old Keeper has forgotten, if nobody notices for 3 days that it was restored: the objects of an insert that no entry names are deleted then as orphans (section 10). A Keeper that has lost more than the last delta is noticed in the next session, so only inserts of about one period can be concerned. `CREATE` with recovery and `MODIFY SETTING` refuse to set this time (`shared_merge_tree_orphaned_objects_lifetime`) to less than one day.
+**Not protected:** loss of the bucket. Inserts that servers with a returned old Keeper still acknowledge, see "What is guaranteed, and what is not": they stay in the old incarnation and can be read there. Inserts that a returned old Keeper has forgotten, if nobody notices for 3 days that it was restored: the objects of an insert that no entry names are deleted then as orphans (section 10). A Keeper that has lost more than the last delta is noticed in the next session, and where a later mark has arrived, nothing is deleted. So normally only inserts of the last 30 to 60 seconds can be concerned. `CREATE` with recovery and `MODIFY SETTING` refuse to set this time (`shared_merge_tree_orphaned_objects_lifetime`) to less than one day.
 
 ## Changes to the core
 
