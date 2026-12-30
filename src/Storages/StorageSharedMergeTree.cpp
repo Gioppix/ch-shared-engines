@@ -509,9 +509,16 @@ void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & ta
     /// The names can be equal in two different services, so compare what is stored there.
     const auto path = getObjectPath(fmt::format("recovery/{}/table", marker.incarnation));
     if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
+    {
+        /// Of a table that was dropped and cleaned, this is what is left.
+        if (getRecoveryObjects(marker.incarnation).tryRead<IncarnationEnd>(incarnation_end_name))
+            throw Exception(ErrorCodes::FILE_DOESNT_EXIST,
+                "The object storage says that the table {} was dropped or recovered, but Keeper still has it at {}, for example because it was restored "
+                "from an older snapshot. The data of the table is gone", marker.incarnation, zookeeper_info.path);
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST,
             "The object {} of the table at {} does not exist on the disk {}. Either the disk uses another object storage than the other replicas, or data was lost",
             path, zookeeper_info.path, overlay_disk->getName());
+    }
 
     const auto object = parseRecord<TableObject>(
         storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), getContext()->getReadSettings(), max_table_object_size).data);
