@@ -72,7 +72,9 @@ function sweep()
 function create_with_orphan()
 {
     local name=$1 settings key bucket
-    settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = $2, old_parts_lifetime = 0, cleanup_delay_period = 1,
+    # The test runner gives random settings to a `CREATE`, but not to an `ATTACH`, and these two have to be equal.
+    settings="index_granularity = 8192, index_granularity_bytes = 10485760,
+        storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = $2, old_parts_lifetime = 0, cleanup_delay_period = 1,
         cleanup_delay_period_random_add = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
     sql "CREATE TABLE ${name}_1 (k UInt64) ENGINE = SharedMergeTree('$path/$name', '1') ORDER BY k SETTINGS $settings"
     sql "INSERT INTO ${name}_1 VALUES (1)"
