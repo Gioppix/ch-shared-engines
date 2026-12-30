@@ -288,6 +288,15 @@ done
 [[ ${nodes[1]%%$'\t'*} != "${nodes[2]%%$'\t'*}" || ${nodes[1]} == "${nodes[2]}" ]] || echo "written: ${nodes[1]}, then ${nodes[2]}"
 [[ ${nodes[1]} == *active* ]] || echo "no session: ${nodes[1]}"
 
+echo "-- when its last replica is dropped, all nodes and objects stay for the recovered table, and there is no \`end\`"
+directory=$(get_directory c)
+objects="SELECT arraySort(groupArray(_path)) FROM s3('$(sed 's|/recovery/|/*/|' <<< "$directory")/**', 'clickhouse', 'clickhouse', 'One')"
+tree="SELECT arraySort(groupArray((path, name, czxid))) FROM system.zookeeper WHERE path IN ('$root/c', '$root/c/members')"
+before="$(sql "$objects") $(sql "$tree")"
+sql "DROP TABLE c_1 SYNC"
+[[ "$(sql "$objects") $(sql "$tree")" == "$before" ]] || echo "changed, before that it was $before"
+[[ $before == *generation-0000000001* && $before == *replaced* && $before != */end\'* ]] || echo "unexpected: $before"
+
 echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
 close_generation t
 # Usually it has committed before it finds that out. But the session of the table can have looked a moment earlier, and then nothing is committed.

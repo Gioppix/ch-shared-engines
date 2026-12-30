@@ -552,7 +552,8 @@ def test_drop_does_not_wait_for_the_object_storage():
             # What was proven about Keeper before does not count in a new session.
             node1.query("SYSTEM RECONNECT ZOOKEEPER")
             drops = [pool.submit(node1.query, f"DROP TABLE {table} SYNC") for table in ("away", "away_without")]
-            wait_for(node1, "SELECT count() FROM system.dropped_tables WHERE table LIKE 'away%'", "2\n")
+            # Both have been shut down, which waits for everything that runs in the background. Now the server tries to drop them again and again.
+            wait_for(node1, "SELECT count() FROM system.tables WHERE database = 'default' AND name LIKE 'away%'", "0\n")
             node1.query("DROP TABLE other SYNC", timeout=180)
             assert not any(drop.done() for drop in drops)
         # They are repeated by themselves.
