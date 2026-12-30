@@ -1,10 +1,15 @@
--- without the setting
+-- by default
+format	format version: 1 layout version: 1 feature: recovery 
+recovery	format version: 1 generation: 1 state: on position: 0 id: <create> 
+-- without recovery
 format	format version: 1 layout version: 1 
 recovery	format version: 1 generation: 0 state: off position: 0 
 -- with the setting: it is on before the replica joins
 format	format version: 1 layout version: 1 feature: recovery 
 recovery	format version: 1 generation: 1 state: on position: 0 id: <create> 
 -- the table decides, not the setting of a replica
+format	format version: 1 layout version: 1 
+recovery	format version: 1 generation: 0 state: off position: 0 
 3
 (BAD_ARGUMENTS)
 (BAD_ARGUMENTS)

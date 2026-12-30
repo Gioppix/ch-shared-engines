@@ -59,8 +59,12 @@ function count_nodes()
     sql "SELECT count() FROM system.zookeeper WHERE path = '$path/$1/$2'"
 }
 
-echo "-- without the setting"
-create without without 1
+echo "-- by default"
+create by_default by_default 1
+show_state by_default
+
+echo "-- without recovery"
+create without without 1 "shared_merge_tree_recovery_period_seconds = 0"
 show_state without
 
 echo "-- with the setting: it is on before the replica joins"
@@ -70,6 +74,8 @@ create t2 t 2 "$recovery"
 
 echo "-- the table decides, not the setting of a replica"
 create t3 t 3
+create without_2 without 2
+show_state without
 sql "SELECT count() FROM system.replicas WHERE database = currentDatabase() AND zookeeper_path = '$path/t' AND NOT is_readonly"
 expect BAD_ARGUMENTS create t4 t 4 "shared_merge_tree_recovery_period_seconds = 0"
 expect BAD_ARGUMENTS create t4 without 4 "$recovery"
@@ -104,7 +110,7 @@ echo "-- tokens and manifests of inserted parts: full storage, packed storage, n
 create full full 1 "$recovery, min_bytes_for_full_part_storage = 0, min_rows_for_full_part_storage = 0,
     shared_merge_tree_max_bytes_of_small_files_in_log = 100000"
 create packed packed 1 "$recovery, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
-create packed_without packed_without 1 "min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
+create packed_without packed_without 1 "shared_merge_tree_recovery_period_seconds = 0, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
 for table in full packed packed_without; do
     sql "INSERT INTO $table VALUES (1, 1), (2, 2)"
     # A duplicate of it, and a part without a token.
