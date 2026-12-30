@@ -19,7 +19,10 @@ RETAINED = {
     "test_deletion_is_switched_off": (15, 45),
     "test_sweep_deletes_only_what_nobody_can_own": (16, 47),
     "test_truncate_of_a_view_while_its_inner_table_restarts": (17, 50),
-    "test_objects_of_dropped_tables_are_deleted": (19, 20),
+    "test_partition_commands_of_a_view": (21, 77),
+    "test_another_server_executes_the_statement_meanwhile": (22, 80),
+    "test_replicas_in_two_shards_of_a_cluster": (23, 85),
+    "test_objects_of_dropped_tables_are_deleted": (25, 26),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -567,17 +570,9 @@ def test_sweep_deletes_only_what_nobody_can_own():
         node.query("DROP TABLE s SYNC")
 
 
-def test_truncate_of_a_view_while_its_inner_table_restarts():
-    """One of the two servers executes a TRUNCATE with ON CLUSTER. `SYSTEM RESTART REPLICA` has taken the inner table out of the catalog of the
-    other one, which must not truncate it once more when the table is back."""
-    node1.query("CREATE TABLE source ON CLUSTER both (k UInt64) ENGINE = MergeTree ORDER BY k")
-    node1.query(
-        "CREATE MATERIALIZED VIEW v ON CLUSTER both ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') ORDER BY k "
-        "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
-        "shared_merge_tree_disable_merges_and_mutations_assignment = 1 AS SELECT k FROM source"
-    )
-    inner = ".inner_id." + node1.query("SELECT uuid FROM system.tables WHERE database = 'default' AND name = 'v'").strip()
-    node2.query("INSERT INTO source VALUES (1)")
+def execute_while_table_restarts(table, statement, content, expected, insert):
+    """node2 executes the statement while `SYSTEM RESTART REPLICA` has taken the table out of the catalog of node1. It inserts rows after the
+    statement, when the content is as expected. Then the table is back on node1."""
 
     def wait_for(node, query, expected):
         end = time.monotonic() + 60
@@ -589,20 +584,169 @@ def test_truncate_of_a_view_while_its_inner_table_restarts():
     failpoint = "FAILPOINT restart_replica_fail_after_detach"
     node1.query(f"SYSTEM ENABLE {failpoint}")
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        restart = pool.submit(node1.http_query, f"SYSTEM RESTART REPLICA `{inner}`", method="POST")
-        wait_for(node1, f"SELECT count() FROM system.tables WHERE database = 'default' AND name = '{inner}'", "0\n")
-        truncate = pool.submit(node2.http_query, "TRUNCATE TABLE v ON CLUSTER both", method="POST")
-        wait_for(node2, "SELECT count() FROM v", "0\n")
-        node2.http_query("INSERT INTO source VALUES (2), (3)", method="POST")
+        restart = pool.submit(node1.http_query, f"SYSTEM RESTART REPLICA `{table}`", method="POST")
+        wait_for(node1, f"SELECT count() FROM system.tables WHERE database = 'default' AND name = '{table}'", "0\n")
+        running = pool.submit(node2.http_query, statement, method="POST")
+        wait_for(node2, content, expected)
+        node2.http_query(insert, method="POST")
         node1.http_query(f"SYSTEM DISABLE {failpoint}", method="POST")
         restart.result()
-        truncate.result()
+        running.result()
 
+
+def test_truncate_of_a_view_while_its_inner_table_restarts():
+    """One of the two servers executes a TRUNCATE with ON CLUSTER. `SYSTEM RESTART REPLICA` has taken the inner table out of the catalog of the
+    other one, which must not truncate it once more when the table is back."""
+    node1.query("CREATE TABLE source ON CLUSTER both (k UInt64) ENGINE = MergeTree ORDER BY k")
+    node1.query(
+        "CREATE MATERIALIZED VIEW v ON CLUSTER both ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') ORDER BY k "
+        "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
+        "shared_merge_tree_disable_merges_and_mutations_assignment = 1 AS SELECT k FROM source"
+    )
+    inner = ".inner_id." + node1.query("SELECT uuid FROM system.tables WHERE database = 'default' AND name = 'v'").strip()
+    node2.query("INSERT INTO source VALUES (1)")
+    execute_while_table_restarts(
+        inner, "TRUNCATE TABLE v ON CLUSTER both", "SELECT count() FROM v", "0\n", "INSERT INTO source VALUES (2), (3)"
+    )
     for node in (node1, node2):
         node.query(f"SYSTEM SYNC REPLICA `{inner}`")
         assert node.query("SELECT k FROM v ORDER BY k") == "2\n3\n"
     for table in ("v", "source"):
         node1.query(f"DROP TABLE {table} ON CLUSTER both SYNC")
+
+
+def test_partition_commands_of_a_view():
+    """A materialized view hands commands for partitions to its inner table, which both servers share. So only one of them may execute such a
+    statement with ON CLUSTER. The second one would add all rows once more, or take away what was inserted since."""
+    engine = "ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') PARTITION BY p ORDER BY k"
+    settings = (
+        "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
+        "shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    )
+    node1.query("CREATE TABLE source ON CLUSTER both (p UInt8, k UInt64) ENGINE = Null")
+    node1.query(f"CREATE TABLE other ON CLUSTER both (p UInt8, k UInt64) {engine} {settings}")
+    node1.query(f"CREATE MATERIALIZED VIEW v ON CLUSTER both {engine} {settings} AS SELECT p, k FROM source")
+    node1.query("CREATE TABLE alias ON CLUSTER both ENGINE = Alias('default', 'v')")
+    inner = ".inner_id." + node1.query("SELECT uuid FROM system.tables WHERE database = 'default' AND name = 'v'").strip()
+    content = "SELECT p, groupArray(k) FROM (SELECT * FROM v ORDER BY ALL) GROUP BY p ORDER BY p"
+    node1.query("INSERT INTO other SELECT number, number FROM numbers(6)")
+
+    # Without any fault.
+    for partition in range(6):
+        node1.query(f"ALTER TABLE v ON CLUSTER both ATTACH PARTITION {partition} FROM other")
+    assert node1.query(content) == "0\t[0]\n1\t[1]\n2\t[2]\n3\t[3]\n4\t[4]\n5\t[5]\n"
+    part = node1.query(f"SELECT name FROM system.parts WHERE table = '{inner}' AND active AND partition = '5'").strip()
+    node1.query(f"ALTER TABLE v ON CLUSTER both DETACH PART '{part}'")
+
+    # One server is late. The queue executes one entry after the other, so the last one shows that all of them are done.
+    node2.stop_clickhouse()
+    for command in ("DROP PARTITION 0", "DETACH PARTITION 1", "REPLACE PARTITION 2 FROM other", "MOVE PARTITION 3 TO TABLE other"):
+        node1.query(f"ALTER TABLE v ON CLUSTER both {command}", settings={"distributed_ddl_task_timeout": 0})
+    assert node1.query_with_retry(content, retry_count=300, sleep_time=0.2, check_callback=lambda rows: rows == "2\t[2]\n4\t[4]\n")
+    assert node1.query(content) == "2\t[2]\n4\t[4]\n"
+    node1.query("INSERT INTO source SELECT number, 100 FROM numbers(4)")
+    node2.start_clickhouse()
+    node2.query("DROP TABLE IF EXISTS nothing ON CLUSTER both")
+    node2.query(f"SYSTEM SYNC REPLICA `{inner}`")
+    for node in (node1, node2):
+        assert node.query(content) == "0\t[100]\n1\t[100]\n2\t[2,100]\n3\t[100]\n4\t[4]\n"
+
+    # Through an alias of the view, while the inner table is not in the catalog of one server.
+    execute_while_table_restarts(
+        inner,
+        "ALTER TABLE alias ON CLUSTER both DROP PARTITION 4",
+        "SELECT count() FROM v WHERE p = 4",
+        "0\n",
+        "INSERT INTO source VALUES (4, 100)",
+    )
+    for node in (node1, node2):
+        node.query(f"SYSTEM SYNC REPLICA `{inner}`")
+        assert node.query(content) == "0\t[100]\n1\t[100]\n2\t[2,100]\n3\t[100]\n4\t[100]\n"
+
+    # In a `Replicated` database with one shard. One command alone would not go through its log, except for MOVE PARTITION.
+    for node in (node1, node2):
+        node.query("CREATE DATABASE views ENGINE = Replicated('/clickhouse/databases/views', 's1', '{replica}')")
+    node1.query("CREATE TABLE views.source (p UInt8, k UInt64) ENGINE = Null")
+    node1.query(f"CREATE MATERIALIZED VIEW views.v ENGINE = SharedMergeTree PARTITION BY p ORDER BY k {settings} AS SELECT p, k FROM views.source")
+    node1.query(f"CREATE TABLE views.other (p UInt8, k UInt64) ENGINE = SharedMergeTree PARTITION BY p ORDER BY k {settings}")
+    content = content.replace("FROM v", "FROM views.v")
+    node1.query("ALTER TABLE views.v ATTACH PARTITION 4 FROM default.other, ATTACH PARTITION 5 FROM default.other")
+    node2.query("SYSTEM SYNC DATABASE REPLICA views")
+    assert node1.query(content) == "4\t[4]\n5\t[5]\n"
+    node2.query("DETACH DATABASE views SYNC")
+    node1.query("ALTER TABLE views.v MOVE PARTITION 4 TO TABLE views.other", settings={"distributed_ddl_output_mode": "none_only_active"})
+    node1.query("INSERT INTO views.source VALUES (4, 100)")
+    node2.query("ATTACH DATABASE views")
+    node2.query("SYSTEM SYNC DATABASE REPLICA views")
+    assert node1.query(content) == "4\t[100]\n5\t[5]\n"
+    # A command that changes the view itself reaches both servers.
+    node1.query("ALTER TABLE views.v MODIFY COMMENT 'new'")
+    node2.query("SYSTEM SYNC DATABASE REPLICA views")
+    for node in (node1, node2):
+        assert node.query("SELECT comment FROM system.tables WHERE database = 'views' AND name = 'v'") == "new\n"
+    for node in (node2, node1):
+        node.query("DROP DATABASE views SYNC")
+    for table in ("alias", "v", "other", "source"):
+        node1.query(f"DROP TABLE {table} ON CLUSTER both SYNC")
+
+
+def test_another_server_executes_the_statement_meanwhile():
+    """node1 stands before the commit of a statement with ON CLUSTER for longer than its session lives, for example because its virtual machine is
+    frozen. node2 takes the statement over. When node1 goes on in a new session, Keeper refuses its commit, so the row that was inserted since
+    stays. The statement is reported without an error."""
+    node1.query(
+        "CREATE TABLE taken ON CLUSTER both (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') ORDER BY k "
+        "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
+        "shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    )
+    node1.query("INSERT INTO taken VALUES (1)")
+    # So that node1 is the first one.
+    node2.stop_clickhouse()
+    failpoint = "FAILPOINT smt_drop_partition_pause_before_commit"
+    node1.query(f"SYSTEM ENABLE {failpoint}")
+    node1.query("ALTER TABLE taken ON CLUSTER both DROP PARTITION tuple()", settings={"distributed_ddl_task_timeout": 0})
+    node1.query(f"SYSTEM WAIT {failpoint} PAUSE")
+    node2.start_clickhouse()
+    node1.query("SYSTEM RECONNECT ZOOKEEPER")
+    count = "SELECT count() FROM taken"
+    assert node2.query_with_retry(count, retry_count=300, sleep_time=0.2, check_callback=lambda rows: rows == "0\n") == "0\n"
+    node2.query("INSERT INTO taken VALUES (2)")
+    node1.query(f"SYSTEM DISABLE {failpoint}")
+
+    # The queue executes one entry after the other, so this waits for the statement on both servers.
+    node1.query("DROP TABLE IF EXISTS nothing ON CLUSTER both")
+    for node in (node1, node2):
+        node.query("SYSTEM SYNC REPLICA taken")
+        assert node.query("SELECT k FROM taken") == "2\n"
+    reports = "SELECT count() FROM system.distributed_ddl_queue WHERE query LIKE '%taken ON CLUSTER%DROP PARTITION%' AND status = 'Finished' AND exception_code = 0"
+    assert node1.query(reports) == "2\n"
+    node1.query("DROP TABLE taken ON CLUSTER both SYNC")
+
+
+def test_replicas_in_two_shards_of_a_cluster():
+    """The two servers have the same table, but the cluster lists them as two shards, so each one gets every statement. The first one executes it
+    for both. The other one was down, and must not execute the old statements when it comes back."""
+    node1.query(
+        "CREATE TABLE sharded ON CLUSTER shards (p UInt8, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') "
+        "PARTITION BY p ORDER BY p SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
+    )
+    node1.query("INSERT INTO sharded VALUES (1, 0), (2, 0)")
+    node2.stop_clickhouse()
+    rows = "SELECT p, v FROM sharded ORDER BY p"
+    for command, expected in (("DROP PARTITION 2", "1\t0\n"), ("UPDATE v = v + 1 WHERE 1", "1\t1\n")):
+        node1.query(f"ALTER TABLE sharded ON CLUSTER shards {command}", settings={"distributed_ddl_task_timeout": 0})
+        assert node1.query_with_retry(rows, retry_count=300, sleep_time=0.2, check_callback=lambda result: result == expected) == expected
+    node1.query("INSERT INTO sharded VALUES (2, 5)")
+    node2.start_clickhouse()
+
+    # The queue executes one entry after the other, so this waits for the statements on both servers.
+    node1.query("DROP TABLE IF EXISTS nothing ON CLUSTER both")
+    node1.query("SYSTEM SYNC REPLICA sharded")
+    assert node1.query("SELECT count() FROM system.mutations WHERE table = 'sharded'") == "1\n"
+    for node in (node1, node2):
+        node.query("SYSTEM SYNC REPLICA sharded")
+        assert node.query(rows) == "1\t1\n2\t5\n"
+    node1.query("DROP TABLE sharded ON CLUSTER shards SYNC")
 
 
 def test_objects_of_dropped_tables_are_deleted():
@@ -634,7 +778,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 18
+        assert len(incarnations) == 24
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)

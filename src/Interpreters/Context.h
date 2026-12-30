@@ -301,6 +301,7 @@ struct BackgroundTaskSchedulingSettings;
 #endif
 
 class ZooKeeperMetadataTransaction;
+struct OnClusterEntry;
 using ZooKeeperMetadataTransactionPtr = std::shared_ptr<ZooKeeperMetadataTransaction>;
 
 class AsynchronousInsertQueue;
@@ -878,6 +879,7 @@ protected:
                                                     /// to DatabaseOnDisk::commitCreateTable(...) or IStorage::alter(...) without changing
                                                     /// thousands of signatures.
                                                     /// And I hope it will be replaced with more common Transaction sometime.
+    std::shared_ptr<const OnClusterEntry> on_cluster_entry;
     ResetOnCopy<std::optional<UUID>> parent_table_uuid; /// See comment on setParentTable().
     ResetOnCopy<StopToken> ddl_query_cancellation; // See comment on setDDLQueryCancellation().
     ResetOnCopy<Coordination::Requests> ddl_additional_checks_on_enqueue; // See comment on setDDLAdditionalChecksOnEnqueue().
@@ -2420,6 +2422,12 @@ public:
     /// Detaches a copy of a query context from the transaction of that query.
     /// The transaction can be committed only once, so a nested query that must not commit it runs without it.
     void resetZooKeeperMetadataTransaction();
+
+    /// Only for a query from the queue of `ON CLUSTER` that one replica of each shard executes. The queue learns only after the query that it is
+    /// executed. If the server dies in between, another replica executes it again. An engine that must not do that marks the entry together with
+    /// the change, see `ZooKeeperMetadataTransaction::getExecutedTablePath`.
+    void setOnClusterEntry(std::shared_ptr<const OnClusterEntry> entry) { on_cluster_entry = std::move(entry); }
+    const std::shared_ptr<const OnClusterEntry> & getOnClusterEntry() const { return on_cluster_entry; }
 
     /// Tells DatabaseReplicated to make this query conditional: it'll only succeed if table with the given UUID exists.
     /// Used by refreshable materialized views to prevent creating inner tables after the MV is dropped.

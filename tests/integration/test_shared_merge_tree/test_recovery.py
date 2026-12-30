@@ -183,7 +183,7 @@ def test_each_shard_executes_an_update_once():
     node2.query("SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position")
     node1.query(update, settings=settings)
     wait_for(node2, "SELECT v FROM updates.t", "5\n")
-    node2.query("DETACH DATABASE updates")
+    node2.query("DETACH DATABASE updates SYNC")
     node2.query("SYSTEM DISABLE FAILPOINT smt_recovery_throw_before_position")
     node2.query("ATTACH DATABASE updates")
     check(5)
@@ -313,9 +313,9 @@ def test_shards_with_one_table():
     for shard, node in enumerate(nodes, start=1):
         node.query(f"CREATE DATABASE one_table ENGINE = Replicated('/clickhouse/databases/one_table', 's{shard}', '{{replica}}')")
     sync_database(node2, "one_table")
-    node2.query("DETACH DATABASE one_table")
+    node2.query("DETACH DATABASE one_table SYNC")
     node1.query(
-        "CREATE TABLE one_table.t (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{one}', '{replica}') ORDER BY k "
+        "CREATE TABLE one_table.t (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{one}', '{replica}') PARTITION BY k ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
         settings={"database_replicated_allow_replicated_engine_arguments": 1, "distributed_ddl_task_timeout": 0},
     )
@@ -350,57 +350,76 @@ def test_shards_with_one_table():
     for node, expected in zip(nodes, ("2\t3\t5\t6\n", "2\t3\t5\t6\n", "3\t3\t5\t6\n")):
         wait_for(node, "SELECT * FROM one_table.t", expected)
 
-    node3.query("TRUNCATE TABLE one_table.t", settings=settings)
-    node1.query("INSERT INTO one_table.t (k, v) VALUES (4, 0)")
-    for node, expected in zip(nodes, ("4\t0\t5\t6\n", "4\t0\t5\t6\n", "")):
-        sync_database(node, "one_table")
-        wait_for(node, "SELECT * FROM one_table.t", expected)
+    # The first shard stops before the first of its two commits, and goes on when the second one has finished the statement.
+    node1.query("INSERT INTO one_table.t (k, v) VALUES (4, 4)")
+    node1.query("SYSTEM ENABLE FAILPOINT smt_drop_partition_pause_before_commit")
+    node3.query("TRUNCATE TABLE one_table.t", settings={"distributed_ddl_task_timeout": 0})
+    node1.query("SYSTEM WAIT FAILPOINT smt_drop_partition_pause_before_commit PAUSE")
+    entry = node3.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{log}'").strip()
+    reports = f"SELECT name FROM system.zookeeper WHERE path = '{log}/{entry}/finished' ORDER BY name"
+    wait_for(node1, reports, "s2|2\ns3|3\n")
+    node2.query("INSERT INTO one_table.t (k, v) VALUES (2, 0), (4, 0)")
+    node1.query("SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit")
+    wait_for(node1, reports, "s1|1\ns2|2\ns3|3\n")
+    for node, expected in zip(nodes, ("2\t0\t5\t6\n4\t0\t5\t6\n", "2\t0\t5\t6\n4\t0\t5\t6\n", "")):
+        wait_for(node, "SELECT * FROM one_table.t ORDER BY k", expected)
 
 
-def test_replica_repeats_statements_that_are_older_than_the_table():
-    """A new replica of the shard has made the tables from the newest definition. The old one was down and comes back with the log from before that."""
-    path = "/clickhouse/databases/older"
+@pytest.mark.parametrize("name", ["older", "older_and_not_asked"])
+def test_replica_repeats_statements_that_are_older_than_the_table(name):
+    """A new replica of the shard has made the tables from the newest definition. The old one was away and comes back with the log from before that.
+    The tables find out that they contain the statements, also if `DDLWorker` has not asked them."""
+    path = f"/clickhouse/databases/{name}"
     database = f"ENGINE = Replicated('{path}', '{{shard}}', '{{replica}}')"
     for shard, node in enumerate((node1, node2), start=1):
-        node.query(f"CREATE DATABASE older {database.replace('{shard}', f's{shard}')}")
-    sync_database(node2, "older")
-    node2.stop_clickhouse()
+        node.query(f"CREATE DATABASE {name} {database.replace('{shard}', f's{shard}')}")
+    sync_database(node2, name)
+    node2.query(f"DETACH DATABASE {name} SYNC")
 
     statements = {
-        "truncated": "TRUNCATE TABLE older.truncated",
-        "deleted": "DELETE FROM older.deleted WHERE 1",
-        "updated": "ALTER TABLE older.updated UPDATE v = v + 1 WHERE 1",
-        "altered": "ALTER TABLE older.altered ADD COLUMN c UInt64 DEFAULT 5",
+        "truncated": f"TRUNCATE TABLE {name}.truncated",
+        "deleted": f"DELETE FROM {name}.deleted WHERE 1",
+        "updated": f"ALTER TABLE {name}.updated UPDATE v = v + 1 WHERE 1",
+        "target": f"ALTER TABLE {name}.target DELETE WHERE v = 0",
+        "moved": f"ALTER TABLE {name}.moved MOVE PARTITION 1 TO TABLE {name}.target",
     }
+    if name == "older":
+        # Without the question of `DDLWorker`, this one fails, because the column exists.
+        statements["altered"] = f"ALTER TABLE {name}.altered ADD COLUMN c UInt64 DEFAULT 5"
     settings = {"distributed_ddl_task_timeout": 0}
     for table, statement in statements.items():
+        # `MOVE PARTITION` is refused for tables that can be recovered.
+        period = 0 if table in ("moved", "target") else 10000
         node1.query(
-            f"CREATE TABLE older.{table} (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k "
-            "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000",
+            f"CREATE TABLE {name}.{table} (k UInt64, v UInt64) ENGINE = SharedMergeTree PARTITION BY k ORDER BY k "
+            f"SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = {period}",
             settings=settings,
         )
         node1.query(statement, settings=settings)
 
     # The same server becomes the second replica of the other shard. It is the first one there that has the tables.
-    node1.query("DROP DATABASE older SYNC")
-    node1.query(f"CREATE DATABASE older {database.replace('{shard}', 's2')}")
-    sync_database(node1, "older")
+    node1.query(f"DROP DATABASE {name} SYNC")
+    node1.query(f"CREATE DATABASE {name} {database.replace('{shard}', 's2')}")
+    sync_database(node1, name)
     for table in statements:
-        node1.query(f"INSERT INTO older.{table} (k, v) VALUES (1, 0)")
+        node1.query(f"INSERT INTO {name}.{table} (k, v) VALUES (1, 0)")
 
-    node2.start_clickhouse()
-    sync_database(node2, "older")
+    if name != "older":
+        node2.query("SYSTEM ENABLE FAILPOINT ddl_worker_does_not_ask_the_table")
+    node2.query(f"ATTACH DATABASE {name}")
+    sync_database(node2, name)
     for table in statements:
         expected = "1\t0\t5\n" if table == "altered" else "1\t0\n"
         for node in (node1, node2):
-            node.query(f"SYSTEM SYNC REPLICA older.{table}")
-            assert node.query(f"SELECT * FROM older.{table}") == expected, table
+            node.query(f"SYSTEM SYNC REPLICA {name}.{table}")
+            assert node.query(f"SELECT * FROM {name}.{table}") == expected, table
 
     # Statements from after that are executed.
-    node2.query("TRUNCATE TABLE older.truncated")
-    node1.query("ALTER TABLE older.updated UPDATE v = v + 1 WHERE 1", settings={"mutations_sync": 2})
-    assert node1.query("SELECT count() FROM older.truncated") == "0\n"
-    assert node2.query("SELECT * FROM older.updated") == "1\t1\n"
+    node2.query(f"TRUNCATE TABLE {name}.truncated")
+    node1.query(f"ALTER TABLE {name}.updated UPDATE v = v + 1 WHERE 1", settings={"mutations_sync": 2})
+    assert node1.query(f"SELECT count() FROM {name}.truncated") == "0\n"
+    assert node2.query(f"SELECT * FROM {name}.updated") == "1\t1\n"
+    node2.query("SYSTEM DISABLE FAILPOINT ddl_worker_does_not_ask_the_table")
 
 
 def test_new_replicas_of_a_shard_read_different_definitions():

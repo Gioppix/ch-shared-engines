@@ -104,6 +104,9 @@ namespace
 /// Each one costs requests to Keeper, although memory says that there is something to merge.
 constexpr size_t max_partitions_in_round = 3;
 
+/// How long a table waits at most until it looks for a free slot again. Such a look reads only a counter of this server.
+constexpr double max_wait_for_slot_seconds = 10;
+
 /// A merge takes its slot of the pool only when its job exists in Keeper. Until then the assignment holds a place here, for all tables of the
 /// server. Otherwise many tables would see the same free slot, and all but one would give up the jobs that they have just created.
 class PlaceForAssignment : private boost::noncopyable
@@ -932,10 +935,17 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     /// The merge would be refused by the memory limit, and then its parts would have to wait.
     if (!canEnqueueBackgroundTask())
         return false;
+    /// After `return false`, a table waits longer each time, up to 10 minutes, as if it had no work. After a long load it would let the free
+    /// slots wait for about a tenth of the time that the load took.
+    auto wait_for_slot = [&]
+    {
+        assignee.postpone(/*refused_by_executor=*/ false, max_wait_for_slot_seconds);
+        return true;
+    };
     /// Without a free slot the merge could not be started, and until its job is given up, no other replica could take the parts.
     if (CurrentMetrics::get(CurrentMetrics::BackgroundMergesAndMutationsPoolTask)
         >= static_cast<CurrentMetrics::Value>(getContext()->getMergeMutateExecutor()->getMaxTasksCount()))
-        return false;
+        return wait_for_slot();
     const auto joined = session->tryGetJoined();
     if (!joined)
         return false;
@@ -952,7 +962,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     /// Only now, or tables without work would take the places. It is given back when the merge has its slot, or if there is none.
     const PlaceForAssignment place(getContext()->getMergeMutateExecutor()->getMaxTasksCount());
     if (!place)
-        return false;
+        return wait_for_slot();
 
     /// If Keeper is short of memory, inserts and signs of life are more important than jobs.
     auto permit = SharedMergeTreeKeeperBackoff::get(*joined->keeper)->tryStart();

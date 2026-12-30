@@ -5,6 +5,7 @@
 #include <Storages/MergeTree/MergeTreeBackgroundExecutor.h>
 #include <Storages/IStorage.h>
 
+#include <optional>
 #include <pcg_random.hpp>
 #include <Parsers/StorageID.h>
 
@@ -68,7 +69,8 @@ public:
     bool start();
     void trigger();
     /// `refused_by_executor`: the executor had no free slot, so retry after the first backoff step, not the idle backoff.
-    void postpone(bool refused_by_executor = false);
+    /// `max_sleep_seconds`: do not sleep longer than that, however often there was nothing to do.
+    void postpone(bool refused_by_executor = false, std::optional<double> max_sleep_seconds = {});
     void finish();
 
     /// Update the cached storage ID after a table rename,

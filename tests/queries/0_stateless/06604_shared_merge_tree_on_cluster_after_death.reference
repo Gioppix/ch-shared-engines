@@ -1,0 +1,32 @@
+-- recovery period 0
+4	14
+3	10
+4	15
+4	15
+2	7
+2	10
+mutation, mutation, alter, replace, replace, detach, attach, drop, move out
+2	30
+-- recovery period 10000
+4	14
+3	10
+4	15
+4	15
+3	12
+1	5
+mutation, mutation, alter, replace, replace, detach, attach, drop
+2	30
+-- statements that find nothing to change are marked too, because rows can come before the second attempt
+7
+-- the table looks itself
+3	31
+-- the queue deletes the entry, and with it the mark, while the server stands before the first of several commits
+6	66
+-- refused, because it would have several commits
+it has several commits
+it has several commits
+it has several commits
+3	31
+-- a mutation that fails after its commit is an error, although the entry is marked
+Cannot parse string 'abc' as UInt64
+1	0

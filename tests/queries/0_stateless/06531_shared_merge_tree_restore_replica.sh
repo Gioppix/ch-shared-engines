@@ -126,7 +126,7 @@ sql "SET distributed_ddl_output_mode = 'none'; ATTACH TABLE $db.r4"
 # SYSTEM DROP DATABASE REPLICA has stopped after its first step. After the next start, the database does not run queries of other servers.
 $CLICKHOUSE_KEEPER_CLIENT -q "set '$db_path/replicas/s1|r1' 'DROPPED'"
 restore "$db.r4" "is marked as dropped"
-sql "DETACH DATABASE $db"
+sql "DETACH DATABASE $db SYNC"
 sql "ATTACH DATABASE $db"
 restore "$db.r4" "is marked as dropped"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path4/members'"
