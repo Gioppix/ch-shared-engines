@@ -173,7 +173,8 @@ public:
         const std::function<void()> & check_cancelled = {}) const;
 
     /// Only after the object storage has decided for this table. False if the reservation has gone, see `readReservation` and `tryOpen`.
-    bool publishRecoveredTable(zkutil::ZooKeeper & keeper, const Reservation & reservation) const;
+    bool publishRecoveredTable(
+        zkutil::ZooKeeper & keeper, const Reservation & reservation, const SharedMergeTree::RecoveredTree & tree) const;
 
     /// Only after the decision for something else. Then no worker can add anything to the tree. False if the reservation has gone.
     static bool abandonRecovery(zkutil::ZooKeeper & keeper, const String & table_path, const Reservation & reservation);

@@ -139,9 +139,9 @@ sql "SYSTEM RECONNECT ZOOKEEPER"
 wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'alive' AND version > 0"
 sql "SELECT count() FROM t"
 expect TABLE_IS_READ_ONLY "INSERT INTO t VALUES (1)"
-# Another table that wants the name waits for the next sign, and does not get it.
+# Another table of this server does not get the name. One of another server waits for the next sign, see `test_shared_merge_tree/test.py`.
 sql "CREATE TABLE other (k UInt64) ENGINE = SharedMergeTree('$path/t', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'" |
-    grep -o "its owner has shown up again" | head -n 1
+    grep -o "which this server still has" | head -n 1
 [[ $(get_epoch t) == "$epoch" ]] || echo "the epoch has changed"
 sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"

@@ -6,6 +6,7 @@
 #include <IO/ReadHelpers.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ProcessList.h>
 #include <Parsers/StorageID.h>
 #include <Storages/DropPostponedException.h>
@@ -20,6 +21,7 @@
 #include <Common/ErrnoException.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/Hex.h>
 #include <Common/LocalDateTime.h>
 #include <Common/SipHash.h>
 #include <Common/Stopwatch.h>
@@ -535,6 +537,15 @@ void SharedMergeTreeSession::createOrJoin(
         if (opened.member)
         {
             const bool is_foreign = !belongsTo(*opened.member, identity);
+            const UUID uuid_of_member{unhexUInt<UInt128>(opened.member->table_uuid.data())};
+            /// This server still has the other table: its `DROP` waits, or it is detached. The new one would get all its rows, and the other one
+            /// would be without a name after `UNDROP TABLE` or `ATTACH TABLE`. The catalog keeps the UUID until the data of a table is removed.
+            if (is_foreign && opened.member->server == identity.server && DatabaseCatalog::instance().hasUUIDMapping(uuid_of_member))
+                throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
+                    "Replica {} of the table at {} already exists. It belongs to the table with the UUID {}, which this server still has. If that one "
+                    "was dropped, wait until it is gone from `system.dropped_tables`, or use UNDROP TABLE and then DROP TABLE ... SYNC. If it is "
+                    "detached, use ATTACH TABLE first. Or create the new table with another path",
+                    identity.replica, identity.table_path, uuid_of_member);
             if (is_foreign && opened.member_active)
                 throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
                     "Replica {} of the table at {} already exists and is active. It belongs to the server {}. "
@@ -667,8 +678,9 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Def
     {
         const auto path = table.logPath(recovery.position);
         String data;
+        String format;
         /// Entries are removed only after recovery was turned on, so somebody else was faster.
-        if (!keeper.tryGet(path, data))
+        if (!keeper.tryGet(path, data) || !keeper.tryGet(table.tablePath() + "/format", format))
             return;
         const auto entry = parseRecord<LogEntry>(data);
         if (entry.id != recovery.id)
@@ -677,6 +689,8 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Def
 
         TableState nothing;
         nothing.incarnation = table.getMarker().incarnation;
+        /// Only a replica can add one, and nobody joins before recovery is on.
+        nothing.features = parseRecord<SharedMergeTree::Format>(format).features;
         nothing.generation = recovery.generation;
         nothing.definition = definition.create_query;
         StateFold fold(std::move(nothing), definition.token_window);

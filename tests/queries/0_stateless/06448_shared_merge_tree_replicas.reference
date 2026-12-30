@@ -22,6 +22,7 @@ r1	0	0
 r2	1	1
 r1	0	1	1	
 -- another table takes the name of a replica that is gone
+(REPLICA_ALREADY_EXISTS)
 r2	0	1	1	
 r1	1	1
 r2	0	0

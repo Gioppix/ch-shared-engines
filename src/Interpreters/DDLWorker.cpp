@@ -1224,11 +1224,21 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
                               "another server has executed it", task.entry_name, storage->getStorageID().getNameForLogs());
                 /// Whoever has executed it can have died before the change was safe. `processTask` waits only for a `Replicated` database.
                 if (!is_replicated_database_task)
-                    storage->waitForDurability(180'000, [this]
+                {
+                    try
                     {
-                        if (stop_flag)
-                            throw Exception(ErrorCodes::UNFINISHED, "The server is shutting down");
-                    });
+                        storage->waitForDurability(180'000, [this]
+                        {
+                            if (stop_flag)
+                                throw Exception(ErrorCodes::UNFINISHED, "The server is shutting down");
+                        });
+                    }
+                    catch (Exception & e)
+                    {
+                        e.addMessage("The table {} has the change of this statement nevertheless", storage->getStorageID().getNameForLogs());
+                        throw;
+                    }
+                }
                 task.execution_status = ExecutionStatus(0);
                 task.ops.push_back(create_shard_flag);
                 if (auto op = task.getOpToUpdateLogPointer())
