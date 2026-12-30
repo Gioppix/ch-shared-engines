@@ -2,7 +2,12 @@
 
 This document extends `ARCHITECTURE.md` in the same directory. "Section" followed by a number means a section there. The layout constraints C1 to C13 in section 19 are what this design needs from the first format version.
 
-**Status on 2026-12-26:** design only. It must be merged before any change enables the deletion of blobs in a table that can be recovered, which means a table where `T/recovery` is not `off`. It becomes milestone M15.
+**Status on 2026-12-30:** built for tables that are created with it, R1 to R6b in "Order of the work". It is off by default, and its format is still a draft. This document also describes what does not exist yet:
+
+- turning recovery on or off for a table that exists, and a move of parts between two tables if one of them has recovery. Both are refused, see "Interaction with garbage collection"
+- joining from `segment` objects, see "Joining with many parts"
+- `SYSTEM RESTORE REPLICA ... FROM DROPPED`, the way back after a `DROP TABLE` by mistake
+- the sweep for blobs without an owner in a table with recovery. Until then they stay in the bucket
 
 Keeper with three nodes survives the loss of one. This document is about losing all of them, or getting an old snapshot back.
 
@@ -11,7 +16,7 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 | Data | After recovery |
 |---|---|
 | Inserts up to the recovery position | back, automatically |
-| Inserts acknowledged after it, normally those of about the last 30 s | the blobs are found and offered as detached parts. The operator decides |
+| Inserts acknowledged after it, normally those of about the last 30 s | **not back by themselves.** The blobs are found and offered as detached parts, and the rows come back only when the operator attaches these parts (step 5 of "Operator procedure") |
 | `DROP`, `TRUNCATE`, `DETACH`, `ATTACH`, `RESTORE`, `REPLACE`, `ALTER`, mutations, `KILL MUTATION`, lightweight updates and deletes, `DROP TABLE`, `OPTIMIZE` | an acknowledged statement is never undone. A statement that has waited for its mutation or merge returns when the object storage has the result, too |
 | `MOVE PARTITION TO TABLE` | the same, and it happens in both tables or in neither |
 | Merges and mutations of single parts after the position, if nobody has waited for them | run again, their sources are still there. With a function that is not deterministic, a repeated mutation can give another result than queries saw before |
@@ -29,7 +34,7 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 | A server that commits, for each table | 2 `GET` in at most four minutes, for the end of the generation and for `end` |
 | A `CREATE TABLE` or `SYSTEM RESTORE REPLICA` that gives a name an owner it did not have | 1 `PUT` and 1 `GET` before it returns, like a statement of the third row. Not the `CREATE TABLE` that makes a new table |
 
-**The 30 s are a schedule, not a limit.** While object storage throttles or fails, the recovery position falls behind. The delay is the age of the first entry that it lacks. It is shown as `recovery_delay` in `system.shared_merge_tree_epochs`, and the metric `SharedMergeTreeMaxRecoveryDelay` raises an alert. The log then grows, and beyond the limit of section 10 inserts are delayed and then rejected. The table setting `shared_merge_tree_insert_waits_for_recovery` (off by default) lets inserts wait for the position too, like the statements of the third row. Then every acknowledged insert comes back automatically, for the price of that row. A period of 0 turns recovery off for a table: then only the objects `table` and `end` are written, and neither statements nor cleaning wait.
+**The 30 s are a schedule, not a limit.** While object storage throttles or fails, the recovery position falls behind. The delay is the age of the first entry that it lacks. It is shown as `recovery_delay` in `system.shared_merge_tree_epochs`, and the metric `SharedMergeTreeMaxRecoveryDelay` raises an alert. The log then grows, and beyond the limit of section 10 inserts are delayed and then rejected. Inserts never wait for the position, and no setting changes that. A period of 0 turns recovery off for a table: then only the objects `table` and `end` are written, and neither statements nor cleaning wait.
 
 ## What is written
 
@@ -152,7 +157,7 @@ Every `<root>` has a random `root id`. It is stored in `<root>/id`, in `T/table-
 - Any writer may finish any earlier move, whoever started it. All it needs is in Keeper.
 - No lock is held while waiting for an earlier move.
 
-An `op` object is deleted when the bases of both tables include its entries. After `closed` exists, no `op` object of this root is deleted any more, since a table that is recovered later may need it. `closed` and `cut` are **permanent**: a writer of the old Keeper may look for `closed` after any time. If only one of the tables has recovery on, there is no `op` object: rows are protected by the table they are in. Two tables on different disks can be moved between only if at most one has recovery on. The multi of the move checks the versions of both `T/recovery` nodes, so the mode cannot change in between. Until this is implemented, a move between two tables with recovery is rejected.
+An `op` object is deleted when the bases of both tables include its entries. After `closed` exists, no `op` object of this root is deleted any more, since a table that is recovered later may need it. `closed` and `cut` are **permanent**: a writer of the old Keeper may look for `closed` after any time. If only one of the tables has recovery on, there is no `op` object: rows are protected by the table they are in. Two tables on different disks can be moved between only if at most one has recovery on. The multi of the move checks the versions of both `T/recovery` nodes, so the mode cannot change in between. Until this is implemented, a move is refused if one of the two tables has recovery.
 
 ## Interaction with garbage collection
 
@@ -160,7 +165,7 @@ The rule in section 10 has one more condition: a part retired by entry `N` is de
 
 **References.** The condition belongs to the table whose record is retired. A reference of a record is released only when that record is reclaimable, so only after the recovery position of **its** table has passed it and the generation of that table is not closed. If tables share blobs one day (section 7), this protects the blobs of the other table too.
 
-**Recovery on or off** is a property of each table. `T/recovery` has four states: `off`, `starting`, `on` and `stopping`. A move between two tables commits only if both are `off` or `on`, which it checks in its multi.
+**Recovery on or off** is a property of each table. `T/recovery` has four states: `off`, `starting`, `on` and `stopping`. A move between two tables commits only if both are `off` or `on`, which it checks in its multi. **Only the first point below is built.** So today a table is `off` for good, or it is `starting` and then `on` for good, and a move needs two tables that are `off`.
 
 - *A table that is created with recovery on* is the simple case, and the first one to be built. `CREATE` puts the feature `recovery` (until its formats are frozen `recovery draft`, see "Order of the work") into `T/format` and creates `T/recovery` as `starting` with generation 1, position 0 and the `id` of entry 0. So the `create` entry is the entry `E` of the steps below, and every epoch of the table begins after it. No epoch has to be replaced, and nothing is read from Keeper: the first state is the fold of entry 0 alone. **Whoever wants to join finds `starting` and does this first:** write the state as a candidate, then `start-1`, set `on` in a multi that also checks the marker `table-<incarnation>` by its `czxid`, and read the table again. Nobody joins while the state that was read says `starting`, also not after a failed set. So **no epoch exists before `on`, and nothing can be committed**. Otherwise an insert could be acknowledged that no recovery ever finds, because a generation without `start` was never on. `CREATE` returns when the state is `on`. If it fails before that, the table exists without a replica, and the next `CREATE` at this path goes on, whoever sends it. If Keeper is lost between `start-1` and `on`, an empty table can be recovered, which does no harm. This is enough only because the state never goes back: when recovery can be turned off and on again for a table that exists, replicas have joined already, and every commit has to check the state.
 - *Turning on* for a table that exists has to draw a line through the history, since entries from before may already be trimmed. It is the same for every generation:
@@ -349,7 +354,7 @@ If the copy is from the middle of a `DROP TABLE`, the table is in `dropped_table
 
 ## Joining with many parts
 
-A joining replica may read `segment` objects instead of single parts: list the names in Keeper, take record and small files from the segments **by name**, and read only what is missing from Keeper and the parts. This is safe because the record behind a name never changes (I7) and Keeper alone decides which names are live. A missing segment is only a cache miss. At 100,000 parts this is about 100 `GET` requests instead of 100,000 (*estimate*).
+**Not built.** A replica reads all records from Keeper. Later, a joining replica may read `segment` objects instead of single parts: list the names in Keeper, take record and small files from the segments **by name**, and read only what is missing from Keeper and the parts. This is safe because the record behind a name never changes (I7) and Keeper alone decides which names are live. A missing segment is only a cache miss. At 100,000 parts this is about 100 `GET` requests instead of 100,000 (*estimate*).
 
 ## Operator procedure
 
@@ -357,7 +362,7 @@ A joining replica may read `segment` objects instead of single parts: list the n
 2. Start a new, empty Keeper, then one server.
 3. Read `system.shared_merge_tree_recoverable`: position, time, rows, and whether other tables share blobs. Compare the list with the tables that you expect. A table whose disk was defined only in its statement (`disk = disk(...)`) is missing there if no server has the statement any more, because no server knows the disk. For such tables, first define a disk with the same endpoint and prefix in the configuration of the server.
 4. For each table: `SYSTEM RESTORE REPLICA`. **If the servers still have their disks, their own definitions are used**, and nothing else is needed: the settings of a table are local, and each server has its own. If the local definition is lost too, first run the `ATTACH TABLE` statement from the column `attach_query` of that system table, after you have looked at it (see "The definition after a total loss"). `ATTACH` never creates anything in Keeper: the table is readonly until it is restored. `CREATE` would be refused by the check above.
-5. Compare the row counts. Look at `system.detached_parts` with the reason `unconfirmed` and attach or drop them.
+5. Compare the row counts. **After a complete loss of Keeper, confirmed inserts of about the last 30 seconds come back only when you attach the offered parts:** look at `system.detached_parts` with a reason that begins with `unconfirmed`, and attach or drop each of them.
 6. Start the other servers.
 7. Release the old incarnations with `SYSTEM RELEASE LOST TABLE`, one statement for each table.
 
@@ -505,11 +510,11 @@ An object of an earlier step that still exists after one of a later step is miss
 | R5 | `SYSTEM RESTORE REPLICA`, uncertain inserts, the check in `CREATE`, `system.shared_merge_tree_recoverable`, a drill in the tests that wipes Keeper. **Before the statement exists:** the writer of `alive` | R4 |
 | R6a | Cleaning up a table that was dropped and never recovered: `end` says `dropped`, and there is no `predecessors` and no `attempt-...`. Everything else stays | R4, dropped tables (M7) |
 | R6b | Cleaning up after a recovery: the release, lost attempts, references of the recovered table, `foreign`. For the way back after a `DROP TABLE` by mistake: `after-drop`, and the key `returnable` in `dropped_tables`, which keeps older versions away. The statement for it (`SYSTEM RESTORE REPLICA ... FROM DROPPED`) can come later, because it needs no other format. | R5, M8, sweeps (M7), `DETACH` and `ATTACH` (M10) |
-| R7 | Turning recovery on and off for a table that exists, and `op` objects for moves | R4, features in `T/format` (M14), moves (M10) |
+| R7 | Turning recovery on and off for a table that exists, and `op` objects for moves. **Not planned:** a new table with recovery can take over the parts with `ATTACH PARTITION ALL FROM` | R4, features in `T/format` (M14), moves (M10) |
 
 **Until these formats are complete, the feature is called `recovery draft` in `T/format` and in the epochs.** A server that knows only a part of them would take the rest for damage, for example the tokens in an `attach` entry of a recovered table (found by judge-opus). The draft promises nothing between two versions, also not between two states of `master`: a table with it has to be dropped with the version that has made it.
 
-**Recovery stays off by default** (`shared_merge_tree_recovery_period_seconds` = 0) until its formats are frozen, after R5 and all of R6. One change does everything together: it gives the feature the name `recovery` (`Format::recovery`), which no version before has ever named as supported, it no longer accepts the draft, and it sets the default to 30. Until R6b is merged, the objects of a table that was recovered, or that somebody has tried to recover, are not deleted by anybody.
+**Recovery stays off by default** (`shared_merge_tree_recovery_period_seconds` = 0) until its formats are frozen, after R5 and all of R6. One change does everything together: it gives the feature the name `recovery` (`Format::recovery`), which no version before has ever named as supported, it no longer accepts the draft, and it sets the default to 30.
 
 ## Open questions
 
