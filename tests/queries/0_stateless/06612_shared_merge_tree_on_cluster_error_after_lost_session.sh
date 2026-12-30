@@ -89,8 +89,8 @@ function end()
 echo "-- another server has committed the statement, and stopped before it could report that"
 begin committed
 update_on_other_server committed
-keeper "create '$queue/$entry/executed_tables' ''"
-keeper "create '$queue/$entry/executed_tables/incarnation' ''"
+keeper "create '$queue/$entry/executed_tables' 'other'"
+keeper "create '$queue/$entry/executed_tables/incarnation' 'other'"
 end committed
 
 echo "-- another server executes the statement after an attempt of this one"
