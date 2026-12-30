@@ -183,6 +183,7 @@ Everything is under `T`, except references between parts, which are global so th
 | `<root>/dropped_tables/<incarnation>` | persistent | the same data for dropped tables whose blobs are not all deleted, also for lost ones that were released after a recovery |
 | `<root>/dropped_tables/<incarnation>/cleaner` | ephemeral | lease of the server that deletes them. It only saves double work, and its `ctime` is the time of Keeper |
 | `<root>/alive/<hash>` | persistent, empty | whose turn it is to write the object `alive` of `RECOVERY.md`. Its version is raised before each write. The hash is of the place in the object storage |
+| `<root>/marks/<hash>` | persistent: `number`, `id`, `previous id` | the last mark that was announced for this place. The object storage has the same marks, and nothing of a table with recovery is deleted before the two were compared, see "If Keeper starts with an older copy of its data" in `RECOVERY.md` |
 
 A fence id is `<epoch>-f<counter>`. Each kind of an epoch has its own counter.
 
