@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-parallel, long
+# no-fasttest: needs S3
+# no-parallel: enables a failpoint, which works for all tables of the server, and ends its session with Keeper
+# long: a server writes a mark every 30 seconds
+
+# The client also prints log messages of the server, and one of them can name another error than the statement.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+# In a new session with Keeper, a round of cleaning that somebody has asked for waits for the next mark. It is repeated soon, and not only
+# after the period, also if an entry of the log arrives before the round ends.
+
+path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
+root=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.server_settings WHERE name = 'shared_merge_tree_root_path'")
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
+}
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_requested_round"' EXIT
+
+function wait_for()
+{
+    local end=$((SECONDS + 120))
+    while ((SECONDS < end)); do
+        [[ $(sql "$1") == 1 ]] && return
+        sleep 0.1
+    done
+    echo "timeout: $1"
+}
+
+sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, old_parts_lifetime = 0,
+        cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+sql "SYSTEM STOP CLEANUP t"
+for k in 1 2; do sql "INSERT INTO t VALUES ($k)"; done
+sql "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1"
+# The cleaner never removes the newest entry of the log.
+sql "INSERT INTO t VALUES (3)"
+garbage="system.shared_merge_tree_garbage WHERE database = currentDatabase() AND table = 't'"
+wait_for "SELECT countIf(state = 'ready') = 2 FROM $garbage"
+wait_for "SELECT count() > 0 FROM system.zookeeper WHERE path = '$root/marks'"
+
+sql "SYSTEM RECONNECT ZOOKEEPER"
+wait_for "SELECT count() FROM system.zookeeper WHERE name = 'active' AND path IN (
+        SELECT concat('$path/epochs/', name) FROM system.zookeeper WHERE path = '$path/epochs')
+    AND ephemeralOwner = (SELECT client_id FROM system.zookeeper_connection WHERE name = 'default')"
+wait_for "SYSTEM SYNC REPLICA t; SELECT 1"
+sql "SYSTEM ENABLE FAILPOINT smt_cleaner_pause_after_requested_round"
+sql "SYSTEM START CLEANUP t"
+timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_cleaner_pause_after_requested_round PAUSE" || echo "timeout"
+sql "INSERT INTO t VALUES (4)"
+sql "SYSTEM SYNC REPLICA t"
+sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_requested_round"
+
+wait_for "SELECT count() = 0 FROM $garbage"
+sql "SELECT count(), sum(k) FROM t"
