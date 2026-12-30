@@ -55,6 +55,7 @@ function find_objects()
         FROM system.zookeeper WHERE path = '$root/tables' AND name = '$incarnation'")
     bucket=$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")
     url="$bucket$(sql "SELECT extract(value, 'prefix: ([^\\n]*)') FROM system.zookeeper WHERE path = '$root/tables' AND name = '$incarnation'")/"
+    url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
 }
 
 # The objects of the parts whose uid begins like this, for example `i` for an insert.
