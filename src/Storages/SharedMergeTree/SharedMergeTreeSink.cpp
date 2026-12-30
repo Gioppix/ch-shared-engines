@@ -506,6 +506,8 @@ bool SharedMergeTreeSink::removeDuplicates(NewPart & new_part, const Strings & d
             element.table_name = table_id.table_name;
             element.table_uuid = table_id.uuid;
             element.partition_id = partition_id;
+            element.partition = new_part.block.partition.serializeToString(
+                MergeTreePartition::adjustPartitionKey(metadata_snapshot, context).sample_block);
             element.part_format = {MergeTreeDataPartType::Unknown, MergeTreeDataPartStorageType::Unknown};
             element.deduplication_block_ids = duplicates;
             element.rows = rows;
