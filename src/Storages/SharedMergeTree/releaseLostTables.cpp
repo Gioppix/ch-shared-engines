@@ -41,6 +41,9 @@ size_t releaseLostTables(
         const auto right = findRecoveryRight(predecessor.incarnation, marker.root_id, get_objects);
         if (!right.obstacle.empty())
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot release the lost table {}: {}", predecessor.incarnation, right.obstacle);
+        if (right.last_incarnation != marker.incarnation)
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "Cannot release the lost table {}: it goes on as {} and not as {}",
+                predecessor.incarnation, right.last_incarnation.value_or("none"), marker.incarnation);
         auto & other = others.emplace_back(table.getRegistry());
         other.incarnation = predecessor.incarnation;
         other.root_id = predecessor.root_id;

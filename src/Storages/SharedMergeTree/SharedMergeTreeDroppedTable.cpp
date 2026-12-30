@@ -193,11 +193,25 @@ void SharedMergeTreeDroppedTable::registerOthers(
     }
 }
 
+void SharedMergeTreeDroppedTable::checkIsKnown(zkutil::ZooKeeper & keeper, const std::optional<String> & last_incarnation) const
+{
+    if (!last_incarnation || *last_incarnation == registry.incarnation)
+        return;
+    /// In this order: `DROP TABLE` moves it from the first one to the second one.
+    for (const auto & node : {root + "/tables/" + *last_incarnation, listPath(root) + "/" + *last_incarnation})
+        if (keeper.exists(node))
+            return;
+    throw Exception(ErrorCodes::METADATA_MISMATCH,
+        "The table {} goes on as {}, but Keeper does not know that one, so the data stays. Keeper has probably started with an older copy of its data",
+        registry.incarnation, *last_incarnation);
+}
+
 SharedMergeTreeKeeper::UIDs SharedMergeTreeDroppedTable::findUnused(
-    zkutil::ZooKeeper & keeper, const UIDs & uids, const HasGivenUp & has_given_up) const
+    zkutil::ZooKeeper & keeper, const UIDs & uids, const HasGivenUp & has_given_up, const std::optional<String> & last_incarnation) const
 {
     const auto session_id = keeper.getClientID();
     checkIsDropped(keeper);
+    checkIsKnown(keeper, last_incarnation);
 
     UIDs result;
     const Strings all(uids.begin(), uids.end());

@@ -211,9 +211,7 @@ Otherwise start at the beginning:
    **A part can also have blobs of another table**, the one before the source, if the source was recovered itself. If that owner is not in `<root>/dropped_tables` of this Keeper, nobody deletes its blobs. The registry is read before the candidate is written, and every multi of step 7 that creates such a reference checks that the owner is still not there. If the owner **is** there, for example because it was released, look for a reference in `<root>/refs/<owner uid>` whose content names the source:
 
    - There is one: refer to the blob like to any other, and check that node by its `czxid` in the multi that creates the new reference. Nobody releases it, because the generation of the source is closed, and the cleaner of dropped tables keeps every uid that has a reference.
-   - There is none, because Keeper came back from an older snapshot: the blob can go at any moment. Copy it like those of uncertain inserts, and refuse the recovery if one is missing.
-
-   *Until a table can be released (R6), no owner gets there, and the statement refuses both cases.*
+   - There is none, because Keeper came back from an older snapshot: the blob can go at any moment, so the attempt is given up.
 
    The source itself is not looked up there, `end` decides: a drop writes `end` before it removes any record. If the drop was first, step 8 finds `dropped` and gives up. If the recovery was first, the drop finds a successor and deletes nothing.
 6. **Fix the state:** write a candidate for generation 1, position 0 of the new incarnation. It names every part, old and copied. Then write `start-1` with its name. If `start-1` exists already, another worker was faster: **use the candidate it names**. The own one has lost. It stays until the incarnation is cleaned, or is deleted together with old bases, and nobody ever reads it. Then write the entry in the index by path. The candidate of a recovery also has the keys `created` and `replica`: when and by whom it was written.
@@ -284,6 +282,7 @@ Both are permanent, so it does not matter how long ago they were read. A holder 
 2. Follow `end` from successor to successor, until an incarnation has no successor. If `end` says `dropped`, `after-drop` can name a successor, too.
 3. The side that has the right is the **root** of that last incarnation. It is the `root id` in the `end` that names it. If nothing names it, it is the `root id` in its own `end`, or in its `table` object, which exists as long as there is no `end`.
 4. The worker may go on if this is its own root, **and** the last incarnation says `dropped` or its newest generation is not `closed`.
+5. **Its Keeper has to know the last incarnation**, in `<root>/tables` or `<root>/dropped_tables`, unless `after-drop` says `deleted`. If Keeper starts with an older copy of its data, it has the same `root id`, but it can lack this incarnation and its references. Then all objects of the dropped table look unused, although the last one needs some (found by judge-opus). Its references are older than its registration, so a session that sees the registration sees them, too. No such rule is needed for the references of others that were given up: parts are copied between tables, so only incarnations of the same chain hold references to these objects.
 
 If a look fails, or anything does not match, it does nothing.
 

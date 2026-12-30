@@ -99,9 +99,11 @@ protected:
 
     static bool nobodyHasGivenUp(const String &, bool) { return false; }
 
-    std::set<String> findUnused(const UIDs & uids, const SharedMergeTreeDroppedTable::HasGivenUp & has_given_up = nobodyHasGivenUp) const
+    std::set<String> findUnused(
+        const UIDs & uids, const SharedMergeTreeDroppedTable::HasGivenUp & has_given_up = nobodyHasGivenUp,
+        const std::optional<String> & last_incarnation = {}) const
     {
-        const auto found = open().findUnused(*zk, uids, has_given_up);
+        const auto found = open().findUnused(*zk, uids, has_given_up, last_incarnation);
         return {found.begin(), found.end()};
     }
 
@@ -149,7 +151,7 @@ TEST_F(SharedMergeTreeDroppedTableTest, OnlyACompletelyDroppedTable)
     const auto table = open();
     zk->remove(node());
     zk->create(node(), serializeRecord(registry), zkutil::CreateMode::Persistent);
-    EXPECT_EQ(errorOf([&] { table.findUnused(*zk, uids, nobodyHasGivenUp); }), ErrorCodes::METADATA_MISMATCH);
+    EXPECT_EQ(errorOf([&] { table.findUnused(*zk, uids, nobodyHasGivenUp, {}); }), ErrorCodes::METADATA_MISMATCH);
 
     auto wrong = registry;
     wrong.incarnation = String(32, 'e');
@@ -222,6 +224,28 @@ TEST_F(SharedMergeTreeDroppedTableTest, ReferencesThatWereGivenUp)
     EXPECT_EQ(asked, (std::set<std::pair<String, bool>>{{dropped, true}, {gone, false}}));
     EXPECT_EQ(zk->getChildren("/smt/refs/" + uid('1', 3)), Strings{uid('2', 4)});
     EXPECT_EQ(findUnused(uids, [](const String &, bool) { return true; }), (std::set<String>{uid('1', 1), uid('1', 2)}));
+}
+
+TEST_F(SharedMergeTreeDroppedTableTest, OlderCopyOfKeeper)
+{
+    /// Another table goes on with this one, but this Keeper has never had it. So it does not have its references either.
+    const String last(32, 'd');
+    const auto own = uid('1', 0);
+    addReference(own, uid('1', 1), referenceOf(incarnation));
+    auto find = [&] { return findUnused({own, uid('1', 2)}, nobodyHasGivenUp, last); };
+    EXPECT_EQ(errorOf(find), ErrorCodes::METADATA_MISMATCH);
+    EXPECT_TRUE(zk->exists("/smt/refs/" + own + "/" + uid('1', 1)));
+
+    for (const String list : {"/smt/tables/", "/smt/dropped_tables/"})
+    {
+        zk->create(list + last, "", zkutil::CreateMode::Persistent);
+        EXPECT_EQ(find(), (std::set<String>{own, uid('1', 2)}));
+        zk->remove(list + last);
+        EXPECT_EQ(errorOf(find), ErrorCodes::METADATA_MISMATCH);
+    }
+    /// Nobody goes on with it, or it is the last one itself.
+    EXPECT_EQ(findUnused({own}), std::set<String>{own});
+    EXPECT_EQ(findUnused({own}, nobodyHasGivenUp, incarnation), std::set<String>{own});
 }
 
 TEST_F(SharedMergeTreeDroppedTableTest, RegisterOthers)

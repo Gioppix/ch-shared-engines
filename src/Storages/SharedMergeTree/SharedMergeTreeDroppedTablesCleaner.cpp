@@ -294,6 +294,7 @@ private:
             /// Somebody can have brought it back a moment ago.
             recovery = checkRecovery(registry, root_id);
         }
+        table.checkIsKnown(keeper, recovery.right.last_incarnation);
         const bool has_attempts = registerRelatives(keeper, table, recovery);
 
         /// What is left after that belongs to other tables, too, or is an upload that arrives late.
@@ -443,13 +444,17 @@ private:
             SharedMergeTreeDroppedTable::UIDs uids;
             for (const auto & [uid, _] : batch)
                 uids.insert(uid);
-            const auto unused = table.findUnused(keeper, uids, has_given_up);
+            const auto last_incarnation = recovery.right.last_incarnation;
+            const auto unused = table.findUnused(keeper, uids, has_given_up, last_incarnation);
             /// After the last read from Keeper, because these objects decide who may delete. With recovery, the ones that are never deleted
             /// are enough. Without it, only a new list can show that nobody has recovered the table nevertheless.
             if (recovery.has_recovery)
                 recovery.right = checkRight(registry, root_id);
             else
                 recovery = checkRecovery(registry, root_id);
+            if (recovery.right.last_incarnation && recovery.right.last_incarnation != last_incarnation)
+                throw Exception(ErrorCodes::ABORTED, "The dropped table {} was recovered as {} meanwhile, so the next round looks again",
+                    registry.incarnation, *recovery.right.last_incarnation);
             if (!recovery.has_table)
                 throw Exception(ErrorCodes::CORRUPTED_DATA,
                     "The object {}recovery/{}/table of a dropped table is missing, so its data stays", prefix, registry.incarnation);

@@ -52,7 +52,13 @@ public:
     /// Which of the uids no other table uses. Nobody can begin to use them later: a new reference needs a record that uses the uid
     /// already, and such a record has a reference, too. The objects must have been listed before the call. Releases the references
     /// that the dropped table held itself, and those of tables that have given them up. Throws if the table is not completely dropped.
-    UIDs findUnused(zkutil::ZooKeeper & keeper, const UIDs & uids, const HasGivenUp & has_given_up) const;
+    /// `last_incarnation` is the one of `RecoveryRight`, see `checkIsKnown`.
+    UIDs findUnused(
+        zkutil::ZooKeeper & keeper, const UIDs & uids, const HasGivenUp & has_given_up, const std::optional<String> & last_incarnation) const;
+
+    /// Throws if this Keeper has never had the table that goes on with this one, because then it does not have its references either. They are
+    /// older than its registration, so whoever reads them after this sees all of them.
+    void checkIsKnown(zkutil::ZooKeeper & keeper, const std::optional<String> & last_incarnation) const;
 
     /// Registers other incarnations whose objects this side has to delete, too, as long as this one is registered. Those that are
     /// registered already stay as they are.

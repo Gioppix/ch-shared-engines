@@ -152,7 +152,8 @@ for incarnation in $first $second $third; do
     wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE incarnation = '$incarnation'"
 done
 # The registration of a predecessor can come after the one of the dropped table was seen to be gone.
-wait_for "SELECT count() = 0 FROM $(objects "{*/{$first,$second,$third}/*/*/*,recovery/{$first,$second,$third}/tabl*}")"
+wait_for "SELECT count() = 0 FROM $(objects "*/{$first,$second,$third}/*/*/*")"
+wait_for "SELECT count() = 0 FROM $(objects "recovery/{$first,$second,$third}/tabl*")"
 for incarnation in $first $second $third; do
     echo "$(count_blobs "$incarnation") $(show_recovery_objects "$incarnation")"
 done

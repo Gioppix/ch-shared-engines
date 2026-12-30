@@ -137,6 +137,8 @@ RecoveryRight findRecoveryRight(const String & incarnation, const String & root_
         else if (const auto end = objects.tryRead<GenerationEnd>(getGenerationEndName(*generation)); end && end->decision == "closed")
             result.obstacle = fmt::format("Somebody has begun to recover {}, the successor of the table {}", current, incarnation);
     }
+    if (result.obstacle.empty() && !(decision && decision->is_deleted))
+        result.last_incarnation = current;
     return result;
 }
 
