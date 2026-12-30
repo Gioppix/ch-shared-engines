@@ -656,7 +656,7 @@ def test_objects_of_dropped_tables_are_deleted():
 
     create("x", path)
     incarnation = node1.query(incarnation_of()).strip()
-    dropped = f"SELECT state, last_error LIKE '%can be recovered%' FROM system.shared_merge_tree_dropped WHERE incarnation = '{incarnation}'"
+    dropped = f"SELECT state, last_error LIKE '%that says that it was dropped%' FROM system.shared_merge_tree_dropped WHERE incarnation = '{incarnation}'"
     for k in range(3):
         node1.query(f"INSERT INTO x VALUES ({k})")
     # A table that can be recovered has more objects here from the beginning.
