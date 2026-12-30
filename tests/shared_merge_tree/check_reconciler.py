@@ -707,6 +707,7 @@ class AuditTest(unittest.TestCase):
         rewritten_objects=(),
         repeat=None,
         pause=lambda: None,
+        times=None,
     ):
         now = datetime(2026, 1, 1, tzinfo=timezone.utc)
         stat = SimpleNamespace(
@@ -772,8 +773,10 @@ class AuditTest(unittest.TestCase):
                 meanwhile()
                 gone.update(before - self.nodes.keys())
             later = modified + timedelta(seconds=30 * (bucket.inventory.call_count - 1))
+            seconds = times or {}
             return {
-                k: (len(v), later if k in rewritten_objects else modified, "etag") for k, v in self.objects.items()
+                k: (len(v), later if k in rewritten_objects else modified + timedelta(seconds=seconds.get(k, 0)), "etag")
+                for k, v in self.objects.items()
             }, uploads
 
         client = Mock()
@@ -2906,9 +2909,10 @@ class AuditTest(unittest.TestCase):
         }
         return lost, own + name
 
-    def audit_recovered(self):
-        # The tokens are there before the table.
-        return self.audit(creation_ids={"/t/deduplication_hashes/p_7": 0})
+    def audit_recovered(self, times=None):
+        # The tokens are there before the table, and the objects of the lost one before the recovery.
+        times = {f"recovery/{INC}/generation-0000000001": 10} | (times or {})
+        return self.audit(creation_ids={"/t/deduplication_hashes/p_7": 0}, times=times)
 
     def test_recovered_table(self):
         lost, first = self.recover()
@@ -2993,6 +2997,43 @@ class AuditTest(unittest.TestCase):
             self.assertIn(f"orphan {first.replace(NEXT, other)}", self.audit_recovered()[1])
         with patch.dict(self.nodes, {f"/root/refs/{UID}/{clone}": f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"}):
             self.assertIn("reference mismatch", self.audit_recovered()[1])
+
+    def test_inserts_that_are_not_offered(self):
+        """A confirmed insert that is newer than the state would be gone, and nobody would notice it."""
+        self.recover()
+        uid = UID.replace("-i0", "-i1")
+        blob = BLOB.replace("/i0/", "/i1/")
+        archive = self.objects[BLOB]
+        data = blob.removesuffix("0") + "1"
+
+        def manifest(size=4, files=(("a.bin", 0),), owner=uid):
+            blobs = "".join(f"blob: {blob.removesuffix('0')}{index}\t{size}\t{path}\n" for path, index in files)
+            return {data: encode(f"uid: {owner}\n{blobs}file: insert_tokens.txt\t0\n\n")}
+
+        message = f"{INC} had 1 finished inserts with {{}} objects and {{}} bytes that are not in its chain, but the first state of {NEXT} offers only 0: {uid}"
+        for name, objects, expected in (
+            ("packed", {blob: archive}, message.format(1, len(archive))),
+            ("full", {blob: b"data"} | manifest(), message.format(2, 4)),
+            ("packed with a manifest", {blob: archive} | manifest(len(archive), (("data.packed", 0),)), message.format(2, len(archive))),
+            # The client has no answer to these.
+            ("cut archive", {blob: archive[:20]}, ""),
+            ("no manifest", {blob: b"data"}, ""),
+            ("archive of a projection", {blob: pack({"data.bin": b"x"})}, ""),
+            # The server names these as damaged.
+            ("missing object", manifest(), ""),
+            ("wrong size", {blob: b"data"} | manifest(size=5), ""),
+            ("wrong owner", {blob: b"data"} | manifest(owner=UID), ""),
+        ):
+            with self.subTest(name=name), patch.dict(self.objects, objects):
+                status, found = self.audit_recovered()
+                self.assertEqual((status, found), (1, expected) if expected else (0, ""))
+                self.assertEqual("which has not finished or is damaged" in self.output.getvalue(), not expected)
+        # Of two inserts, one is offered.
+        with patch.dict(self.objects, {blob: archive, blob.replace("/i1/", "/i2/"): archive}):
+            self.assertIn(f"{INC} had 2 finished inserts", self.audit_recovered()[1])
+            # The recovery had closed the table before.
+            self.assertIn(f"{INC} had 1 finished inserts", self.audit_recovered(times={blob: 10})[1])
+            self.assertIn("which has finished after the recovery began", self.output.getvalue())
 
     def test_unconfirmed_parts(self):
         """An insert was newer than the state of the lost table."""
