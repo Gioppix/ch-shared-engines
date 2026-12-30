@@ -25,7 +25,7 @@ function sql()
 function disable_failpoints()
 {
     for name in smt_commit_write_zk_fail_after_op smt_keep_unknown_outcome smt_insert_pause_before_resolve smt_insert_pause_before_send \
-        smt_recovery_client_repeats_write smt_updater_pause smt_session_pause smt_orphans_have_no_lifetime; do
+        smt_updater_pause smt_session_pause smt_orphans_have_no_lifetime; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -54,9 +54,9 @@ function get_nodes()
 for t in given_up refused; do
     echo "-- $t"
     for i in 1 2; do
-        # Only the second replica writes deltas.
+        # The period is long, so only the statements write deltas.
         sql "CREATE TABLE ${t}_$i (k UInt64) ENGINE = SharedMergeTree('$path/$t', '$i') ORDER BY k
-            SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = $((i == 1 ? 10000 : 1)),
+            SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000,
                 shared_merge_tree_disable_merges_and_mutations_assignment = 1, shared_merge_tree_sweep_period = 1"
     done
     incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$t' AND name LIKE 'table-%'")
@@ -69,10 +69,11 @@ for t in given_up refused; do
     sql "ALTER TABLE ${t}_2 MODIFY COMMENT 'x'"
     nodes=$(get_nodes)
     last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$path/$t/log'")
-    delta="delta-$(sql "SELECT concat(leftPad(extract(value, 'generation: ([0-9]*)'), 10, '0'), '-', leftPad(extract(value, 'position: ([0-9]*)'), 20, '0'))
-        FROM system.zookeeper WHERE path = '$path/$t' AND name = 'recovery'")"
+    recovery="FROM system.zookeeper WHERE path = '$path/$t' AND name = 'recovery'"
+    [[ $(sql "SELECT extract(value, 'position: ([0-9]*)') $recovery") == "$last" ]] || echo "the object storage does not have everything"
+    delta=$(sql "SELECT concat('delta-', leftPad(extract(value, 'generation: ([0-9]*)'), 10, '0'), '-', leftPad('$last', 20, '0')) $recovery")
+    id=$(sql "SELECT extract(value, '\nid: ([0-9a-z-]+)') $recovery")
 
-    sql "SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write"
     sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
     sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
     insert="INSERT INTO ${t}_1 SETTINGS insert_deduplication_token = 'x' VALUES (2)"
@@ -85,19 +86,19 @@ for t in given_up refused; do
         sql "$insert" > "$output" &
         sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_resolve PAUSE"
     fi
-    # The other replica has read the entry and tries to write the delta. Nothing else of the table is missing there.
-    wait_for "SELECT count() > 0 FROM system.background_schedule_pool
-        WHERE database = currentDatabase() AND table = '${t}_2' AND log_name LIKE '%(SharedMergeTreeRecovery)' AND executing AND elapsed_ms > 3000"
+    # What another server would write that has read the entry.
+    content=$(sql "SELECT base64Encode(concat('format version: 1\nfrom id: $id\nto: $((last + 1))\nentry: $((last + 1))\t', toString(length(value)), '\n\n', value))
+        FROM system.zookeeper WHERE path = '$path/$t/log' AND name = '$(printf 'log-%010d' $((last + 1)))'")
 
     sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
     sql "SYSTEM RECONNECT ZOOKEEPER"
     sql "SYSTEM WAIT FAILPOINT smt_session_pause PAUSE"
     # The log is created again, so that the next entry gets the number of the lost one. Each node below it counts, also one that is removed.
-    commands="rmr '$path/$t/log' 1000; create '$path/$t/log' ''"
+    commands="rmr '$path/$t/log' 1000; create '$path/$t/log' 'x'"
     for ((n = 0; n <= last; ++n)); do
         name=$(printf 'log-%010d' $n)
         entry=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/$t/log' AND name = '$name'")
-        commands+="; create '$path/$t/log/$name' '$entry'"
+        commands+="; create '$path/$t/log/$name' '${entry:-x}'"
         [[ -z $entry ]] && commands+="; rm '$path/$t/log/$name'"
     done
     for node in $(comm -13 <(echo "$nodes") <(get_nodes)); do
@@ -126,8 +127,8 @@ for t in given_up refused; do
     fi
     echo "in Keeper: $(sql "SELECT count() FROM system.zookeeper WHERE path = '$path/$t/parts'") parts"
 
-    sql "SYSTEM DISABLE FAILPOINT smt_recovery_client_repeats_write"
-    wait_for "SELECT count() FROM s3('${url}recovery/$incarnation/$delta', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
+    # Now the delta of the other server arrives.
+    sql "INSERT INTO FUNCTION s3('${url}recovery/$incarnation/$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT base64Decode('$content')"
     if [[ $t == given_up ]]; then
         # For this Keeper, the objects of the part belong to nobody. The other replica has compared the log before the delta was there. In the
         # second case, its own insert is another entry with the same number, so it stops anyway.
