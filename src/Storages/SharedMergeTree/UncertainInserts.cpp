@@ -190,7 +190,8 @@ VectorWithMemoryTracking<String> readInsertTokens(const IObjectStorage & storage
     throw Exception(ErrorCodes::CORRUPTED_DATA, "The part {} of an insert has no file with its deduplication tokens", record.uid);
 }
 
-std::optional<Manifest> readUncertainInsert(const DataLocation & lost, const UncertainInsert & insert, const LoggerPtr & log)
+std::optional<Manifest> readUncertainInsert(
+    const DataLocation & lost, const UncertainInsert & insert, const LoggerPtr & log, std::atomic<size_t> & damaged)
 {
     /// Every insert waits for its last object, so nobody has got an answer to one that has not finished.
     auto leave_out_unfinished = [&](const String & reason) -> std::optional<Manifest>
@@ -201,6 +202,7 @@ std::optional<Manifest> readUncertainInsert(const DataLocation & lost, const Unc
     auto leave_out_damaged = [&](const String & reason) -> std::optional<Manifest>
     {
         LOG_WARNING(log, "Leaving out the insert {}, although it has finished: {}", insert.uid, reason);
+        ++damaged;
         return {};
     };
 

@@ -1,0 +1,5 @@
+Nothing was recovered yet, so DROP TABLE ... SYNC
+run the statement in `attach_query`
+(METADATA_MISMATCH)
+a	1
+11	55	55	77

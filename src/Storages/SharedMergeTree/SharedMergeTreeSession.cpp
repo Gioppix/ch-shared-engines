@@ -66,6 +66,7 @@ namespace FailPoints
     extern const char smt_create_table_throw_after_join[];
     extern const char smt_create_table_throw_before_recovery_is_on[];
     extern const char smt_create_table_throw_before_recovery_starts[];
+    extern const char smt_create_table_pause_before_recovery_check[];
     extern const char smt_drop_replica_pause_before_removal[];
     extern const char smt_disconnect_like_crash[];
     extern const char smt_epoch_status_fail[];
@@ -518,9 +519,15 @@ void SharedMergeTreeSession::createOrJoin(
             startRecovery(*keeper, definition, opened);
             continue;
         }
+        FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_recovery_check);
         /// A new replica of a table that goes on in another Keeper would only be a mistake.
         if (const auto problem = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid))
+        {
+            /// Another server can have dropped the table since it was opened.
+            if (const auto now = open(*keeper); now.state != opened.state || now.marker_czxid != opened.marker_czxid)
+                continue;
             throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Cannot create a replica of the table at {}. {}", identity.table_path, problem->reason);
+        }
         rememberFirstLook(opened);
 
         auto mode = JoinMode::Create;
@@ -649,8 +656,9 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Def
     {
         const auto path = table.logPath(recovery.position);
         String data;
+        String format;
         /// Entries are removed only after recovery was turned on, so somebody else was faster.
-        if (!keeper.tryGet(path, data))
+        if (!keeper.tryGet(path, data) || !keeper.tryGet(table.tablePath() + "/format", format))
             return;
         const auto entry = parseRecord<LogEntry>(data);
         if (entry.id != recovery.id)
@@ -659,6 +667,8 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Def
 
         TableState nothing;
         nothing.incarnation = table.getMarker().incarnation;
+        /// Only a replica can add one, and nobody joins before recovery is on.
+        nothing.features = parseRecord<SharedMergeTree::Format>(format).features;
         nothing.generation = recovery.generation;
         nothing.definition = definition.create_query;
         StateFold fold(std::move(nothing), definition.token_window);
@@ -1081,10 +1091,12 @@ bool SharedMergeTreeSession::canJoinAgain(zkutil::ZooKeeper & keeper, const Rest
             && opened.table->getMarker().incarnation == request->result.table->incarnation && belongsTo(*opened.member, identity)
             && own_epochs.contains(opened.member->epoch))
             return true;
-        switch (chooseRestoreMethod(keeper, opened))
+        const auto method = chooseRestoreMethod(keeper, opened);
+        /// Also before a recovery, otherwise the statement recovers the table and then fails.
+        callbacks.check_database_replica();
+        switch (method)
         {
             case RestoreMethod::JoinAgain:
-                callbacks.check_database_replica();
                 return true;
             case RestoreMethod::Recover:
                 request->result.needs_recovery = true;
@@ -1246,7 +1258,8 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
     }
 
     callbacks.check_table(opened, StructureCheck::Immutable);
-    /// Before anything is written: if Keeper has lost entries, a closed epoch would hide which inserts are missing.
+    /// Before this server creates an epoch: if Keeper has lost entries, the table has to stay as it was found. Only an epoch that an earlier
+    /// process of this server has left can be closed already.
     bool is_replaced = false;
     auto problem = findRecoveryProblem(*keeper, *opened.table, opened.marker_czxid, &is_replaced);
     if (problem && !is_replaced)

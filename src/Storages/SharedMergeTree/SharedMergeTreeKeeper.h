@@ -173,7 +173,8 @@ public:
         const std::function<void()> & check_cancelled = {}) const;
 
     /// Only after the object storage has decided for this table. False if the reservation has gone, see `readReservation` and `tryOpen`.
-    bool publishRecoveredTable(zkutil::ZooKeeper & keeper, const Reservation & reservation) const;
+    bool publishRecoveredTable(
+        zkutil::ZooKeeper & keeper, const Reservation & reservation, const SharedMergeTree::RecoveredTree & tree) const;
 
     /// Only after the decision for something else. Then no worker can add anything to the tree. False if the reservation has gone.
     static bool abandonRecovery(zkutil::ZooKeeper & keeper, const String & table_path, const Reservation & reservation);
@@ -215,6 +216,8 @@ public:
     RecoveryLog readRecoveryLog(
         zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry = {},
         LogOf log_of = LogOf::Table) const;
+    /// When the first entry after `position` was committed, in milliseconds by the clock of Keeper. Nothing if there is none.
+    std::optional<Int64> findTimeOfEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const;
     /// After the object storage has got the entries up to `position`. Returns false if somebody else was faster.
     bool advanceRecovery(
         zkutil::ZooKeeper & keeper, Int64 marker_czxid, const RecoveryLog & read, Int64 position, const String & id,

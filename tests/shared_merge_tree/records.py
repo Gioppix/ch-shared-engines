@@ -365,6 +365,9 @@ def read_delta(data):
     return fields["from id"], entries
 
 
+FEATURES = {"recovery draft"}
+
+
 def read_state(data):
     """An object `first-...` or `base-...`, see "The format of a state" in `RECOVERY.md`."""
     end = b"end\n"
@@ -387,6 +390,7 @@ def read_state(data):
         ),
         {"altered": 1, "segments": 1, "definition": 1, "created": 1, "replica": 1},
         {
+            "feature": 1,
             "mutation": 2,
             "partition": 2,
             "part": 3,
@@ -396,6 +400,7 @@ def read_state(data):
             "committed": 1,
         },
     )
+    require({feature for (feature,) in fields["feature"]} <= FEATURES, "unknown features of a recovery state")
     for key in ("generation", "metadata version", "next", "token window"):
         number(fields[key])
     number(fields["position"], 63)
