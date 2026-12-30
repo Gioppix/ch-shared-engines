@@ -102,7 +102,8 @@ sql "CREATE TABLE b_3 (k UInt64) ENGINE = SharedMergeTree('$root/b', '3') ORDER 
     grep -oE "while finishing the drop of the previous table|has its data in the bucket|\([A-Z_]{4,}\)" | sort -u
 echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
-# Keeper can have started with an older copy of its data. Others can have the table then, so there is no end.
+# Keeper can have started with an older copy of its data. Others can have the table then, so there is no end. The DROP is repeated all the time,
+# so what it sees between two changes of the nodes must not look complete.
 function refuse_older()
 {
     echo "$1"
@@ -111,9 +112,9 @@ function refuse_older()
 recovery=$(get_node recovery)
 last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$root/b/log'")
 entry=$(get_node "$last" /log)
-$CLICKHOUSE_KEEPER_CLIENT -q "set '$root/b/recovery' '$older'; rm '$root/b/log/$last'"
+$CLICKHOUSE_KEEPER_CLIENT -q "rm '$root/b/log/$last'; set '$root/b/recovery' '$older'"
 refuse_older "the last entry is missing"
-$CLICKHOUSE_KEEPER_CLIENT -q "create '$root/b/log/$last' '$entry'; set '$root/b/recovery' '$(sed -E 's/id: [0-9a-f]{32}/id: 00000000000000000000000000000000/' <<< "$older")'"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$root/b/recovery' '$(sed -E 's/id: [0-9a-f]{32}/id: 00000000000000000000000000000000/' <<< "$older")'; create '$root/b/log/$last' '$entry'"
 refuse_older "another entry at the position"
 $CLICKHOUSE_KEEPER_CLIENT -q "set '$root/b/recovery' '$recovery'"
 delta=$(sql "SELECT _file FROM s3('$prefix/recovery/$incarnation/delta-*', 'clickhouse', 'clickhouse', 'One')")
