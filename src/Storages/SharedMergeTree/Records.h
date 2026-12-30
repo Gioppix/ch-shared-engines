@@ -81,6 +81,11 @@ struct RegistryEntry
     String prefix;
     UInt64 shards = 0;
     Extensions extensions;
+    /// These two are only in `dropped_tables`. An older version does not know them, takes the record for damage and leaves the table alone.
+    /// The table was not dropped here: another one has replaced it, or it was never published. The `root id` is the one that it had.
+    std::optional<UInt64> foreign{};
+    /// The table can still come back until `after-drop` says that it is deleted, see `RECOVERY.md`.
+    std::optional<UInt64> returnable{};
 };
 
 struct TableObject

@@ -1,0 +1,32 @@
+3	6
+was not recovered, so it has not replaced a lost table
+-- the lost table keeps its objects until it is released
+3	6
+4
+0
+have the grant DROP TABLE ON
+needs both SYSTEM RESTORE REPLICA and DROP TABLE
+have the grant SYSTEM RESTORE REPLICA ON
+needs both SYSTEM RESTORE REPLICA and DROP TABLE
+0
+3	6
+3 1
+attempt delta end first generation start table
+predecessors
+-- lost again, and what it uses belongs to a table that was released
+4	10
+4	10
+3 1 1 1
+-- Keeper starts with an older copy of its data, from before the third table, so it does not know what this one needs
+3 1
+-- and then without the dropped tables, as an empty one
+4	10
+3 1
+-- dropped, so nothing is left but what was decided
+1
+0 attempt end generation start
+0 attempt end generation predecessors start
+0 attempt end generation predecessors start
+0 after end predecessors start
+0
+0

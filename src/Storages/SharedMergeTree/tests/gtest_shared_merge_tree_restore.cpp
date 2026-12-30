@@ -7,6 +7,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeRestore.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSignOfLife.h>
 #include <Common/Exception.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/ZooKeeper/TestKeeper.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/filesystemHelpers.h>
@@ -23,7 +24,6 @@
 namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
-    extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
 }
 
@@ -239,12 +239,13 @@ protected:
         EXPECT_EQ(stat.version, attempt.tree.metadata_version);
     }
 
-    void removePath(const Attempt & attempt) const
+    /// `references_left`: those that other tables hold.
+    void removePath(const Attempt & attempt, size_t references_left = 0) const
     {
         ASSERT_TRUE(SharedMergeTreeKeeper::abandonRecovery(*zk, attempt.table->tablePath(), attempt.reservation));
         SharedMergeTreeKeeper::finishAbandoning(*zk, attempt.table->tablePath(), read(attempt.table->tablePath()).value());
         EXPECT_FALSE(zk->exists(attempt.table->tablePath()));
-        EXPECT_EQ(countReferences(), 0);
+        EXPECT_EQ(countReferences(), references_left);
     }
 
     /// `run` has to pass on its argument as the callback between two requests. The call with the number `moment` does `action`. Returns
@@ -607,7 +608,23 @@ TEST_F(SharedMergeTreeRestoreTest, OwnerDropped)
     EXPECT_EQ(attempt.table->findDroppedTables(*zk, {source, other}), Strings{other});
     EXPECT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::OwnerDropped);
     EXPECT_FALSE(zk->exists("/smt/refs/" + String(32, '8') + "-i0"));
-    removePath(attempt);
+
+    /// The lost table still has references, so the cleaner keeps what they lead to.
+    SetWithMemoryTracking<String> owners;
+    for (const auto & node : attempt.tree.nodes)
+        for (const auto & reference : node.references)
+            if (reference.incarnation == other)
+                owners.insert(reference.owner);
+    ASSERT_FALSE(owners.empty());
+    for (const auto & owner : owners)
+    {
+        zk->createIfNotExists("/smt/refs/" + owner, "");
+        zk->create("/smt/refs/" + owner + "/" + String(32, '9') + "-i0", serializeRecord(Reference{source, "/t", 1, 1, {}}), zkutil::CreateMode::Persistent);
+    }
+    EXPECT_EQ(attempt.table->findReferences(*zk, Strings(owners.begin(), owners.end()), source).size(), owners.size());
+    EXPECT_TRUE(attempt.table->findReferences(*zk, Strings(owners.begin(), owners.end()), other).empty());
+    EXPECT_EQ(attempt.table->buildRecoveredTree(*zk, attempt.reservation, attempt.tree), BuildResult::Complete);
+    removePath(attempt, /*references_left=*/ owners.size());
 }
 
 TEST_F(SharedMergeTreeRestoreTest, ReservedPath)
@@ -1101,7 +1118,7 @@ TEST_F(SharedMergeTreeRestoreStatementTest, OwnerDroppedInThisKeeper)
 {
     SharedMergeTreeKeeper::initializeRoot(*zk, "/smt", root_id);
     zk->create("/smt/dropped_tables/" + other, "", zkutil::CreateMode::Persistent);
-    EXPECT_EQ(getError(zk), ErrorCodes::NOT_IMPLEMENTED);
+    EXPECT_EQ(getError(zk), ErrorCodes::TABLE_IS_READ_ONLY);
     expectFree(*zk);
     /// After the cleanup, nothing can delete these objects any more.
     zk->remove("/smt/dropped_tables/" + other);

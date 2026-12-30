@@ -58,7 +58,7 @@ INDEX_KEY = rf"recovery_index/([0-9a-f]{{8}})/({HEX})"
 # The sign of life of a root, which one of its servers writes every 30 seconds.
 ALIVE_KEY = rf"recovery_cross/({HEX})/alive"
 # Of the objects below `recovery/<incarnation>/`, these are never deleted.
-PERMANENT_NAME = r"end|(?:start|generation)-0{9}1"
+PERMANENT_NAME = rf"end|after-drop|predecessors|attempt-{HEX}|(?:start|generation)-0{{9}}1"
 
 # Merges of an ordinary, aggregating, replacing, graphite or coalescing table keep at least one row.
 # Those of a collapsing or summing one, or with one of the `REMOVING_KEYS`, can remove them all.
@@ -378,6 +378,11 @@ class Audit:
         self.retained = {}
         self.tables = {}
         self.dropped = {}
+        # Incarnations in `dropped_tables` that were not dropped here: replaced by a recovered table, or never published.
+        self.released = {}
+        # Dropped tables that can come back until `after-drop` says that they are deleted.
+        self.returnable = set()
+        self.deleted = set()
         self.reclaimable = {}
         self.shards = {}
         self.parts = {}
@@ -422,6 +427,7 @@ class Audit:
         self.changed = {}
         # The objects that show that a root is in use. Only their time changes.
         self.signs_of_life = set()
+        self.lost_roots = set()
         # Findings of earlier readings that nothing has made doubtful.
         self.kept = {}
 
@@ -464,7 +470,9 @@ class Audit:
             for inc in self.k.children(path):
                 match(HEX, inc)
                 require(inc not in self.tables, f"duplicate incarnation {inc}")
+                optional = {}
                 if kind == "dropped_tables":
+                    optional = {"foreign": 1, "returnable": 1}
                     names = self.k.cleaned_children(f"{path}/{inc}", lambda old, new: old ^ new <= {"cleaner"})
                     require(set(names) <= {"cleaner"}, f"unexpected nodes {names} of dropped incarnation {inc}")
                 fields = self.k.fields(
@@ -482,7 +490,11 @@ class Audit:
                         ),
                         1,
                     ),
+                    optional,
                 )
+                for key in optional:
+                    require(fields.get(key, "1") == "1", f"unexpected {key} of {inc}")
+                require(not {"foreign", "returnable"} <= fields.keys(), f"both foreign and returnable for {inc}")
                 validate_path(fields["T"])
                 require(
                     fields["object storage"] == "s3"
@@ -494,10 +506,15 @@ class Audit:
                 require(fields["incarnation"] == inc, f"wrong registry incarnation {inc}")
                 match(HEX, fields["root id"])
                 self.root_ids[inc] = fields["root id"]
-                require(self.root_ids[inc] == self.root_id, f"registry identity mismatch {inc}")
-                self.tables[inc] = fields["T"]
                 self.shards[inc] = number(fields["shards"])
                 require(1 <= self.shards[inc] <= 256, "invalid shard count")
+                if "foreign" in fields:
+                    self.released[inc] = fields["T"]
+                    continue
+                require(self.root_ids[inc] == self.root_id, f"registry identity mismatch {inc}")
+                self.tables[inc] = fields["T"]
+                if "returnable" in fields:
+                    self.returnable.add(inc)
                 if kind == "dropped_tables":
                     self.dropped[inc] = self.k.created[f"{path}/{inc}"]
 
@@ -1139,18 +1156,27 @@ class Audit:
         graph.prepare()
         for pair in expected.keys() | self.refs.keys():
             if expected.get(pair) != self.refs.get(pair):
-                if pair not in expected and self.refs[pair][0] in self.lost:
-                    # Only the nodes of the table were lost, and not its root. This only keeps objects longer.
-                    print(f"pending reference {pair} of the lost table {self.refs[pair][0]}")
+                if pair not in expected and self.is_released_later(*pair):
+                    holder = self.refs[pair][0]
+                    print(f"pending reference {pair} of {'the lost table ' if holder in self.lost else ''}{holder}")
                     continue
                 self.errors.append(
                     f"reference mismatch {pair} expected {expected.get(pair)}, found {self.refs.get(pair)}"
                 )
 
+    def is_released_later(self, owner, referrer):
+        """Whether somebody still has to remove a reference that no part has. It only keeps objects longer."""
+        holder = self.refs[owner, referrer][0]
+        # Only the nodes of the table were lost, and not its root. Or it was dropped and can still come back.
+        if holder in self.returnable or holder in self.lost and f"{self.prefix}recovery/{holder}/table" in self.objects:
+            return True
+        # Whoever cleans the owner removes all references that were given up, also when nothing is left of the holder.
+        return holder not in self.tables and owner in self.cleaned_uids
+
     def add_recovery_object(self, inc, name, path):
         """Whether an object below `recovery/<incarnation>/` can belong there."""
         if inc in self.attempts:
-            # Nothing reads them, and nothing deletes them yet.
+            # Nothing reads them. They go with the table that somebody wanted to recover, or with the one that was recovered.
             print(f"pending {path}")
             return True
         if inc not in self.tables and inc not in self.unregistered and inc not in self.lost:
@@ -1168,8 +1194,14 @@ class Audit:
         elif name == "predecessors":
             return inc in self.predecessors
         elif re.fullmatch(rf"attempt-{HEX}", name):
-            # Whoever recovers a table writes this first of all.
-            return inc in self.lost
+            # Whoever recovers a table writes this first of all, also if the table is dropped at the same time.
+            return inc in self.lost or inc in self.dropped
+        elif name == "after-drop":
+            if inc not in self.dropped:
+                return False
+            fields = record(lines(self.bucket.read(path)), {"decision": 1, "root id": 1}, {"successor": 1})
+            require(fields == {"decision": "deleted", "root id": self.root_id}, f"unsupported decision in {path}")
+            self.deleted.add(inc)
         elif re.fullmatch(rf"scratch-{HEX}", name):
             # It decides nothing. It stays if the process ends while it proves that conditions are respected.
             print(f"pending {path}")
@@ -1203,8 +1235,11 @@ class Audit:
                 self.check_end(inc, end)
             if not had_recovery:
                 continue
-            if end and inc in self.dropped and not self.path_index.get(inc) and not self.expect_retained_drops:
-                if not any(owner == inc for owner, _ in self.dropped_blobs):
+            is_cleaned = inc in self.dropped or inc in self.lost and (
+                inc in self.released or f"{self.prefix}recovery/{inc}/table" not in self.objects
+            )
+            if end and is_cleaned and not self.path_index.get(inc) and not self.expect_retained_drops:
+                if not any(owner == inc for owner, _ in [*self.dropped_blobs, *self.lost_blobs]):
                     self.check_last_steps(inc, objects)
                     continue
             deltas = {
@@ -1414,18 +1449,55 @@ class Audit:
         """When no blob is left, the entry in the index goes first, then the chain, `table` and the node."""
         if "start-0000000001" not in objects:
             self.errors.append(f"missing start of the recovery of {inc}")
+        if inc in self.returnable and inc not in self.deleted:
+            self.errors.append(f"the objects of {inc} were deleted before `after-drop` was written")
         state = "pending" if f"{self.prefix}recovery/{inc}/table" in self.objects else "late"
         for name, path in sorted(objects.items()):
             if not re.fullmatch(PERMANENT_NAME, name):
                 print(f"{state} {path}")
 
+    def read_end(self, inc):
+        path = f"{self.prefix}recovery/{inc}/end"
+        if path not in self.objects:
+            return None
+        return record(lines(self.bucket.read(path)), {"decision": 1, "root id": 1}, {"successor": 1})
+
+    def read_decision(self, inc):
+        """What was decided about an incarnation. One that was dropped can still come back until `after-drop` is written."""
+        end = self.read_end(inc)
+        path = f"{self.prefix}recovery/{inc}/after-drop"
+        if end and end["decision"] == "dropped" and path in self.objects:
+            after = record(lines(self.bucket.read(path)), {"decision": 1, "root id": 1}, {"successor": 1})
+            return after if "successor" in after else {**end, "decision": "deleted"}
+        return end
+
+    def find_root(self, inc):
+        """The id of the root that may delete the objects of an incarnation, or None if nobody may."""
+        end = self.read_decision(inc)
+        if not end:
+            # Another recovery of the same table was faster, or it was dropped.
+            path = f"{self.prefix}recovery/{inc}/predecessors"
+            if path not in self.objects:
+                return None
+            *_, (source, _, _) = read_predecessors(self.bucket.read(path))
+            end = self.read_decision(source)
+            if not end or end["decision"] == "dropped" or end.get("successor") == inc:
+                return None
+        seen = set()
+        while "successor" in end and end["successor"] not in seen:
+            seen.add(end["successor"])
+            following = self.read_decision(end["successor"])
+            if not following:
+                # Then it is in use, and its root knows it.
+                return end["root id"] if end["successor"] in self.tables else None
+            end = following
+        return None if "successor" in end else end["root id"]
+
     def check_removed(self):
-        """What is left for ever of a dropped table with recovery."""
+        """What is left for ever of a table with recovery."""
         for inc, objects in sorted(self.removed.items()):
-            is_known = False
-            if "end" in objects and "start-0000000001" in objects:
-                fields = record(lines(self.bucket.read(objects["end"])), {"decision": 1, "root id": 1}, {"successor": 1})
-                is_known = fields == {"decision": "dropped", "root id": self.root_id}
+            is_complete = "start-0000000001" in objects if "end" in objects else "predecessors" in objects
+            is_known = is_complete and self.find_root(inc) == self.root_id
             for path in objects.values():
                 if is_known:
                     print(f"permanent {path}")
@@ -1662,7 +1734,8 @@ class Audit:
             print(f"not in the chain of dropped {inc}: {uid}")
         # After its lifetime all blobs go, except those that another table uses. The audit does not know the lifetime.
         used = {owner for owner, _ in self.refs}
-        if errors and left & known <= used and not self.expect_retained_drops:
+        may_delete = inc in self.deleted or inc not in self.returnable
+        if errors and left & known <= used and may_delete and not self.expect_retained_drops:
             print(f"deleted the blobs of dropped {inc}, except for {len(left & known)} parts that are in use")
         else:
             for error in errors:
@@ -1814,6 +1887,10 @@ class Audit:
             print("pending", message)
 
     def read_predecessors(self):
+        for path in self.objects:
+            if re.fullmatch(rf"{re.escape(self.prefix)}recovery/{HEX}/predecessors", path):
+                # The sign of life of a lost root stays, also when nothing else is left of its tables.
+                self.lost_roots |= {root_id for _, root_id, _ in read_predecessors(self.bucket.read(path))}
         for inc in self.tables:
             path = f"{self.prefix}recovery/{inc}/predecessors"
             if path not in self.objects:
@@ -1823,6 +1900,9 @@ class Audit:
             names = [lost for lost, _, _ in chain]
             for index, (lost, root_id, shards) in enumerate(chain):
                 require(lost not in self.tables and lost not in self.lost, f"{lost} has more than one successor, or is a table here")
+                if lost in self.released:
+                    found = self.root_ids[lost], self.shards[lost]
+                    require(found == (root_id, number(shards)), f"identity mismatch for the released {lost}")
                 self.lost[lost] = [*names, inc][index + 1]
                 self.root_ids[lost] = root_id
                 self.shards[lost] = number(shards)
@@ -1837,7 +1917,7 @@ class Audit:
         if path not in self.objects:
             return False
         *_, (source, _, _) = read_predecessors(self.bucket.read(path))
-        return self.lost.get(source, inc) != inc
+        return source in self.dropped or self.lost.get(source, inc) != inc
 
     def read_markers(self):
         self.read_predecessors()
@@ -1860,8 +1940,9 @@ class Audit:
                 require(found == (inc, self.root_ids[inc], self.shards[inc]), f"identity mismatch for the lost {inc}")
                 self.lost_paths[inc] = fields["T"]
                 continue
-            if inc not in self.tables and self.is_attempt(inc):
-                print(f"lost attempt {inc}")
+            if inc in self.released or inc not in self.tables and self.is_attempt(inc):
+                # Of a released one, nobody who has replaced it is left, or it is an attempt.
+                print(f"{'released' if inc in self.released else 'lost attempt'} {inc}")
                 self.attempts.add(inc)
                 self.shards[inc] = number(fields["shards"])
                 continue
@@ -1904,13 +1985,13 @@ class Audit:
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
                     continue
                 recovery = re.fullmatch(
-                    rf"recovery/({HEX})/((?:start-|first-|scratch-|delta-|generation-|base-|segment-|attempt-).+|end|predecessors)",
+                    rf"recovery/({HEX})/((?:start-|first-|scratch-|delta-|generation-|base-|segment-|attempt-).+|end|after-drop|predecessors)",
                     key,
                 )
                 if recovery and self.add_recovery_object(*recovery.groups(), path):
                     continue
                 alive = re.fullmatch(ALIVE_KEY, key)
-                if alive and not size and alive[1] in {self.root_id, *self.root_ids.values()}:
+                if alive and not size and alive[1] in {self.root_id, *self.root_ids.values(), *self.lost_roots}:
                     self.signs_of_life.add(path)
                     if not self.tables:
                         # One for each root, and nobody deletes it. Without a table, nothing else explains it.
@@ -1936,12 +2017,12 @@ class Audit:
                         self.errors.append(f"unknown epoch {inc}/{uid[:32]} for {path}")
                         continue
                     if inc in self.shards and shard == self.shard(inc, uid):
-                        if inc in self.attempts and uid[33] == "c":
-                            # It had copied the uncertain inserts. Nothing deletes them yet, either.
+                        if inc in self.attempts and (uid[33] == "c" or inc in self.released):
+                            # It had copied the uncertain inserts.
                             print(f"pending copy of a lost attempt {path}")
                             continue
                         if inc in self.lost:
-                            # Those that no part uses any more stay, too. Nothing deletes them yet.
+                            # Those that no part uses any more stay, too, until the table is released.
                             self.lost_blobs[inc, uid][index] = size
                             continue
                         if inc in self.dropped:
@@ -1978,7 +2059,7 @@ class Audit:
                 print(f"waiting {inc} for recovery or release")
                 if not self.allow_waiting:
                     self.errors.append(f"unexpected waiting incarnation {inc}")
-        for inc in self.dropped:
+        for inc in self.dropped.keys() | self.released.keys() | self.lost.keys():
             self.errors.about = inc
             if inc in data and f"{self.prefix}recovery/{inc}/table" not in self.objects:
                 self.errors.append(f"early table marker removal for {inc}")
@@ -2102,6 +2183,10 @@ class Audit:
                 key = f"{self.prefix}recovery/{inc}/table"
                 if key not in self.objects:
                     self.errors.append(f"missing table marker {key}")
+        cleaned = self.dropped.keys() | self.released.keys()
+        keys = (path.removeprefix(self.prefix) for path in self.objects if path.startswith(self.prefix))
+        owners = (owner_of(key) for key in keys if re.fullmatch(KEY, key))
+        self.cleaned_uids = {uid for inc, uid, _, _ in owners if inc in cleaned}
         self.references()
         self.check_keys(uploads)
         self.check_recovery_objects()
@@ -2111,6 +2196,8 @@ class Audit:
         for reason in self.find_changes().values():
             raise ValueError(reason)
         # The comparison above allows that a lease has come meanwhile.
+        for inc in self.released:
+            self.k.check_lifetime_of_lease(f"{self.k.root}/dropped_tables/{inc}/cleaner")
         for inc, table in self.tables.items():
             self.errors.about = inc
             if inc in self.dropped:

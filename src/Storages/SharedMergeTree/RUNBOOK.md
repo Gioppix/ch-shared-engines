@@ -98,7 +98,7 @@ SELECT database, table, readonly_start_time, zookeeper_exception FROM system.rep
 | `zookeeper_exception` says | What to do |
 |---|---|
 | that the session has expired, or that Keeper cannot be reached | see "Keeper is away". The table comes back by itself |
-| that the name of the replica was removed | `SYSTEM RESTORE REPLICA db.events`, once for each such table. Until then, queries on this server fail too (`TABLE_IS_READ_ONLY`) |
+| that the name of the replica was removed | `SYSTEM RESTORE REPLICA db.events`, once for each such table. Until then, queries on this server fail too (`TABLE_IS_READ_ONLY`). But if nobody has removed it with `SYSTEM DROP REPLICA`, Keeper can have started with an older copy of its data, from before this replica was created. Then do not drop the table on any server, because the last one that this Keeper knows deletes the data, and see "Keeper has lost data" |
 | that there is no table at the path in Keeper | nothing is created there, because Keeper can have lost its data. Do not drop the table. First make sure that the server uses the right Keeper, then see "Keeper has lost data" |
 | that the table was lost and recovered | the server has not been restarted since. Restart it, or use `DETACH TABLE` and `ATTACH TABLE`, and then `SYSTEM RESTORE REPLICA db.events`. Do not drop the table |
 | that the table was dropped, or that there is another one at the path | this replica is a leftover. Drop it here, after you have made sure that nobody needs it |
@@ -297,7 +297,7 @@ DROP TABLE only_here;
 
 12. **Allow `DeleteObject` again,** or remove the setting of step 1, after **all** tables were compared.
 13. **Look at what else was in this Keeper:** `ReplicatedMergeTree` tables need their own `SYSTEM RESTORE REPLICA`. If your config keeps users, functions or named collections in Keeper, they are gone. Queues such as `S3Queue` have lost what they had already read. Decide what they may read now, for example create them again with `last_processed_path` or for a new prefix, and only then give them access to their source again.
-14. The objects that only the lost table needed stay in the bucket. This version cannot delete them.
+14. The objects that only the lost table had stay in the bucket. When you are sure that you need nothing from it, run `SYSTEM RELEASE LOST TABLE db.table` once for each recovered table. It needs the rights `SYSTEM RESTORE REPLICA` and `DROP TABLE`. After one day (`shared_merge_tree_dropped_tables_lifetime`) they are deleted for good, also rows that only servers with the old Keeper have accepted. Until then, `system.shared_merge_tree_dropped` lists the lost table. The table that uses its objects needs no change.
 
 ### Only the nodes of some tables are gone
 
@@ -417,5 +417,4 @@ After that:
 
 ## What is still missing here
 
-- After a recovery: the release of the objects that the new table does not use (R6 of the plan). Until then they stay in the bucket.
 - Numbers for memory, disk and Keeper, from the runs of perf and verify.

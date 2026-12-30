@@ -45,6 +45,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/getAttachQuery.h>
 #include <Storages/SharedMergeTree/getTTLHashes.h>
+#include <Storages/SharedMergeTree/releaseLostTables.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
@@ -767,6 +768,16 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
             table->incarnation, zookeeper_info.path, DateLUT::serverTimezoneInstance().timeToString(table->created_ms / 1000),
             /// Also the ones that are not opened yet, which is all of them now.
             updater->getSnapshot().parts.size(), updater->getTotals().rows);
+}
+
+void StorageSharedMergeTree::releaseLostTables()
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::releaseLostTables");
+    const auto joined = session->getJoined();
+    const auto released = DB::releaseLostTables(
+        *joined->keeper, *joined->table, joined->epoch.marker_czxid, [this](const auto & incarnation) { return getRecoveryObjects(incarnation); });
+    LOG_INFO(log, "SYSTEM RELEASE LOST TABLE has released {} lost tables that this one has replaced", released);
+    SharedMergeTreeDroppedTablesCleaner::instance().wakeup();
 }
 
 void StorageSharedMergeTree::checkTableCanBeRenamed(const StorageID & new_name) const

@@ -101,6 +101,8 @@ public:
     /// `SYSTEM RESTORE REPLICA`: joins again after the name of this replica was removed.
     /// If Keeper has lost the table, recovers it from the object storage first. `is_forced`: also if it seems to be in use under another Keeper.
     void restoreReplica(bool is_forced, const ZooKeeperRetriesInfo & retries_info);
+    /// `SYSTEM RELEASE LOST TABLE`.
+    void releaseLostTables();
 
     void checkTableCanBeRenamed(const StorageID & new_name) const override;
     void rename(const String & new_path_to_table_data, const StorageID & new_table_id) override;
