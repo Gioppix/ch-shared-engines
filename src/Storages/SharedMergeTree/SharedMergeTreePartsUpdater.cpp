@@ -312,6 +312,8 @@ std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater:
     const Joined & current, Int64 last, size_t max_entries, std::optional<UInt64> max_lag)
 {
     Strings paths{current.table->epochPath(current.epoch.epoch), current.table->logPath()};
+    if (current.table->hasRecovery())
+        paths.push_back(current.table->recoveryPath());
     const size_t first_entry = paths.size();
     for (size_t i = 1; i <= max_entries; ++i)
         paths.push_back(current.table->logPath(last + static_cast<Int64>(i)));
@@ -331,6 +333,13 @@ std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater:
     if (responses[1].error != Error::ZOK)
         throw Coordination::Exception::fromPath(responses[1].error, paths[1]);
     log_length = responses[1].stat.numChildren;
+    if (current.table->hasRecovery())
+    {
+        if (responses[2].error != Error::ZOK)
+            throw Coordination::Exception::fromPath(responses[2].error, paths[2]);
+        std::lock_guard lock(seen_recovery_mutex);
+        seen_recovery = SeenRecovery{current.epoch.epoch, responses[2].stat.version, std::move(responses[2].data)};
+    }
     /// Before the entry is parsed, because it can be one that this server cannot read.
     if (responses[first_entry].error == Error::ZOK)
         oldest_unapplied_time = responses[first_entry].stat.ctime;
@@ -370,6 +379,14 @@ size_t SharedMergeTreePartsUpdater::getNextReadSize(size_t max_entries, const Lo
         return next;
     const size_t bytes_in_entry = std::max<size_t>(1, last.bytes / last.entries.size());
     return std::clamp<size_t>(max_bytes_in_one_read / bytes_in_entry, 1, next);
+}
+
+std::optional<SharedMergeTreePartsUpdater::SeenRecovery> SharedMergeTreePartsUpdater::tryGetSeenRecovery(const String & epoch) const
+{
+    std::lock_guard lock(seen_recovery_mutex);
+    if (!seen_recovery || seen_recovery->epoch != epoch)
+        return {};
+    return seen_recovery;
 }
 
 UInt64 SharedMergeTreePartsUpdater::readLogLength(const Joined & current)

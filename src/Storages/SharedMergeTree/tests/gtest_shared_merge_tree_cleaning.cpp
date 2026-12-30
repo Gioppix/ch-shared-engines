@@ -1332,6 +1332,23 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, RecoveryLog)
     EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1, /*last_entry=*/ last + 5).entries.size(), last);
     EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid + 1, 1); }), ErrorCodes::TABLE_IS_READ_ONLY);
 
+    /// Whatever the caller expects, the result is the same.
+    auto expect = [&](Int64 position, Int64 last_entry)
+    {
+        const SharedMergeTreeKeeper::ExpectedRecoveryLog expected{.position = position, .last_entry = last_entry};
+        const auto found = table.readRecoveryLog(*zk, czxid, 1 << 20, {}, SharedMergeTreeKeeper::LogOf::Table, expected);
+        ASSERT_EQ(found.entries.size(), read.entries.size()) << position << " " << last_entry;
+        for (size_t i = 0; i < found.entries.size(); ++i)
+        {
+            EXPECT_EQ(found.entries[i].number, read.entries[i].number);
+            EXPECT_EQ(found.entries[i].text, read.entries[i].text);
+        }
+        EXPECT_EQ(found.version, read.version);
+    };
+    for (const auto & [position, last_entry] : std::vector<std::pair<Int64, Int64>>{
+        {0, last}, {0, last - 3}, {0, last + 5}, {0, 0}, {2, last}, {last, last}, {last + 1, 1}, {0, 1000}})
+        expect(position, last_entry);
+
     const auto id = parseRecord<LogEntry>(read.entries[2].text).id;
     EXPECT_TRUE(table.advanceRecovery(*zk, czxid, read, 3, id));
     /// Another replica with the same delta is too late.

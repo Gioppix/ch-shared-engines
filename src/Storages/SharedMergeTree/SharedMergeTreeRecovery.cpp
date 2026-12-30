@@ -219,7 +219,11 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             last_look_ns = now_ns;
             base_position = chain->beginning;
             deltas_after_base = chain->deltas;
-            position = read.recovery.position;
+            {
+                std::lock_guard lock(checked_mutex);
+                checked_incarnation = table.getMarker().incarnation;
+                position = read.recovery.position;
+            }
             generation = read.recovery.generation;
             was_checked = true;
             storage.showSignOfLife();
@@ -373,19 +377,30 @@ void SharedMergeTreeRecovery::lookBeforeDeletion(const Joined & current)
     look(current);
 }
 
-bool SharedMergeTreeRecovery::writeDelta(const Joined & current)
+void SharedMergeTreeRecovery::advancePosition(const String & incarnation, Int64 new_position)
+{
+    std::lock_guard lock(checked_mutex);
+    if (checked_incarnation == incarnation && position < new_position)
+        position = new_position;
+}
+
+bool SharedMergeTreeRecovery::writeDelta(const Joined & current, std::optional<Int32> * seen)
 {
     auto & keeper = *current.keeper;
     const auto & table = *current.table;
     const auto marker_czxid = current.epoch.marker_czxid;
 
-    auto read = table.readRecoveryLog(keeper, marker_czxid, max_bytes_in_delta);
+    auto read = table.readRecoveryLog(keeper, marker_czxid, max_bytes_in_delta, /*last_entry=*/ {}, SharedMergeTreeKeeper::LogOf::Table,
+        SharedMergeTreeKeeper::ExpectedRecoveryLog{.position = position, .last_entry = storage.updater->getNewestEntry()});
     if (read.is_replaced)
         throwReplaced();
     if (read.recovery.state != "on" || read.recovery.generation != generation)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The recovery of the table is {} in the generation {} instead of on in {}",
             read.recovery.state, read.recovery.generation, generation.load());
     position = read.recovery.position;
+    /// Another replica has written a delta, and no entry has come since that would have shown it.
+    if (seen && std::exchange(*seen, read.version) != read.version)
+        return false;
     if (read.entries.empty())
         return false;
 
@@ -429,6 +444,8 @@ bool SharedMergeTreeRecovery::writeDelta(const Joined & current)
     if (table.advanceRecovery(keeper, marker_czxid, read, last, parseRecord<LogEntry>(delta.entries.back().text).id))
     {
         position = last;
+        if (seen)
+            *seen = read.version + 1;
         last_written = last;
         ++deltas_after_base;
         LOG_DEBUG(log, "The object storage has the log up to the entry {}", last);
@@ -589,35 +606,44 @@ void SharedMergeTreeRecovery::run()
             makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
         /// While the table is not used, this costs nothing.
         const auto current = storage.session->tryGetJoined();
+        if (current && seen_epoch != current->epoch.epoch)
+        {
+            seen_epoch = current->epoch.epoch;
+            seen_version.reset();
+            since_seen.restart();
+        }
         if (current && storage.updater->getPosition() > position)
         {
-            Coordination::Stat stat;
-            const auto recovery = parseRecord<Recovery>(current->keeper->get(current->table->recoveryPath(), &stat));
-            position = recovery.position;
-            /// Before the attempt to write, which can take long if the object storage does not answer.
-            if (missing_entry != recovery.position + 1 || !missing_since_ms)
-            {
-                missing_since_ms = current->table->findTimeOfEntryAfter(*current->keeper, recovery.position).value_or(0);
-                missing_entry = recovery.position + 1;
-            }
             /// Every replica looks at this, and the first one that sees no progress for a whole period writes. After that, the others
             /// see progress, so it is always the same one as long as it lives.
-            if (seen_version != stat.version)
+            const auto seen = storage.updater->tryGetSeenRecovery(seen_epoch);
+            if (seen && (!seen_version || *seen_version < seen->version))
             {
-                seen_version = stat.version;
+                seen_version = seen->version;
                 since_seen.restart();
+                advancePosition(current->table->getMarker().incarnation, parseRecord<Recovery>(seen->record).position);
             }
-            else if (since_seen.elapsedMilliseconds() + next_run_ms / 2 >= period_ms)
+        }
+        if (current && storage.updater->getPosition() > position)
+        {
+            const Int64 next_entry = position + 1;
+            /// Before the attempt to write, which can take long if the object storage does not answer.
+            if (missing_entry != next_entry || !missing_since_ms)
+            {
+                missing_since_ms = missing_since_ms
+                    ? timeInMilliseconds(std::chrono::system_clock::now())
+                    : current->table->findTimeOfEntryAfter(*current->keeper, next_entry - 1).value_or(0);
+                missing_entry = next_entry;
+            }
+            if (since_seen.elapsedMilliseconds() + next_run_ms / 2 >= period_ms)
             {
                 /// Otherwise a statement is writing. A thread of the pool does not wait for it, the next run looks again.
                 std::unique_lock lock(write_mutex, std::try_to_lock);
                 if (lock)
                 {
                     /// After the object storage was away for some time, one delta is not enough.
-                    while (!stopped && storage.updater->getPosition() > position && writeDelta(*current))
+                    while (!stopped && storage.updater->getPosition() > position && writeDelta(*current, &seen_version))
                         ;
-                    current->keeper->exists(current->table->recoveryPath(), &stat);
-                    seen_version = stat.version;
                     since_seen.restart();
                 }
             }

@@ -227,6 +227,17 @@ public:
     /// The number of entries when the log was read for the last time.
     UInt64 getLogLength() const { return log_length; }
 
+    /// `T/recovery` as it was when the log was read for the last time, for a table with recovery. It is in the same request, so replicas
+    /// that only look whether another one has written a delta send none of their own.
+    struct SeenRecovery
+    {
+        String epoch;
+        Int32 version = 0;
+        String record;
+    };
+    /// Nothing if the log was not read in this epoch yet.
+    std::optional<SeenRecovery> tryGetSeenRecovery(const String & epoch) const;
+
     /// Since when there is an entry that is not applied, in milliseconds. 0 if there is none. For an entry that was read, by the clock of
     /// Keeper. If nobody has read it yet, for example because the task gets no thread, by the clock of this server.
     Int64 getOldestUnappliedTime() const;
@@ -480,6 +491,9 @@ private:
     /// Replaced under the lock of the parts too, so with this lock it fits to them. Taken last.
     mutable std::mutex mutations_mutex;
     SharedMergeTreeMutationsPtr mutations = std::make_shared<const SharedMergeTreeMutations>();
+
+    mutable std::mutex seen_recovery_mutex;
+    std::optional<SeenRecovery> seen_recovery;
 
     struct EntryWatch
     {

@@ -27,6 +27,8 @@ namespace
 
 constexpr size_t min_entries_in_one_read = 4;
 constexpr size_t max_entries_in_one_read = 64;
+/// Without knowing their size.
+constexpr Int64 max_entries_in_first_read = 16;
 
 [[noreturn]] void throwDropped(const String & table)
 {
@@ -44,7 +46,8 @@ void checkRead(const auto & read, const String & path)
 }
 
 SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
-    zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry, LogOf log_of) const
+    zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry, LogOf log_of,
+    const std::optional<ExpectedRecoveryLog> & expected) const
 {
     const bool is_dropped = log_of == LogOf::DroppedTable;
     const auto marker_path = is_dropped ? tablePath() + "/dropping-" + marker.incarnation : markerPath();
@@ -65,6 +68,13 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
             }
             auto next = result->recovery.position + static_cast<Int64>(result->entries.size()) + 1;
             for (size_t i = 0; i < count && (!last_entry || next <= *last_entry); ++i, ++next)
+                paths.push_back(logPath(next));
+        }
+        else if (expected && !last_entry)
+        {
+            /// One more than expected, which shows that this is the end.
+            const auto end = std::min(expected->last_entry + 1, expected->position + max_entries_in_first_read);
+            for (auto next = expected->position + 1; next <= end; ++next)
                 paths.push_back(logPath(next));
         }
 
@@ -92,11 +102,13 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
         /// The entries after the position are never removed, so with the same version all that was read before is still there.
         if (!result || result->version != reads[1].stat.version)
         {
+            const bool is_first = !result;
             result.emplace();
             result->recovery = parseRecord<Recovery>(reads[1].data);
             result->version = reads[1].stat.version;
             bytes = 0;
-            if (paths.size() > first_entry)
+            /// The entries that were read begin after another position.
+            if (paths.size() > first_entry && !(is_first && result->recovery.position == expected->position))
                 continue;
         }
         result->is_replaced = reads[2].error == Error::ZOK;
