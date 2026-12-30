@@ -90,6 +90,9 @@ RecoveredTree makeRecoveredTree(
         return tree.nodes.emplace_back(std::move(path), std::move(data));
     };
 
+    Format format;
+    format.features = state.features;
+    tree.format = serializeRecord(format);
     add("metadata", state.metadata);
     tree.metadata_version = state.metadata_version;
     add("columns", state.columns);
