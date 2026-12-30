@@ -1,6 +1,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeOnClusterStatement.h>
 
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
@@ -2533,6 +2534,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
     }
     Responses responses;
     state = State::Unknown;
+    if (kind != Kind::Job)
+        SharedMergeTreeOnClusterStatement::setSent(id);
     try
     {
         if (kind == Kind::Block || kind == Kind::Update)
@@ -2559,6 +2562,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         {
             /// `tryMulti` returns only definite user errors. The multi rolled back.
             state = State::Rejected;
+            if (kind != Kind::Job)
+                SharedMergeTreeOnClusterStatement::setNotCommitted(id);
             floor.pin.reset();
             const auto index = zkutil::getFailedOpIndex(code, responses);
             const bool is_in_source = index < layout.epoch;
@@ -2579,6 +2584,8 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Commit::send(
         };
         const Committed result{get_sequence(layout.log), source ? std::optional(get_sequence(source_layout.log)) : std::nullopt};
         state = State::Committed;
+        if (kind != Kind::Job)
+            SharedMergeTreeOnClusterStatement::setCommitted(id);
         floor.pin.reset();
         if (source)
         {
@@ -2599,7 +2606,16 @@ std::optional<Int64> SharedMergeTreeKeeper::Commit::resolve(zkutil::ZooKeeper & 
 {
     const bool is_source_unknown = source && source->state == State::Unknown;
     if (state == State::Unknown)
+    {
         resolved_sequence = resolveOwn(live_session);
+        if (kind != Kind::Job)
+        {
+            if (resolved_sequence)
+                SharedMergeTreeOnClusterStatement::setCommitted(id);
+            else
+                SharedMergeTreeOnClusterStatement::setNotCommitted(id);
+        }
+    }
     else if (!is_source_unknown)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "An unresolved SharedMergeTree commit is required");
     if (!is_source_unknown)

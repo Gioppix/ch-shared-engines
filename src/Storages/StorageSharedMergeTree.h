@@ -305,6 +305,9 @@ private:
     /// Writes the definition of the table on this server after it was changed in memory by `applySchema`.
     void writeDefinition();
 
+    /// Until this replica has the state that the query needs. The parts need not be open after that.
+    void waitForStateOfQuery(const ContextPtr & local_context, const CheckCancelled & check_cancelled) const;
+
     /// Whether this server got the statement and changes the definition in the `Replicated` database for all of its replicas. Through an `Alias`,
     /// a statement can come from another database than the one of this table, and that one has no definition of it.
     bool changesDefinitionInDatabase(const ContextPtr & query_context) const;
@@ -315,9 +318,6 @@ private:
     void alterLocally(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder);
     void alterSchema(const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder, DDLGuardPtr & ddl_guard);
     /// Throws if an unfinished mutation, as this replica knows them, needs something that the `ALTER` changes.
-    /// Until this replica has the state that the query needs. The parts need not be open after that.
-    void waitForStateOfQuery(const ContextPtr & local_context, const CheckCancelled & check_cancelled) const;
-
     using CheckMutations = std::function<void()>;
     /// Commits the entry and returns its number.
     Int64 commitAlter(
@@ -348,6 +348,8 @@ private:
         time_t latest_fail_time = 0;
         String latest_fail_reason;
         String latest_fail_error_code_name;
+        /// The value of `mutation_failures` after this failure.
+        UInt64 latest_failure = 0;
         /// Only in the parts that this server has mutated. Each part is mutated once, so the sum over the replicas is right.
         VectorWithMemoryTracking<UInt64> affected_rows_by_command;
     };
@@ -365,6 +367,10 @@ private:
         SharedMergeTreeDatabaseEntry & database_entry, const ContextPtr & query_context, const CheckCancelled & check_cancelled);
     /// For `mutations_sync`. Throws if the mutation was killed, or if a part of it has failed on this server.
     void waitForDoneMutation(const String & id, UInt64 mutations_sync, const CheckCancelled & check_cancelled);
+    /// Throws if an earlier mutation fails for a part that this one has to change too. This one never gets its turn there, so it has no error
+    /// of its own, and whoever waits for it would wait without an end. Takes the locks of `mutation_statuses` and of the parts, one after the other.
+    /// Only failures after the first `failures_before` ones count. The next attempt after an older one can succeed, and otherwise it fails again.
+    void throwIfHeldBack(const String & id, UInt64 failures_before) const;
     /// For an `ALTER`, until the mutations that this replica knows are done: all of them, or those of earlier `ALTER`s. Returns false if
     /// there was nothing to wait for. Throws at the deadline.
     bool waitForMutationsBeforeAlter(
@@ -721,6 +727,8 @@ private:
     std::condition_variable mutation_statuses_changed;
     /// Only of mutations that the updater knows or has known. The ones that are missing here are not done.
     MapWithMemoryTracking<String, MutationStatus> mutation_statuses;
+    /// How many times this server has failed to mutate a part.
+    UInt64 mutation_failures = 0;
     BackgroundSchedulePoolTaskHolder mutations_task;
 
     /// If Keeper has lost an `ALTER`, the next one gets the same metadata version. The table has to be attached again before that, so a random
