@@ -375,6 +375,13 @@ Stop the servers first, also if you restore ClickHouse Keeper from a snapshot. A
    If no server has the table any more, run the statement in `attach_query` first, after you have checked it. If the statement says that the table is in use, find out by whom. Do not add `FORCE` to save time: it takes the table away from the servers that use it.
 9. When all tables are recovered on this server, run the same statements on the others, one server after the other. No data is copied. Then compare the tables, see below, and decide about the unconfirmed inserts.
 10. Allow the deletion of objects again, after **all** tables were compared.
+11. The objects that only the lost table had stay in the bucket, and you pay for them. When you are sure that you need nothing from it any more, run this once for each recovered table. It needs the rights `SYSTEM RESTORE REPLICA` and `DROP TABLE`:
+
+   ```sql
+   SYSTEM RELEASE LOST TABLE events;
+   ```
+
+   After one day, the objects that the recovered table does not use are deleted for good. Until then, `system.shared_merge_tree_dropped` lists the lost table.
 
 Directly after the recovery, `sum(rows)` of the active parts in `system.parts` has to be the number of rows in `system.shared_merge_tree_recoverable` from step 7. `count()` can be smaller, because it leaves out rows of a lightweight `DELETE`. That shows that the list of the parts is complete, but not that all objects are still there. `CHECK TABLE events` reads all of them, which takes as long as reading the whole table. Neither of them can tell you which of the last inserts are missing, so also compare the newest rows with their source.
 

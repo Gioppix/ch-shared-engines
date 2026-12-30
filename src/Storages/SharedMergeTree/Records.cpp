@@ -187,6 +187,9 @@ template <> struct Codec<RegistryEntry>
         io.field("bucket", r.bucket);
         io.field("prefix", r.prefix);
         io.field("shards", r.shards);
+        io.optional("foreign", r.foreign);
+        io.optional("returnable", r.returnable);
+        require(r.foreign.value_or(1) == 1 && r.returnable.value_or(1) == 1 && !(r.foreign && r.returnable), "registration of a dropped table");
         checkPath(r.table_path, io.userInputError());
         checkUUID(r.incarnation);
         checkUUID(r.root_id);

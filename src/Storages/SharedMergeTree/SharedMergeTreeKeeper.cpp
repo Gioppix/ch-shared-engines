@@ -1281,7 +1281,14 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
         ops.emplace_back(makeRemoveRequest(markerPath(), -1));
         persistent(ops, tablePath() + "/dropping-" + marker.incarnation, table.marker_data);
         ops.emplace_back(makeRemoveRequest(joinZooKeeperPath(marker.root, "tables", marker.incarnation), -1));
-        persistent(ops, joinZooKeeperPath(marker.root, "dropped_tables", marker.incarnation), table.registry_data);
+        auto registry_data = table.registry_data;
+        if (table.has_recovery)
+        {
+            auto dropped = parseRecord<RegistryEntry>(registry_data);
+            dropped.returnable = 1;
+            registry_data = serializeRecord(dropped);
+        }
+        persistent(ops, joinZooKeeperPath(marker.root, "dropped_tables", marker.incarnation), registry_data);
     }
 
     Responses responses;

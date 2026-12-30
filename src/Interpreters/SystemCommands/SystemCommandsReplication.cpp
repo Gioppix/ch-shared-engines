@@ -93,6 +93,7 @@ public:
     void syncReplicatedDatabase(ASTSystemQuery & query);
     void syncTransactionLog();
     void restoreReplica(bool is_forced);
+    void releaseLostTable();
     void restoreDatabaseReplica(ASTSystemQuery & query);
     void stopReplicatedDDLQueries();
     void startReplicatedDDLQueries();
@@ -126,6 +127,34 @@ void ReplicationCommands::restoreReplica(bool is_forced)
 
     getContext()->onQueryExecutionStarted();
     table_replicated_ptr->restoreMetadataInZooKeeper(retries_info, false);
+}
+
+/// The first one can bring a table back, and the second one can delete data for good.
+AccessRightsElements getAccessForReleaseLostTable(const String & database, const String & table)
+{
+    AccessRightsElements result;
+    result.emplace_back(AccessType::SYSTEM_RESTORE_REPLICA, database, table);
+    result.emplace_back(AccessType::DROP_TABLE, database, table);
+    return result;
+}
+
+void ReplicationCommands::releaseLostTable()
+{
+    try
+    {
+        getContext()->checkAccess(getAccessForReleaseLostTable(table_id.database_name, table_id.table_name));
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("SYSTEM RELEASE LOST TABLE needs both SYSTEM RESTORE REPLICA and DROP TABLE on {}", table_id.getNameForLogs());
+        throw;
+    }
+
+    const auto shared = castStorage<StorageSharedMergeTree>(DatabaseCatalog::instance().getTable(table_id, getContext()), DeferredTable::Load);
+    if (!shared)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "SYSTEM RELEASE LOST TABLE is only for SharedMergeTree tables");
+    getContext()->onQueryExecutionStarted();
+    shared->releaseLostTables();
 }
 
 void ReplicationCommands::restoreDatabaseReplica(ASTSystemQuery & query)
@@ -680,6 +709,12 @@ void registerSystemCommandsReplication(SystemCommandFactory & factory)
     register_command(Type::RESTORE_REPLICA, tableAccessOnCluster(AccessType::SYSTEM_RESTORE_REPLICA), [](ASTSystemQuery & query, ReplicationCommands & commands)
     {
         commands.restoreReplica(query.is_restore_forced);
+    });
+
+    const auto release_access = [](const ASTSystemQuery & query) { return getAccessForReleaseLostTable(query.getDatabase(), query.getTable()); };
+    register_command(Type::RELEASE_LOST_TABLE, release_access, [](ASTSystemQuery &, ReplicationCommands & commands)
+    {
+        commands.releaseLostTable();
     });
 
     register_command(Type::RESTORE_DATABASE_REPLICA, databaseAccessOnCluster(AccessType::SYSTEM_RESTORE_DATABASE_REPLICA), [](ASTSystemQuery & query, ReplicationCommands & commands)

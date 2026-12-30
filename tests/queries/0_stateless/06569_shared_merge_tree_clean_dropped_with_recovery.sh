@@ -109,13 +109,13 @@ for name in "${cases[@]}"; do
 done
 root_id=$(sql "SELECT extract(value, 'root id: ([0-9a-f]+)') FROM system.zookeeper WHERE path = '$root/dropped_tables' AND name = '$incarnation'")
 declare -A messages=(
-    [no_end]="that says that it was dropped. So its data stays"
+    [no_end]="that says that it was dropped, so its data stays"
     [successor]="was recovered as $other"
     [other_root]="was dropped under the root with the id $other"
     [damaged_end]="CORRUPTED_DATA"
-    [predecessors]="has the object predecessors, so another table can need its data"
-    [attempt]="has the object attempt-$other, so another table can need its data"
-    [unknown]="has the object delta-1, so another table can need its data"
+    [predecessors]="CORRUPTED_DATA"
+    [attempt]="CORRUPTED_DATA"
+    [unknown]="has the object delta-1, which this version does not know, so its data stays"
 )
 for name in "${cases[@]}"; do
     incarnation=${incarnations[$name]}
@@ -125,7 +125,7 @@ for name in "${cases[@]}"; do
         other_root) write_object end "format version: 1\ndecision: dropped\nroot id: $other\n" ;;
         damaged_end) write_object end "format version: 1\ndecision: drop" ;;
         predecessors) write_object predecessors "x" ;;
-        attempt) write_object "attempt-$other" "format version: 1\nroot id: $other\n" ;;
+        attempt) write_object "attempt-$other" "x" ;;
         unknown) write_object "delta-1" "x" ;;
     esac
 done
@@ -143,7 +143,8 @@ for name in "${cases[@]}"; do
     case $name in
         no_end|successor|other_root|damaged_end) write_object end "format version: 1\ndecision: dropped\nroot id: $root_id\n" ;;
         predecessors) delete_object predecessors ;;
-        attempt) delete_object "attempt-$other" ;;
+        # It has stopped after its first object, so there is nothing to clean.
+        attempt) write_object "attempt-$other" "format version: 1\nroot id: $other\n" ;;
         unknown) delete_object "delta-1" ;;
     esac
     wait_until_gone

@@ -176,6 +176,44 @@ Strings SharedMergeTreeKeeper::findDroppedTables(zkutil::ZooKeeper & keeper, con
     return result;
 }
 
+MapWithMemoryTracking<String, SharedMergeTreeKeeper::HeldReference> SharedMergeTreeKeeper::findReferences(
+    zkutil::ZooKeeper & keeper, const Strings & owners, const String & holder) const
+{
+    MapWithMemoryTracking<String, HeldReference> result;
+    for (size_t start = 0; start < owners.size(); start += zkutil::MULTI_BATCH_SIZE)
+    {
+        const size_t count = std::min(zkutil::MULTI_BATCH_SIZE, owners.size() - start);
+        Strings paths;
+        for (size_t i = start; i < start + count; ++i)
+            paths.push_back(referencesPath(owners[i]));
+        auto children = keeper.tryGetChildren(paths);
+
+        Strings references;
+        for (size_t i = 0; i < count; ++i)
+        {
+            checkRead(children[i], paths[i]);
+            for (const auto & uid : children[i].names)
+                references.push_back(referencePath(owners[start + i], uid));
+        }
+        zkutil::ZooKeeper::MultiTryGetResponse reads;
+        for (size_t i = 0; i < references.size(); ++i)
+        {
+            /// A part can be shared with many others.
+            const size_t in_batch = i % zkutil::MULTI_BATCH_SIZE;
+            if (in_batch == 0)
+                reads = keeper.tryGet(references.begin() + i, references.begin() + std::min(i + zkutil::MULTI_BATCH_SIZE, references.size()));
+            const auto & read = reads[in_batch];
+            checkRead(read, references[i]);
+            if (read.error == Error::ZOK && parseRecord<Reference>(read.data).incarnation == holder)
+            {
+                const auto owner_path = references[i].substr(0, references[i].rfind('/'));
+                result.emplace(owner_path.substr(owner_path.rfind('/') + 1), HeldReference{references[i], read.stat.czxid});
+            }
+        }
+    }
+    return result;
+}
+
 SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
     zkutil::ZooKeeper & keeper, const Reservation & reservation, const RecoveredTree & tree, const std::function<void()> & check_cancelled) const
 {
@@ -196,6 +234,9 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
             return BuildResult::Complete;
         if (hasNoReservation(code, responses))
             return BuildResult::NoReservation;
+        /// Only the references of the lost table are checked by their identity.
+        if (code == Error::ZNONODE)
+            return BuildResult::OwnerDropped;
         if (code != Error::ZNODEEXISTS && code != Error::ZBADVERSION)
             zkutil::KeeperMultiException::check(code, ops, responses);
         const auto * failed = dynamic_cast<const Coordination::CheckRequest *>(ops.at(zkutil::getFailedOpIndex(code, responses)).get());
@@ -213,6 +254,13 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
         checkRead(read, recoveringPath());
         return read.error == Error::ZOK && read.stat.czxid == reservation.czxid;
     };
+
+    SetWithMemoryTracking<String> all_owners;
+    for (const auto & node : tree.nodes)
+        for (const auto & reference : node.references)
+            if (reference.incarnation != reservation.record.source)
+                all_owners.insert(reference.incarnation);
+    const auto dropped_tables = findDroppedTables(keeper, Strings(all_owners.begin(), all_owners.end()));
 
     for (size_t start = 0; start < tree.nodes.size();)
     {
@@ -239,6 +287,12 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
             return BuildResult::NoReservation;
         Requests ops{checkIdentity(recoveringPath(), reservation.czxid)};
         SetWithMemoryTracking<std::string_view> owners;
+        Strings owners_of_dropped_tables;
+        for (size_t i = start; i < end; ++i)
+            for (const auto & reference : tree.nodes[i].references)
+                if (std::ranges::contains(dropped_tables, reference.incarnation))
+                    owners_of_dropped_tables.push_back(reference.owner);
+        const auto held = findReferences(keeper, owners_of_dropped_tables, reservation.record.source);
         size_t next = 1;
         for (size_t i = start; i < end; ++i)
         {
@@ -267,9 +321,18 @@ SharedMergeTreeKeeper::BuildResult SharedMergeTreeKeeper::buildRecoveredTree(
                 ops.emplace_back(makeCreateRequest(
                     referencesPath(reference.owner), "", zkutil::CreateMode::Persistent, /*ignore_if_exists=*/ true));
                 persistent(ops, reference_path, reference.data);
-                /// The state is all that proves that these objects exist. A table that was dropped under this root can lose them at any
-                /// moment. The old table itself cannot, because nobody deletes its objects before the decision.
-                if (reference.incarnation != reservation.record.source && owners.insert(reference.incarnation).second)
+                /// The state is all that proves that these objects exist. A table that was dropped or released under this root can lose them at
+                /// any moment, except for those that the lost table still has a reference to. The lost table itself cannot, because nobody
+                /// deletes its objects before the decision.
+                if (std::ranges::contains(dropped_tables, reference.incarnation))
+                {
+                    const auto it = held.find(reference.owner);
+                    if (it == held.end())
+                        return BuildResult::OwnerDropped;
+                    if (owners.insert(reference.owner).second)
+                        ops.emplace_back(checkIdentity(it->second.path, it->second.czxid));
+                }
+                else if (reference.incarnation != reservation.record.source && owners.insert(reference.incarnation).second)
                     ops.emplace_back(makeCheckRequest(
                         joinZooKeeperPath(marker.root, "dropped_tables", reference.incarnation), -1, /*not_exists=*/ true));
             }
@@ -401,7 +464,7 @@ void SharedMergeTreeKeeper::finishAbandoning(
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "The recovery at {} was not given up", table_path);
     removeTree(
         keeper, table_path, reservation.record.root, reservation.record.incarnation, "abandoning-" + reservation.record.incarnation,
-        reservation.czxid, reservation.format_version, check_cancelled);
+        reservation.czxid, reservation.format_version, /*only_references_to=*/ {}, check_cancelled);
 }
 
 }

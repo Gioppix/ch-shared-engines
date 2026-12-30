@@ -93,11 +93,20 @@ String getRecoveryAttemptName(const String & incarnation)
     return "attempt-" + incarnation;
 }
 
+std::optional<String> tryParseRecoveryAttemptName(std::string_view name)
+{
+    constexpr std::string_view prefix = "attempt-";
+    if (!name.starts_with(prefix) || name.size() != prefix.size() + id_size
+        || name.find_first_not_of("0123456789abcdef", prefix.size()) != std::string_view::npos)
+        return {};
+    return String(name.substr(prefix.size()));
+}
+
 RecoveryObjectKind getRecoveryObjectKind(std::string_view name)
 {
     if (name == "table")
         return RecoveryObjectKind::Table;
-    if (name == incarnation_end_name)
+    if (name == incarnation_end_name || name == after_drop_name)
         return RecoveryObjectKind::Decision;
     if (name == "predecessors" || name.starts_with("attempt-"))
         return RecoveryObjectKind::Relative;
@@ -173,6 +182,21 @@ template <> struct Codec<IncarnationEnd>
     }
 };
 
+template <> struct Codec<AfterDrop>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("decision", r.decision);
+        io.field("root id", r.root_id);
+        io.optional("successor", r.successor);
+        require(r.decision == "deleted" || r.decision == "successor", "decision");
+        checkUUID(r.root_id);
+        require(r.successor.has_value() == (r.decision == "successor"), "successor");
+        if (r.successor)
+            checkUUID(*r.successor);
+    }
+};
+
 template <> struct Codec<Predecessors>
 {
     static constexpr bool has_end_mark = true;
@@ -196,6 +220,7 @@ template <> struct Codec<Predecessors>
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationEnd);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationStart);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(IncarnationEnd);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(AfterDrop);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Predecessors);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(RecoveryIndexEntry);
 

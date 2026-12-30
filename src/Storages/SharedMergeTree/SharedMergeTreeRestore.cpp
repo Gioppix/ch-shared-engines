@@ -21,7 +21,6 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int CORRUPTED_DATA;
-    extern const int NOT_IMPLEMENTED;
     extern const int TABLE_IS_READ_ONLY;
 }
 
@@ -377,16 +376,24 @@ std::optional<FirstState> SharedMergeTreeRestore::fixState(
 
         auto lost = readRecoveryState(callbacks.get_recovery_objects(record.source), source, generation, callbacks.check_cancelled);
 
-        /// The state proves that the objects exist, but a cleaner that still works for this root can delete those of a dropped table.
+        /// The state proves that the objects exist, but a cleaner that still works for this root can delete those of a dropped table to which
+        /// the lost one has no reference any more. The requests that build the tree check this again, this only saves the work before.
         SetWithMemoryTracking<String> owners;
         for (const auto & part : lost.records)
             for (const auto & dep : part.deps)
                 if (dep.incarnation != record.source)
                     owners.insert(dep.incarnation);
-        if (const auto dropped = table.findDroppedTables(keeper, Strings(owners.begin(), owners.end())); !dropped.empty())
-            giveUp(keeper, reservation, ErrorCodes::NOT_IMPLEMENTED, fmt::format(
-                "The table {} uses objects of the table {}, which was dropped under the root {} and is not cleaned up yet. "
-                "To recover such a table is not supported yet", record.source, dropped.front(), record.root));
+        const auto dropped = table.findDroppedTables(keeper, Strings(owners.begin(), owners.end()));
+        SetWithMemoryTracking<String> uids;
+        for (const auto & part : lost.records)
+            for (const auto & dep : part.deps)
+                if (std::ranges::contains(dropped, dep.incarnation))
+                    uids.insert(dep.uid);
+        const auto held = table.findReferences(keeper, Strings(uids.begin(), uids.end()), record.source);
+        if (const auto missing = std::ranges::find_if(uids, [&](const auto & uid) { return !held.contains(uid); }); missing != uids.end())
+            giveUp(keeper, reservation, ErrorCodes::TABLE_IS_READ_ONLY, fmt::format(
+                "The table {} uses the objects {} of a table that was dropped under the root {}, but Keeper has no reference to them any more, "
+                "so they can be gone", record.source, *missing, record.root));
 
         auto unconfirmed = callbacks.copy_uncertain_inserts(lost, record, *epoch);
         callbacks.check_cancelled();
