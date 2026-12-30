@@ -1,0 +1,23 @@
+the projection has the deleted rows
+1000
+666
+check without the setting, and with it
+1
+p_count	0
+p_where	0
+0
+p_count	1
+p_where	1
+666
+each replica marks them for itself
+1000
+0
+666
+a merge rebuilds them
+1
+1
+r1	p_count	0
+r1	p_where	0
+r2	p_count	0
+r2	p_where	0
+666
