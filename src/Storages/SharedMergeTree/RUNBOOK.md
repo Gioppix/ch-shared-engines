@@ -10,6 +10,7 @@ For the person who operates servers with `SharedMergeTree` tables. Each part say
 - **Never change nodes in ClickHouse Keeper by hand.** For a replica that is gone there is `SYSTEM DROP REPLICA`.
 - **Never restore ClickHouse Keeper from a snapshot while servers with these tables run**, see "Keeper has lost data".
 - **Never start a copy of a server beside the original**, for example from a snapshot of its disk or of the whole virtual machine. The copy has the identity of the original.
+- **Never let a second ClickHouse Keeper with a copy of the data work on the same bucket**, for example in a test environment that was made from snapshots of Keeper and of the servers. Its servers take the objects for their own. They merge, clean up and drop tables by what the copy says, and so they **delete objects that the original tables still need**. That happens without any `DROP`, and the original notices it only when a query fails. For a test environment, use `BACKUP` and `RESTORE` with a bucket of its own. If such a copy has to be started nevertheless, give it a key that can only read the original bucket, and set `skip_access_check` to `1` for this disk in its config. Otherwise its server does not start, because it writes a test object first.
 - **Never change `shared_merge_tree_root_path`** while there are tables.
 - **No `SYSTEM RESTART REPLICA` in a `Replicated` database** while somebody changes its tables. Restart the server instead.
 
@@ -126,7 +127,7 @@ If this stays the same for some minutes, look in the log of that server for `The
 
 - **`The ALTER has to wait for the ... mutation`:** wait for this mutation, or remove it with `KILL MUTATION` on a server of the shard.
 - **The table is readonly:** see "A table is readonly".
-- **The statement can never succeed there:** stop the server, run `SYSTEM DROP DATABASE REPLICA` on another one, **without `WITH TABLES`**, start the server, and run `SYSTEM RESTORE DATABASE REPLICA` there. The tables keep their data. The shard does not have the change then, so repeat an `ALTER` with `IF NOT EXISTS` or `IF EXISTS` on a server of a shard that has it. Until then an `ALTER` of this table on a server of the shard is refused.
+- **The statement can never succeed there:** stop the server, run `SYSTEM DROP DATABASE REPLICA` on another one, **without `WITH TABLES`**, start the server, and run `SYSTEM RESTORE DATABASE REPLICA` there. The tables keep their data. The shard does not have the change then, so repeat an `ALTER` with `IF NOT EXISTS` or `IF EXISTS` on a server of a shard that has it. Until then an `ALTER` of this table on a server of the shard is refused. After each recovery, the log names the tables that still differ: `has another structure in the shard`.
 - **You have removed the mutation of a `MODIFY COLUMN` with `KILL MUTATION`, because its values cannot be converted:** the table has the new type, but its parts still have the old one, and every later mutation of these parts fails. Repeat the missed statements first, for example the `DROP COLUMN` of this column, and only then use the next `UPDATE` or `DELETE`.
 
 ## Keeper is away

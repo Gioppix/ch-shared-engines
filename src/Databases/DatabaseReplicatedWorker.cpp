@@ -380,7 +380,12 @@ void DatabaseReplicatedDDLWorker::initializeReplication()
             LOG_WARNING(log, "Replica seems to be lost: our_log_ptr={}, max_log_ptr={}, local_digest={}, zk_digest={}",
                         our_log_ptr, max_log_ptr, local_digest, digest);
 
-        database->recoverLostReplica(zookeeper, our_log_ptr, max_log_ptr, max_log_ptr_stat.czxid);
+        const auto check_stopped = [this]
+        {
+            if (stop_flag)
+                throw Exception(ErrorCodes::UNFINISHED, "The database is shutting down");
+        };
+        database->recoverLostReplica(zookeeper, our_log_ptr, max_log_ptr, check_stopped, max_log_ptr_stat.czxid);
 
         fiu_do_on(FailPoints::database_replicated_delay_recovery,
         {

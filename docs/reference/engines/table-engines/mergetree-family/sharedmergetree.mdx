@@ -29,14 +29,14 @@ SETTINGS storage_policy = 's3';
 ```
 
 - The arguments are the path in ClickHouse Keeper and the name of the replica, as for [`ReplicatedMergeTree`](/reference/engines/table-engines/mergetree-family/replication). Without them, the defaults of the server are used.
-- The table needs a disk that is backed by object storage. All replicas have to use the same bucket and prefix.
+- The table needs a disk that is backed by object storage. All replicas have to use the same bucket and prefix. Never let servers with a copy of this ClickHouse Keeper write there, for example in a test environment. They would delete objects that these tables still need.
 - The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
 - The database has to be `Atomic` or `Replicated`.
 - The object storage has to support conditional writes (`If-None-Match`), otherwise `CREATE` is refused. They are needed to [recover the table if ClickHouse Keeper loses its data](#recover-tables). With `shared_merge_tree_recovery_period_seconds = 0`, a table is created without this. It is lost together with the data of ClickHouse Keeper, and this cannot be changed later.
 
 The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower. If it is in the default profile of the server, also name `shared_merge_tree_recovery_period_seconds = 30` in each `CREATE TABLE`, because tables are created without [recovery](#recover-tables) then.
 
-The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough.
+The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough. **Before you create such a table again at the same path, drop it with `DROP TABLE ... SYNC` on every server.** Without `SYNC`, the old table and its rows stay for 8 minutes. On the same server, `CREATE` is refused during this time, but on another server the new replica joins the old table.
 
 `CREATE TABLE ... AS SELECT`, `CREATE OR REPLACE TABLE ... AS SELECT` and `CREATE MATERIALIZED VIEW ... POPULATE` are refused with `ON CLUSTER`, and `POPULATE` also in a `Replicated` database, because each server would insert the rows into the same table. Create the table empty, for example with `EMPTY AS SELECT`, and then run `INSERT INTO ... SELECT` on one server, or on each server if each one has rows of its own. Instead of `CREATE OR REPLACE`, fill a second table and use `EXCHANGE TABLES ... ON CLUSTER`.
 
@@ -116,7 +116,7 @@ A shard cannot always execute the statement at once, for example because an earl
 2. Run `SYSTEM DROP DATABASE REPLICA '<shard>|<replica>' FROM DATABASE <database>` on another server, without `WITH TABLES`.
 3. Start the server and run `SYSTEM RESTORE DATABASE REPLICA <database>` there.
 
-If no replica of a shard has executed a statement when it is skipped, the shard does not have the change. This can also happen without these steps, if all replicas of a shard were down for more than `logs_to_keep` statements (a setting of the database, 1000 by default). The log of the server has an error with each of these statements that is still known, and the numbers of those that are not. Until the structure is the same again, an `ALTER` of the table on a server of this shard is refused with `METADATA_MISMATCH`. On a server of a shard that has the change, repeat an `ALTER` so that it changes nothing in the shards that have it already:
+If no replica of a shard has executed a statement when it is skipped, the shard does not have the change. This can also happen without these steps, if all replicas of a shard were down for more than `logs_to_keep` statements (a setting of the database, 1000 by default). The log of the server has an error with each of these statements that is still known, the numbers of those that are not, and the tables whose structure differs from the definition in the database (`has another structure in the shard`). Until the structure is the same again, an `ALTER` of the table on a server of this shard is refused with `METADATA_MISMATCH`. On a server of a shard that has the change, repeat an `ALTER` so that it changes nothing in the shards that have it already:
 
 ```sql
 ALTER TABLE events ADD COLUMN IF NOT EXISTS source String;
@@ -129,7 +129,7 @@ One replica of each shard executes the statement, and never twice, even if its s
 
 These statements are refused with `ON CLUSTER` (`SUPPORT_IS_DISABLED`). Run them on one server of each shard instead:
 
-- an `ALTER` with several commands of different kinds, for example `UPDATE` and `DROP PARTITION`, or with several commands for partitions. Several `UPDATE` and `DELETE` commands are allowed;
+- an `ALTER` with several commands of different kinds, for example `ADD INDEX ..., MATERIALIZE INDEX ...`, or with several commands for partitions, for example `DROP PARTITION 1, DROP PARTITION 2`. Several `UPDATE` and `DELETE` commands are allowed;
 - `ATTACH PARTITION ALL FROM`;
 - all statements above for a table that is in another Keeper cluster than the queue of `ON CLUSTER`.
 

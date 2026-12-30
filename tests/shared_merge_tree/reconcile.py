@@ -9,7 +9,7 @@ import threading
 import time
 import zlib
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import redirect_stdout
 from dataclasses import replace
 from graphlib import TopologicalSorter
@@ -34,6 +34,7 @@ from records import (
     match,
     number,
     packed_file,
+    packed_places,
     part_name,
     read_insert_tokens,
     read_log,
@@ -404,6 +405,8 @@ class Audit:
         self.borrowed = {}
         # What a lost incarnation was at its end, and with what the next one has begun.
         self.final_states = {}
+        # For each lost incarnation the marks of its epochs, and the inserts that its chain has.
+        self.known_inserts = {}
         self.first_states = {}
         self.older_tokens = defaultdict(list)
         self.state_epochs = {}
@@ -1304,6 +1307,8 @@ class Audit:
         for inc, successor in sorted(self.lost.items()):
             self.errors.about = inc
             self.compare_with_successor(inc, successor)
+            if inc in self.final_states and successor in self.first_states:
+                self.check_offered_inserts(inc, successor)
 
     def compare_with_successor(self, inc, successor):
         """A recovered table begins with what the chain of the lost one says, but its parts are clones that refer to the same blobs."""
@@ -1365,6 +1370,70 @@ class Audit:
         for key, value in {**schema, **mutations}.items():
             if value != present[key]:
                 self.errors.append(f"other {key} in the first state of {successor} than in the chain of {inc}")
+
+    def read_finished_insert(self, inc, uid):
+        """The number of its objects and the bytes of its files. Nothing if it has not finished, or if one of its objects is damaged."""
+        sizes = self.lost_blobs[inc, uid]
+        last = max(sizes)
+        if len(sizes) != last + 1:
+            return None
+        directory = f"{self.shard(inc, uid):02x}/{inc}/{uid[:32]}/{uid[33:]}/"
+        content = self.bucket.read(f"{self.prefix}{directory}{last}")
+        try:
+            if not last:
+                places = packed_places(content)
+                is_complete = b"insert_tokens.txt" in places and max(map(sum, places.values())) == len(content)
+                return (1, sizes[0]) if is_complete else None
+            blobs = read_manifest(content, uid)
+        except ValueError:
+            return None
+        size_of = {f"{directory}{index}": size for index, size in sizes.items()}
+        if any(size_of.get(key) != number(size) for key, size, _ in blobs):
+            return None
+        if any(path == "data.packed" for _, _, path in blobs):
+            return last + 1, sum(number(size) for _, size, _ in blobs)
+        return last + 1, sum(sizes.values()) - sizes[last]
+
+    def check_offered_inserts(self, inc, successor):
+        """Nobody knows whether an insert was confirmed that has finished, but is newer than the chain. So a recovery has to offer it."""
+        marks, committed = self.known_inserts[inc]
+        generation = f"{self.prefix}recovery/{inc}/generation-0000000001"
+        if generation not in self.objects:
+            # Found already.
+            return
+        closed = self.objects[generation][1]
+        offered = Counter()
+        for _, part in self.first_states[successor][1].values():
+            if part.count and "unconfirmed" in part.metadata:
+                # The manifest of the copy has other keys, so it can have another size.
+                is_packed = part.metadata["storage"] == "packed"
+                size = sum(number(size) for _, size, _ in part.blobs) if is_packed else part.size - number(part.manifest[1])
+                offered[part.count, size, number(part.metadata["unconfirmed"][1])] += 1
+        expected = defaultdict(list)
+        for owner, uid in sorted(self.lost_blobs):
+            if owner != inc or uid[33] != "i" or uid in committed or number(uid[34:]) < marks.get(uid[:32], 0):
+                continue
+            insert = self.read_finished_insert(inc, uid)
+            if not insert:
+                print(f"pending insert {uid} of the lost table {inc}, which has not finished or is damaged")
+                continue
+            # When the upload has ended. Amazon S3 names the start of a multipart upload instead. There, an insert that has finished after the
+            # recovery began could look older than that.
+            written = max(self.blob_time(inc, uid, index) for index in self.lost_blobs[inc, uid])
+            if written >= closed:
+                # The recovery can have listed the objects before. The table could not confirm it any more.
+                print(f"pending insert {uid} of the lost table {inc}, which has finished after the recovery began")
+            else:
+                expected[*insert, int(written.timestamp())].append(uid)
+        for insert, uids in expected.items():
+            if len(uids) > offered[insert]:
+                self.errors.append(
+                    f"{inc} had {len(uids)} finished inserts with {insert[0]} objects and {insert[1]} bytes of {insert[2]} that are not in its chain, "
+                    f"but the first state of {successor} offers only {offered[insert]}: {', '.join(uids[:10])}"
+                )
+
+    def blob_time(self, inc, uid, index):
+        return self.objects[f"{self.prefix}{self.shard(inc, uid):02x}/{inc}/{uid[:32]}/{uid[33:]}/{index}"][1]
 
     def check_first_entry(self, inc, table, name, state):
         """Entry 0 of a recovered table is made from the state that counts, and from nothing else."""
@@ -1554,6 +1623,7 @@ class Audit:
         if inc in self.lost:
             parts, _, schema, mutations = self.fold(inc, state, parts, chain)
             self.final_states[inc] = parts, schema, mutations
+            self.known_inserts[inc] = self.find_known_inserts(state, chain)
             return ends
         if not table:
             self.check_dropped_state(inc, state, parts, chain)
@@ -1570,6 +1640,16 @@ class Audit:
             self.errors.append(f"entries {late} of {inc} are in a delta, but were committed after it was replaced")
         self.check_fold(inc, table, state, parts, chain)
         return ends
+
+    @staticmethod
+    def find_known_inserts(state, chain):
+        """Every insert with a lower number than the mark of its epoch is in the chain, or it can never be confirmed."""
+        marks = {epoch: number(mark) for epoch, _, mark in state["epoch"]}
+        committed = {uid for (uid,) in state["committed"]}
+        for entry in chain.values():
+            marks[entry.epoch] = max(marks.get(entry.epoch, 0), entry.resolved["i"])
+            committed.add(entry.id)
+        return marks, committed
 
     def check_fold(self, inc, table, base, parts, chain):
         """What a recovery would restore, continued by the rest of the log, has to be what Keeper has."""
