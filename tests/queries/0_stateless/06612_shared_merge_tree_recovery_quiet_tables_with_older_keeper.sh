@@ -67,12 +67,12 @@ bucket=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(
 bucket=$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")
 place="$bucket$CLICKHOUSE_TEST_UNIQUE_NAME/"
 
-for table in last released dropped; do create $table 1 1; done
+for table in last released gone; do create $table 1 1; done
 create last_without_recovery 1 0
-for table in last released dropped last_without_recovery; do sql "INSERT INTO $table VALUES (1)"; done
+for table in last released gone last_without_recovery; do sql "INSERT INTO $table VALUES (1)"; done
 last=$(get_incarnation last)
 last_without_recovery=$(get_incarnation last_without_recovery)
-dropped=$(get_incarnation dropped)
+gone=$(get_incarnation gone)
 lost=$(get_incarnation released)
 
 # A table that has replaced another one.
@@ -83,8 +83,8 @@ sql "ATTACH TABLE released"
 sql "SYSTEM RESTORE REPLICA released FORCE"
 sql "SELECT count() FROM released SETTINGS enable_filesystem_cache = 0"
 # The lifetime of a dropped table holds the cleaner back until the copy is there.
-sql "DROP TABLE dropped SYNC"
-is_registered "$dropped"
+sql "DROP TABLE gone SYNC"
+is_registered "$gone"
 
 echo "-- a mark that this Keeper does not know"
 root_id=$(sql "SELECT extract(value, 'root id: ([0-9a-f]{32})') FROM system.zookeeper WHERE path = '$root' AND name = 'id'")
@@ -108,8 +108,8 @@ is_registered "$lost"
 
 echo "-- the cleaner of dropped tables"
 sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
-wait_for "SELECT last_error LIKE '%Keeper has started with an older copy of its data%' FROM system.shared_merge_tree_dropped WHERE incarnation = '$dropped'"
-sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$dropped/after-drop")) FROM $(objects "*/$dropped/*/*/*")"
+wait_for "SELECT last_error LIKE '%Keeper has started with an older copy of its data%' FROM system.shared_merge_tree_dropped WHERE incarnation = '$gone'"
+sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$gone/after-drop")) FROM $(objects "*/$gone/*/*/*")"
 
 echo "-- Keeper has all its data again"
 curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$mark"
@@ -121,8 +121,8 @@ sql "SELECT count() FROM last"
 sql "SELECT count() FROM last_without_recovery"
 sql "SYSTEM RELEASE LOST TABLE released"
 sql "SELECT count() FROM released SETTINGS enable_filesystem_cache = 0"
-for incarnation in $dropped $lost; do wait_for "SELECT count() = 0 FROM $(objects "recovery/$incarnation/tabl*")"; done
-sql "SELECT count() FROM $(objects "*/$dropped/*/*/*")"
+for incarnation in $gone $lost; do wait_for "SELECT count() = 0 FROM $(objects "recovery/$incarnation/tabl*")"; done
+sql "SELECT count() FROM $(objects "*/$gone/*/*/*")"
 sql "SELECT count() > 0 FROM $(objects "*/$lost/*/*/*")"
 
 echo "-- a table that was dropped and cleaned, but this Keeper still has it, so only \`end\` is left"
