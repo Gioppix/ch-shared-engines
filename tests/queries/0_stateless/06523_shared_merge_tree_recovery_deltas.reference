@@ -30,6 +30,7 @@
 2
 -- somebody recovers the table in another Keeper: nothing is deleted any more
 -- the table stays like this until somebody drops it, so its next looks at Keeper write nothing
+-- when its last replica is dropped, all nodes and objects stay for the recovered table, and there is no `end`
 -- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop
 format version: 1\ngeneration: 1\n
 (TABLE_IS_READ_ONLY)
