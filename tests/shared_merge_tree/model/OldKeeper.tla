@@ -17,14 +17,20 @@ EXTENDS Naturals, Sequences, FiniteSets
 \* any other fact in Keeper because of which objects must stay, and which
 \* nobody has thought of. Only the marks protect it.
 \*
-\* One run has only one of the two, because no action needs both.
+\* "insert" is an insert whose reply was lost. Keeper has accepted or refused
+\* it. Another server can have sent a delta with it that is still on its way.
+\*
+\* One run has only one of the three, because no action needs two of them.
 CONSTANTS Fault, Fact
-MaxMarks == IF Fact = "join" THEN 1 ELSE 3
+MaxMarks == IF Fact = "claim" THEN 3 ELSE 1
 MaxRestores == 2
 VARIABLES log, next, puts, marks, deltas, chain, waiting, acked, gone,
-          look, proof, alarm, claimed, kept, deleted, unclaimed, restores
+          look, proof, alarm, claimed, kept, deleted, unclaimed, restores,
+          insert, same, cut
 vars == <<log, next, puts, marks, deltas, chain, waiting, acked, gone,
-          look, proof, alarm, claimed, kept, deleted, unclaimed, restores>>
+          look, proof, alarm, claimed, kept, deleted, unclaimed, restores,
+          insert, same, cut>>
+OfInsert == <<insert, same, cut>>
 
 Event(t, who, id) == [t |-> t, who |-> who, id |-> id]
 Ids(l) == {l[i].id : i \in DOMAIN l}
@@ -48,6 +54,7 @@ Init ==
     /\ look = NoLook /\ proof = FALSE /\ alarm = FALSE
     /\ claimed = FALSE /\ kept = FALSE
     /\ deleted = FALSE /\ unclaimed = FALSE /\ restores = 0
+    /\ insert = 0 /\ same = FALSE /\ cut = FALSE
 
 \* CREATE TABLE on another server. It compares the table first.
 Join ==
@@ -61,7 +68,7 @@ Join ==
 SendDelta ==
     /\ chain \subseteq Ids(log)
     /\ \E i \in DOMAIN log :
-        /\ log[i].t = "join" /\ log[i].id \notin chain \cup deltas
+        /\ log[i].t \in {"join", "insert"} /\ log[i].id \notin chain \cup deltas
         /\ deltas' = deltas \cup {log[i].id}
     /\ UNCHANGED <<log, next, puts, marks, chain, waiting, acked, gone, look, proof,
                    alarm, claimed, kept, deleted, unclaimed, restores>>
@@ -174,21 +181,50 @@ Clean ==
 Restore ==
     /\ restores < MaxRestores
     /\ \E n \in 1..(Len(log) - 1) : log' = SubSeq(log, 1, n)
-    /\ restores' = restores + 1 /\ look' = NoLook
+    /\ restores' = restores + 1 /\ same' = FALSE
+    /\ look' = IF Fault = "ListOutlivesSession" THEN look ELSE NoLook
     /\ proof' = (proof /\ Fault = "ProofOutlivesSession")
     /\ waiting' = IF Fault = "AnswerInNextSession" THEN waiting ELSE 0
     /\ UNCHANGED <<next, puts, marks, deltas, chain, acked, gone, alarm, claimed, kept,
-                   deleted, unclaimed>>
+                   deleted, unclaimed, insert, cut>>
+
+Others == <<puts, marks, deltas, chain, waiting, acked, gone, look, proof, alarm,
+            claimed, kept, deleted, unclaimed, restores>>
+
+SendInsert ==
+    /\ Fact = "insert" /\ insert = 0
+    /\ insert' = next /\ next' = next + 1 /\ same' = TRUE
+    /\ log' = Append(log, Event("insert", "", next)) \/ log' = log
+    /\ UNCHANGED cut /\ UNCHANGED Others
+
+\* The server deletes the objects of its own insert that has failed. A
+\* refusal counts only in the session that has sent the insert.
+Discard ==
+    /\ insert # 0 /\ ~cut /\ insert \notin Ids(log)
+    /\ same \/ (Fault = "DiscardInNextSession" /\ proof /\ chain \subseteq Ids(log))
+    /\ cut' = TRUE
+    /\ UNCHANGED <<log, next, insert, same>> /\ UNCHANGED Others
+
+\* An orphan is at least one day old. No request takes so long.
+Sweep ==
+    /\ insert # 0 /\ ~cut /\ insert \notin Ids(log) \cup deltas
+    /\ proof /\ (chain \subseteq Ids(log) \/ Fault = "SweepWithoutComparison")
+    /\ cut' = TRUE
+    /\ UNCHANGED <<log, next, insert, same>> /\ UNCHANGED Others
 
 Next ==
-    \/ Join \/ SendDelta \/ LandDelta \/ Acknowledge \/ Claim \/ Announce \/ LandMark
-    \/ Confirm \/ Purge \/ LookOnce \/ LookAgain \/ Drop \/ Clean \/ Restore
+    \/ /\ \/ Join \/ SendDelta \/ LandDelta \/ Acknowledge \/ Claim \/ Announce \/ LandMark
+          \/ Confirm \/ Purge \/ LookOnce \/ LookAgain \/ Drop \/ Clean
+       /\ UNCHANGED OfInsert
+    \/ Restore \/ SendInsert \/ Discard \/ Sweep
 
 \* The table goes only after every replica that was confirmed to a user.
 KeepsTable == deleted => acked \subseteq gone
 \* A fact is safe as soon as a mark after it is confirmed.
 KeepsClaim == (unclaimed /\ claimed) => ~kept
+\* Every object that the newest recoverable state names exists.
+ObjectsAreThere == ~(cut /\ insert \in chain)
 NoFalseAlarm == alarm => restores > 0
 \* To see that the model can delete at all.
-NeverDeletes == ~deleted /\ ~unclaimed
+NeverDeletes == ~deleted /\ ~unclaimed /\ ~cut
 =============================================================================
