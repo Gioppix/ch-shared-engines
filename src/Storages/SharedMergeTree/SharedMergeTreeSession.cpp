@@ -480,9 +480,9 @@ void SharedMergeTreeSession::createOrJoin(
                 LOG_INFO(log, "Finishing the drop of the table {} at {} first", opened.table->getMarker().incarnation, identity.table_path);
                 try
                 {
-                    if (!callbacks.finish_recovery(*keeper, opened, check_cancelled))
+                    if (const auto reason = callbacks.finish_recovery(*keeper, opened, check_cancelled))
                         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                            "The previous table {} was recovered in another place, so its nodes stay here", opened.table->getMarker().incarnation);
+                            "The previous table {} {}, so its nodes stay here", opened.table->getMarker().incarnation, *reason);
                     opened.table->finishDrop(*keeper, check_cancelled);
                 }
                 catch (Exception & e)
@@ -1898,6 +1898,8 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
 
     auto keeper = getKeeper();
     size_t retries = 0;
+    /// The comparison counts for this session, because a Keeper that starts with other data does not know it any more.
+    bool is_compared = false;
     while (true)
     {
         check_cancelled();
@@ -1909,7 +1911,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             {
                 throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");
             });
-            if (!callbacks.finish_recovery(*keeper, opened, check_cancelled))
+            if (callbacks.finish_recovery(*keeper, opened, check_cancelled))
                 return;
             LOG_INFO(log, "Removing the nodes of the dropped table {} at {}", opened.table->getMarker().incarnation, identity.table_path);
             opened.table->finishDrop(*keeper, check_cancelled);
@@ -1934,12 +1936,13 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         {
             case Owner::This:
                 result = opened.table->dropReplica(
-                    *keeper, identity.replica, owner, closeEntry(epoch, next_fence.fetch_add(1), epoch), DropAuthor::OwnEpoch);
+                    *keeper, identity.replica, owner, closeEntry(epoch, next_fence.fetch_add(1), epoch), DropAuthor::OwnEpoch,
+                    {}, {}, is_compared);
                 break;
             case Owner::Nobody:
                 result = opened.table->dropReplica(
                     *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(*keeper), 0, epoch), DropAuthor::FreshEpoch,
-                    ownership.observation, identity.data_directory);
+                    ownership.observation, identity.data_directory, is_compared);
                 break;
             case Owner::Other:
                 LOG_INFO(log, "Another process with the same UUIDs has the name {} at {}, with the epoch {}, so nothing in Keeper is changed",
@@ -1968,6 +1971,23 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             case DropResult::Retry:
                 pauseBeforeRetry(retries++, log, fmt::format("the replica {} of the table at {}", identity.replica, identity.table_path));
                 continue;
+            case DropResult::NotCompared:
+            {
+                const auto problem = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid);
+                if (!problem)
+                {
+                    is_compared = true;
+                    continue;
+                }
+                if (problem->ends_by_itself)
+                    throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                        "Replica {} is the last one of the table at {} that Keeper knows, and it is not known yet whether there are others. {}",
+                        identity.replica, identity.table_path, problem->reason);
+                LOG_WARNING(log, "Replica {} is the last one of the table {} at {} that Keeper knows, but Keeper cannot be trusted. So only the "
+                    "local table is removed. Its nodes in Keeper and all of its objects stay, and it can be recovered with SYSTEM RESTORE REPLICA. {}",
+                    identity.replica, opened.table->getMarker().incarnation, identity.table_path, problem->reason);
+                return;
+            }
             case DropResult::Left:
                 LOG_INFO(log, "Replica {} has left the table at {}", identity.replica, identity.table_path);
                 return;

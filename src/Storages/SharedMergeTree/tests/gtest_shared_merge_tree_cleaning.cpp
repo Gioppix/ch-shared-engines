@@ -1232,6 +1232,7 @@ TEST_F(SharedMergeTreeCleaningTest, NothingNewWhileListIsLong)
 class SharedMergeTreeRecoverableCleaningTest : public SharedMergeTreeCleaningTest
 {
 protected:
+    /// The joins of both replicas are entries, too, so the first insert has the number 3.
     SharedMergeTreeRecoverableCleaningTest() : SharedMergeTreeCleaningTest(/*has_recovery=*/ true) { }
 
     void setRecovery(Int64 position) const
@@ -1247,12 +1248,12 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingAboveTheRecoveryPosition)
     const auto b = insert(2);
     merge({a, b}, "all_1_2_1");
     insert(3);
-    setPositions(4);
+    setPositions(6);
     EXPECT_TRUE(find().garbage.empty());
-    setRecovery(2);
+    setRecovery(4);
     EXPECT_TRUE(find().garbage.empty());
-    setRecovery(3);
-    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{3}));
+    setRecovery(5);
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{5}));
 }
 
 TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsDeletedAfterReplacement)
@@ -1264,11 +1265,11 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsDeletedAfterReplacement)
     const auto d = insert(4);
     merge({c, d}, "all_3_4_1");
     insert(5);
-    setPositions(7);
-    setRecovery(7);
+    setPositions(9);
+    setRecovery(9);
 
     const auto found = find();
-    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{3, 6}));
+    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{5, 8}));
     const auto begun = begin(found.garbage[0]);
     ASSERT_TRUE(begun);
     const auto list = getList();
@@ -1394,8 +1395,8 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, ReplacementBeforeAnnouncement)
     const auto b = insert(2);
     merge({a, b}, "all_1_2_1");
     insert(3);
-    setPositions(4);
-    setRecovery(4);
+    setPositions(6);
+    setRecovery(6);
 
     const auto found = find();
     ASSERT_EQ(found.garbage.size(), 1);

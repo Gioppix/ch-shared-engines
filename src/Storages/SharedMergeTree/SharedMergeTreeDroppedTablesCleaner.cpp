@@ -331,11 +331,11 @@ private:
             if (!checkEnd(registry))
             {
                 checkTableObject(registry);
-                SharedMergeTreeRecovery::writeEndOfDroppedTable(
+                const auto reason = SharedMergeTreeRecovery::writeEndOfDroppedTable(
                     keeper, *opened.table, opened.marker_czxid, getRecoveryObjects(registry.incarnation), check_cancelled);
                 if (!checkEnd(registry))
-                    throw Exception(ErrorCodes::CORRUPTED_DATA,
-                        "The end of the dropped table {} has disappeared, so its records stay", registry.incarnation);
+                    throw Exception(ErrorCodes::CORRUPTED_DATA, "The dropped table {} {}, so its records stay",
+                        registry.incarnation, reason.value_or("has no end any more"));
             }
         }
         else

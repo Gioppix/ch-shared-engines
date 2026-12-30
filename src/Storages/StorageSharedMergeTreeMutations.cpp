@@ -423,6 +423,8 @@ void StorageSharedMergeTree::mutate(const MutationCommands & commands, ContextPt
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     };
 
+    if (!beginStatement(session->getJoined(), query_context, check_cancelled))
+        return;
     delayMutationOrThrowIfNeeded(nullptr, query_context);
 
     ReplicatedMergeTreeMutationEntry mutation;

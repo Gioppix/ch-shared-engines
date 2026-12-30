@@ -313,7 +313,8 @@ void StorageSharedMergeTree::alterSchema(
 
     const auto joined = session->getJoined();
     /// Here, so that it is also in the entry if there is nothing to do.
-    SharedMergeTreeDatabaseEntry::begin(query_context->getZooKeeperMetadataTransaction(), *joined);
+    if (!beginStatement(joined, query_context, check_cancelled))
+        return;
     updater->waitForHead(joined, check_cancelled);
 
     /// The interpreter has checked the commands against the metadata that the query saw first. They must not be applied to another one.
@@ -479,6 +480,7 @@ void StorageSharedMergeTree::alterSchema(
         ddl_guard.reset();
         if (!entry)
         {
+            SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *session);
             /// An earlier statement can have done everything without being confirmed.
             if (const auto transaction = query_context->getZooKeeperMetadataTransaction())
                 commitBeforeReport(transaction);

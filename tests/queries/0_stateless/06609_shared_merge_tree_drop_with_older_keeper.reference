@@ -1,0 +1,8 @@
+-- a second replica has joined, and Keeper does not know it
+empty
+1	0
+4	6
+-- Keeper does not know the last insert
+insert
+1	0
+2	3

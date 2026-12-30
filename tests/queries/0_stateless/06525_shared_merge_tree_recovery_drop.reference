@@ -21,6 +21,7 @@ while finishing the drop of the previous table
 1
 -- the table was recovered in another place, so its nodes and objects stay
 3
+0
 (TABLE_IS_READ_ONLY)
 was recovered in another place, so its nodes stay here
 0

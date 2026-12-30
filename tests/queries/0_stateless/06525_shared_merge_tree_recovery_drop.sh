@@ -117,6 +117,8 @@ sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/end', 'clickhouse', 
     SELECT 'format version: 1\ndecision: successor\nroot id: $(printf 'a%.0s' {1..32})\nsuccessor: $(printf 'b%.0s' {1..32})\n'"
 sql "DROP TABLE c_1 SYNC"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/c' AND (name LIKE 'dropping-%' OR name IN ('log', 'recovery'))"
+# The end was there first. Then the deltas can be deleted already, and nobody would delete another one.
+count_objects "recovery/$incarnation/delta-*"
 create c 2 | grep -oE "was recovered in another place, so its nodes stay here|\([A-Z_]{4,}\)" | sort -u
 sql "SELECT count() FROM system.tables WHERE database = currentDatabase()"
 # The audit does not know such a table yet.
