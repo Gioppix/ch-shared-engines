@@ -305,8 +305,10 @@ private:
         std::optional<SharedMergeTree::TableObject> object = {};
     };
 
+    /// `can_be_stopped`: there is a query that waits for the result, so `check_cancelled` can end it.
     void createOrJoin(
-        const Definition & definition, std::optional<UnfinishedCreation> & unfinished, const std::function<void()> & check_cancelled);
+        const Definition & definition, std::optional<UnfinishedCreation> & unfinished, const std::function<void()> & check_cancelled,
+        bool can_be_stopped);
     /// Returns also if another replica was faster.
     void createTable(
         zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
