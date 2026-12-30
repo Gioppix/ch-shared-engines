@@ -98,7 +98,7 @@ SELECT database, table, readonly_start_time, zookeeper_exception FROM system.rep
 | `zookeeper_exception` says | What to do |
 |---|---|
 | that the session has expired, or that Keeper cannot be reached | see "Keeper is away". The table comes back by itself |
-| that the name of the replica was removed | `SYSTEM RESTORE REPLICA db.events`, once for each such table. Until then, queries on this server fail too (`TABLE_IS_READ_ONLY`). But if nobody has removed it with `SYSTEM DROP REPLICA`, Keeper can have started with an older copy of its data, from before this replica was created. Then do not drop the table on any server, because the last one that this Keeper knows deletes the data, and see "Keeper has lost data" |
+| that the name of the replica was removed | `SYSTEM RESTORE REPLICA db.events`, once for each such table. Until then, queries on this server fail too (`TABLE_IS_READ_ONLY`). But if nobody has removed it with `SYSTEM DROP REPLICA`, Keeper can have started with an older copy of its data, from before this replica was created. Then do not drop the table on any server, because without recovery, the last one that this Keeper knows deletes the data, and see "Keeper has lost data" |
 | that there is no table at the path in Keeper | nothing is created there, because Keeper can have lost its data. Do not drop the table. First make sure that the server uses the right Keeper, then see "Keeper has lost data" |
 | that the table was lost and recovered | the server has not been restarted since. Restart it, or use `DETACH TABLE` and `ATTACH TABLE`, and then `SYSTEM RESTORE REPLICA db.events`. Do not drop the table |
 | that the table was dropped, or that there is another one at the path | this replica is a leftover. Drop it here, after you have made sure that nobody needs it |
@@ -417,4 +417,5 @@ After that:
 
 ## What is still missing here
 
+- How to end a `DROP TABLE` of a table with recovery if its bucket is gone for good. The server repeats it all the time, logs "Cannot drop table ... Will retry later", and deletes nothing. There is no way yet that is known to work. If you remove the nodes of the table in Keeper by hand, the repetition ends, but no table can be created at this path any more (tried on 2026-12-30: "Missing recovery/.../table").
 - Numbers for memory, disk and Keeper, from the runs of perf and verify.

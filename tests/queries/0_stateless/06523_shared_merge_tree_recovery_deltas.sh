@@ -119,7 +119,7 @@ function close_generation()
 }
 
 echo "-- inserts do not wait, a statement does"
-# The period is long, so only the statements write.
+# The period is long, so only the statements write, and the `CREATE` of the second replica.
 create t 1 10000
 create t 2 10000
 sql "INSERT INTO t_1 SELECT number FROM numbers(6)"
@@ -130,17 +130,19 @@ check_waited t
 count_deltas t
 
 echo "-- a delta contains the entries as they are in Keeper"
-sql "SELECT count() > 0, countIf(position((SELECT x FROM s3('$(get_directory t)/delta-0000000001-00000000000000000000', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')), value) = 0)
+sql "SELECT count() > 0, countIf(position((SELECT arrayStringConcat(groupArray(x)) FROM s3('$(get_directory t)/delta-*', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')), value) = 0)
     FROM system.zookeeper WHERE path = '$root/t/log' AND toUInt64(substring(name, 5)) BETWEEN 1 AND $(get_position t)"
 
 echo "-- a writer stops after its delta: the next one goes on from there"
 before=$(get_position t)
+deltas=$(count_deltas t)
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
 sql "ALTER TABLE t_1 DROP PARTITION 1" &
 for _ in {1..300}; do
-    [[ $(count_deltas t) == 2 ]] && break
+    [[ $(count_deltas t) == $((deltas + 1)) ]] && break
     sleep 0.1
 done
+[[ $(count_deltas t) == $((deltas + 1)) ]] || echo "the delta was not written"
 [[ $(get_position t) == "$before" ]] || echo "the position has moved"
 sql "INSERT INTO t_2 VALUES (10)"
 jobs -r | wc -l
@@ -275,7 +277,9 @@ done
 
 echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
 close_generation t
-expect UNKNOWN_STATUS_OF_TRANSACTION "was recovered in another Keeper" "ALTER TABLE t_1 DROP PARTITION 5"
+# Usually it has committed before it finds that out. But the session of the table can have looked a moment earlier, and then nothing is committed.
+output=$(sql "ALTER TABLE t_1 DROP PARTITION 5")
+grep -F "was recovered in another Keeper" <<< "$output" | grep -qE "\((UNKNOWN_STATUS_OF_TRANSACTION|TABLE_IS_READ_ONLY)\)" || echo "unexpected: $output"
 sql "SELECT value FROM system.zookeeper WHERE path = '$root/t' AND name = 'replaced'"
 wait_for "SELECT countIf(is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%') = 2
     FROM system.replicas WHERE database = currentDatabase() AND table LIKE 't\_%'"
@@ -285,7 +289,7 @@ echo "-- also after a restart, and the rows can still be read"
 sql "DETACH TABLE t_1; ATTACH TABLE t_1"
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%' FROM system.replicas WHERE database = currentDatabase() AND table = 't_1'"
 for replica in 1 2; do
-    sql "SELECT groupArray(k) FROM (SELECT k FROM t_$replica ORDER BY k)"
+    sql "SELECT groupArray(k) FROM (SELECT k FROM t_$replica WHERE k != 5 ORDER BY k)"
 done
 expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "INSERT INTO t_1 VALUES (13)"
 

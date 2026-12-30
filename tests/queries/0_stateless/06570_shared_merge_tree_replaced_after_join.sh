@@ -82,5 +82,9 @@ sync connected
 wait_for_readonly connected 0 60
 replace connected
 
-# They are empty, and a table that was replaced can only be dropped.
+# Nobody has recovered these tables. While `replaced` is there, a `DROP TABLE` leaves everything in Keeper and in the object storage to the other
+# table, and here nobody would ever clean it.
+for table in created attached connected; do
+    $CLICKHOUSE_KEEPER_CLIENT -q "rm '$root/$table/replaced'"
+done
 sql "DROP TABLE created SYNC; DROP TABLE attached SYNC; DROP TABLE connected SYNC"

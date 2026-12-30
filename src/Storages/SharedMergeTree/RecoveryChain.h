@@ -55,6 +55,8 @@ struct RecoveryChainEnd
     String id;
     /// All entries of the chain after `position`.
     VectorWithMemoryTracking<Delta::Entry> entries;
+    /// Whether the table was dropped or recovered.
+    bool has_end = false;
 };
 
 /// The same as `readRecoveryChain`, but it reads only what is needed from `position` on. If nothing is wrong, this is one object.

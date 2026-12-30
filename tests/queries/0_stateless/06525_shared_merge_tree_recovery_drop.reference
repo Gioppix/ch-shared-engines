@@ -1,7 +1,7 @@
 -- the last replica writes the entries of the log
 1
-0 0
-1 1
+1 0
+2 1
 to: the last entry before the drop
 decision: dropped
 0
@@ -12,6 +12,15 @@ has its data in the bucket
 while finishing the drop of the previous table
 1 0
 1
+the last entry is missing
+(TABLE_IS_READ_ONLY)
+is newer in the object storage than in Keeper
+another entry at the position
+(TABLE_IS_READ_ONLY)
+is newer in the object storage than in Keeper
+a delta after the last entry
+(TABLE_IS_READ_ONLY)
+is newer in the object storage than in Keeper
 1 1
 1	0
 -- the object that identifies the table is missing: the drop ends with the reason, and goes on when the object is there
@@ -19,9 +28,18 @@ while finishing the drop of the previous table
 /table of the table at
 0 0
 1
+-- the same if the state of the table cannot be read, because then nobody knows whether Keeper has everything
+(CORRUPTED_DATA)
+it is not known whether there are others
+0
+1
+-- the table was recovered in another place before the drop: only the local table goes
+3	0
+1
 -- the table was recovered in another place, so its nodes and objects stay
 3
+0
 (TABLE_IS_READ_ONLY)
 was recovered in another place, so its nodes stay here
-0
-0
+1
+f
