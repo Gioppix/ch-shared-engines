@@ -31,7 +31,7 @@ cluster = ClickHouseCluster(__file__)
 for replica in (1, 2):
     cluster.add_instance(
         f"node{replica}",
-        main_configs=["configs/storage.xml", "configs/cluster.xml"],
+        main_configs=["configs/storage.xml", "configs/cluster.xml", "configs/without_recovery.xml"],
         macros={"replica": str(replica)},
         with_minio=True,
         with_zookeeper=True,
@@ -620,10 +620,9 @@ def test_partition_commands_of_a_view():
     """A materialized view hands commands for partitions to its inner table, which both servers share. So only one of them may execute such a
     statement with ON CLUSTER. The second one would add all rows once more, or take away what was inserted since."""
     engine = "ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') PARTITION BY p ORDER BY k"
-    # MOVE PARTITION TO TABLE is refused for tables that can be recovered.
     settings = (
         "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
-        "shared_merge_tree_disable_merges_and_mutations_assignment = 1, shared_merge_tree_recovery_period_seconds = 0"
+        "shared_merge_tree_disable_merges_and_mutations_assignment = 1"
     )
     node1.query("CREATE TABLE source ON CLUSTER both (p UInt8, k UInt64) ENGINE = Null")
     node1.query(f"CREATE TABLE other ON CLUSTER both (p UInt8, k UInt64) {engine} {settings}")

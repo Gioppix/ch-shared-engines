@@ -1,0 +1,7 @@
+<clickhouse>
+    <merge_tree>
+        <!-- The tests with this file compare the exact number of objects, or put a recovery object there themselves. What a recovery needs
+             depends on the time. `test_recovery.py` and `test_restore_replica.py` use tables that can be recovered. -->
+        <shared_merge_tree_recovery_period_seconds>0</shared_merge_tree_recovery_period_seconds>
+    </merge_tree>
+</clickhouse>
