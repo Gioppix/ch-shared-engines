@@ -61,6 +61,7 @@ namespace ErrorCodes
     extern const int REPLICA_ALREADY_EXISTS;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TABLE_WAS_NOT_DROPPED;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
 namespace FailPoints
@@ -396,7 +397,7 @@ void SharedMergeTreeSession::create(const Definition & definition, const ZooKeep
     ZooKeeperRetriesControl retries("SharedMergeTreeSession::create", log, retries_info);
     try
     {
-        retries.retryLoop([&] { createOrJoin(definition, unfinished, check_cancelled); });
+        retries.retryLoop([&] { createOrJoin(definition, unfinished, check_cancelled, /*can_be_stopped=*/ retries_info.query_status != nullptr); });
     }
     catch (...)
     {
@@ -434,7 +435,8 @@ void SharedMergeTreeSession::resolve(
 }
 
 void SharedMergeTreeSession::createOrJoin(
-    const Definition & definition, std::optional<UnfinishedCreation> & unfinished, const std::function<void()> & check_cancelled)
+    const Definition & definition, std::optional<UnfinishedCreation> & unfinished, const std::function<void()> & check_cancelled,
+    bool can_be_stopped)
 {
     auto keeper = getKeeper();
 
@@ -584,12 +586,20 @@ void SharedMergeTreeSession::createOrJoin(
                 /// If Keeper starts with a copy from before this join, only the object storage can show that. So the statement does not succeed
                 /// before it can, and before Keeper has answered once more in the session of the join. In another session, the table is
                 /// compared again.
-                callbacks.wait_for_recovery([&]
-                {
-                    check_cancelled();
-                    if (keeper->expired())
-                        throw Coordination::Exception(Error::ZSESSIONEXPIRED);
-                });
+                /// Without a query, as in a new replica of a `Replicated` database, no client gets an answer, and nobody could end the wait, not
+                /// even the server when it stops. Then the server writes the join by itself as soon as the table is in use.
+                if (can_be_stopped)
+                    callbacks.wait_for_recovery([&]
+                    {
+                        check_cancelled();
+                        if (keeper->expired())
+                            throw Coordination::Exception(Error::ZSESSIONEXPIRED);
+                        /// The table does not become readonly because of it before it is in use. Not with the code of such a table: for the statement,
+                        /// that would mean that it can begin again.
+                        if (callbacks.has_recovery_problem())
+                            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+                                "The table at {} was recovered in another Keeper, or this one has lost a part of it", identity.table_path);
+                    });
                 return;
             }
             sleepForMilliseconds(std::min<UInt64>(1000, *pause_ms));
