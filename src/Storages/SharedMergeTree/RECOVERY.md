@@ -26,6 +26,8 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 | A move between two tables | up to 2 deltas, 1 `op` object and 1 `GET` |
 | In the background | 1 `PUT` and 1 `GET` for each period with commits, a base now and then, and 1 `PUT` for each period and `<root>` (`alive`) |
 | Joining, and each new session of a process that writes deltas | 1 `LIST`, 1 `GET` for the newest delta or the head of the newest base |
+| A further replica: `CREATE TABLE`, or `SYSTEM RESTORE REPLICA` that joins again | 1 delta, and the statement waits for it. A new server with 1,000 tables writes 1,000 |
+| Marks, for each `<root>` and place, however many tables there are | 1 `PUT` in 30 seconds, and 1 more if the server has not seen the previous mark. For each server that has something to delete, 1 `LIST` and 3 requests to Keeper in five minutes |
 
 **The 30 s are a schedule, not a limit.** While object storage throttles or fails, the recovery position falls behind. The delay is shown in `system.replicas` and raises an alert. The log then grows, and beyond the limit of section 10 inserts are delayed and then rejected. The table setting `shared_merge_tree_insert_waits_for_recovery` (off by default) lets inserts wait for the position too, like the statements of the third row. Then every acknowledged insert comes back automatically, for the price of that row. A period of 0 turns recovery off for a table: then only the objects `table` and `end` are written, and neither statements nor cleaning wait.
 
@@ -331,33 +333,38 @@ It has the same `root id` as before, but it lacks what came later: entries, tabl
 
 - *Announce:* a server sets the node `<root>/marks/<place>` to the next number and a random id, with its version. The node also keeps the id before. The next mark may be announced only when the previous one is in the object storage. So whoever announces writes the previous one first, with the id from the node. That does no harm if it is there already.
 - *Write:* then it writes `recovery_cross/<root id>/mark-<number>` with this id, **once**, like every object that decides something. If the object has another id, this Keeper is older.
-- *When:* the server whose turn it is to rewrite `alive` also announces a mark, every 30 seconds. Whoever needs a proof and finds no mark at all announces one itself.
+- *When:* every 30 seconds, by one server, in turns like `alive`. **Every server takes part that has a table or cleans dropped tables in a place with marks,** also if none of its tables has recovery. Otherwise nobody would announce marks any more after the last table with recovery is gone, and the last mark would prove every Keeper that knows it. A statement that needs a proof (`DROP TABLE`, `SYSTEM RELEASE LOST TABLE`) does not wait for the turn and announces one itself.
+- *Waiting for a mark:* whoever does that checks that it is the **newest** one in the list, not only that it is there. An older Keeper can write a number again that was deleted.
 - *Old marks* are deleted after a proof, but never the newest one. `alive` stays an object of its own: an older Keeper cannot write marks any more, but a recovery has to see that its servers are still there.
 
 A place has marks from its first table with recovery on, for ever. **Then the rule holds for all tables of this `<root>` there, also for those without recovery.** Without marks, tables without recovery are treated as before, because their object storage need not support conditional writes. **A place has no marks only if there is no node and a list from the beginning is empty.** An older copy can lack the node, and a list that starts at the number of the node can be empty although there is one.
 
-**The proof,** all of it after the Keeper session has begun:
+**The proof:**
 
-1. Read the node. This is only a hint for the next step.
-2. List the marks, starting a little below this number, and take the newest one. One request is enough, also if old marks cannot be deleted for weeks.
+1. Read the node. The number that it has at the first look in a session is remembered with this session.
+2. List the marks, starting a little below the number of the node, and take the newest one. One request is enough, also if old marks cannot be deleted for weeks.
 3. `sync`, and read the node again.
 
 | The newest mark in the object storage | It means |
 |---|---|
-| is the last one or the one before in the node, with the same id | **proven** |
+| is the last one or the one before in the node, with the same id, **and has a higher number than the node had at the first look in this session** | **proven** |
 | has a higher number than the node, or a number of the node with another id, or there is a mark and no node | **this Keeper is older** |
-| has a lower number than both in the node, there is none, or the object storage does not answer | nothing. Look again later, and delete nothing until then |
+| is from before this session, has a lower number than both in the node, there is none, or the object storage does not answer | nothing. Look again later, and delete nothing until then |
 
-The order matters: if the node was read only before the list, a mark that was announced in between would look like a proof that Keeper is older. A Keeper that goes back ends all sessions, so a proof belongs to its session, and so does a list. **That is the `zkutil::ZooKeeper` object, not the id of the session:** the counter of these ids is part of the data of Keeper, so an older one gives out the same ids again. The proof is repeated after five minutes nevertheless, because of a second Keeper with a copy of the data. So the cost is one `LIST` and three requests to Keeper for each server, `<root>` and place in five minutes, only while there is something to delete, and however many tables there are.
+**Why the mark has to be from this session:** somebody can start first the wrong copy of Keeper and then the right one, which is newer. The first one knows an old mark, and a later one of the right copy can still be on its way. So a Keeper proves itself by writing a mark of its own that is the newest one (found by judge-opus-2). After a new session, that takes up to 30 seconds, and only the background waits for it.
+
+The order matters: if the node was read only before the list, a mark that was announced in between would look like a proof that Keeper is older. Nobody sees older data in a session that goes on: a node that starts with an older copy ends it or refuses to join the others. So a proof belongs to its session. **That is the `zkutil::ZooKeeper` object, not the id of the session:** the counter of these ids is part of the data of Keeper, so an older one gives out the same ids again. The proof is repeated after five minutes nevertheless, because of a second Keeper with a copy of the data. So the cost is one `LIST` and three requests to Keeper for each server, `<root>` and place in five minutes, only while there is something to delete, and however many tables there are.
 
 **What the marks cannot show** is what Keeper has confirmed after the **announcement** of the newest mark that has arrived. That is up to two periods, and longer while the object storage cannot be written. So whatever a deletion depends on, and what the object storage does not show in another way, **has to be there before the statement answers**:
 
 | What | How |
 |---|---|
 | `ALTER`, and what else waits for its delta | as before |
-| **A name in `members` gets an owner that it did not have:** `CREATE TABLE` of a further replica, a server that takes over a name, `SYSTEM RESTORE REPLICA` that joins again | the join has an entry in the log: `close epoch` if it closes an epoch, otherwise `empty`. The statement waits for its delta, and then for one more reply from Keeper in the session of the join. A replica that joins again under its own name needs neither. Without recovery there is no delta, so such a replica is only protected by the next mark |
+| **A name in `members` gets an owner that it did not have:** `CREATE TABLE` of a further replica, a server that takes over a name, `SYSTEM RESTORE REPLICA` that joins again | the join has an entry in the log: `close epoch` if it closes an epoch, otherwise `empty`. The statement waits for its delta, and then for one more reply from Keeper in the session of the join. A replica that joins again under its own name needs neither. **The server writes this delta at once, also in the next session,** and does not wait for the period: if the statement fails or the server stops while it waits, the replica has joined nevertheless, and works after that. Without recovery there is no delta, so such a replica is only protected by the next mark |
 | How a table goes on after a loss or a drop | `end` and `after-drop`, written once |
 | A reference to objects of another table | does not exist today, parts are copied between tables. If tables share objects one day, the statement has to wait for a mark that was announced after its commit: the cleaner of the owner compares only its own chain, and a delta of the other table does not help there |
+
+**An `end` proves it too.** `DROP TABLE` sets a table to dropping before it writes `end`, and a recovery closes the generation first. So a Keeper in which the table is alive is older than an `end` in the object storage. Each comparison with the chain lists the objects anyway, so it looks for `end`, and so does `look`, with one more `GET`. Then the table is readonly here and says that it was dropped, or recovered as another one: nobody joins it, and nothing is written. Without this, a `CREATE TABLE` at the same path joined the dropped table, its inserts were confirmed, and the next recovery refused them all because of `end` (tried by judge-opus-2).
 
 **Everything that deletes objects** (all callers of `removeObjects`, 2026-12-30):
 
@@ -370,7 +377,7 @@ The order matters: if the node was read only before the list, a mark that was an
 | The end of a `DROP TABLE` that was cut off, also by `CREATE` | The proof, before `end`. A delta that does not match stops it too |
 | The cleaner of dropped tables | The proof before each batch, before `after-drop`, and before it removes references of others. "Who may delete" stays as it is |
 | `SYSTEM RELEASE LOST TABLE` | The proof before anything is registered. Otherwise the statement fails |
-| An insert, a merge or a mutation that has failed: its own objects | **Only if the commit was never sent, or if Keeper has refused each request with it in the session that has sent that request.** An insert can send its commit several times. If one reply was lost, that counts until the end, also if Keeper refuses a later request. The next session can tell the client that the insert has failed, but the objects stay for the sweep. This holds for tables without recovery too: if Keeper gets its data back, the table still needs them. No proof helps here: this Keeper can be older by just this insert, and a delta that names it can still be on its way (found by judge-opus). The objects of a merged part without rows can always go |
+| An insert, a merge or a mutation that has failed: its own objects | **Only if the commit was never sent, or if Keeper has refused each request with it in the session that has sent that request.** An insert can send its commit several times. If one reply was lost, that counts until the end, also if Keeper refuses a later request. The next session can tell the client that the insert has failed, but the objects stay for the sweep. This holds for tables without recovery too: if Keeper gets its data back, the table still needs them. No proof helps here: this Keeper can be older by just this insert, and a delta that names it can still be on its way (found by judge-opus). The objects of a merged part without rows can always go. Many lost sessions leave more orphans than before, and a sweep deletes nothing if it finds more than `shared_merge_tree_max_orphaned_parts_in_sweep` (1,000): the description of this setting has to say so |
 | The object `table` of a `CREATE` that has failed | Only in the session in which Keeper has refused the table. Otherwise it stays and does no harm |
 | Scratch objects | Nothing, no decision depends on them |
 
@@ -380,7 +387,7 @@ The order matters: if the node was read only before the list, a mark that was an
 
 **What this does not protect:**
 
-- Inserts that neither a delta nor a later mark shows, normally those of the last 30 to 60 seconds. Their objects look like orphans, and a sweep deletes them after `shared_merge_tree_orphaned_objects_lifetime`, at least one day.
+- Inserts that neither a delta nor a later mark shows, normally those of the last 30 to 60 seconds. Their objects look like orphans, and a sweep deletes them after `shared_merge_tree_orphaned_objects_lifetime`, at least one day. The same if a wrong copy of Keeper was in use for longer than that, and then a newer one is started that knows such inserts: their objects can be gone.
 - A place without marks, so tables without recovery that have no table with recovery beside them. Nobody should drop anything there until all tables are compared, as `RUNBOOK.md` says.
 - **Two Keepers with the same data that both run,** for example a test environment made from a copy with access to the same bucket. The first one that writes a mark stops the deletions of the other, but it can be the wrong one. Never give such a copy the right to write to the bucket.
 

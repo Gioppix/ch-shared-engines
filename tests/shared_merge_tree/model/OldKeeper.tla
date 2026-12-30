@@ -4,11 +4,15 @@ EXTENDS Naturals, Sequences, FiniteSets
 \* Keeper can start with an older copy of its data. Everything that it has
 \* confirmed since then is gone, and nothing in Keeper itself shows that.
 \* The log is the sequence of all that Keeper has confirmed, so an older
-\* copy is a prefix of it. Ids are random, so none is used twice.
+\* copy is a prefix of it, or of what Keeper had before an earlier restore:
+\* first somebody starts the wrong copy, and then the right one. Ids are
+\* random, so none is used twice.
 \*
 \* A mark is announced in Keeper and then written once to the object storage.
 \* The next one needs the previous one there. Whoever deletes lists the marks
-\* and then reads Keeper: it has to know the newest mark. If Keeper has gone
+\* and then reads Keeper: it has to know the newest mark, and this one has to
+\* be from its own session. An older one proves nothing, because a copy that is
+\* newer than this Keeper can have its mark still on its way. If Keeper has gone
 \* on by more than one mark in between, that proves nothing, and one looks
 \* again.
 \*
@@ -26,11 +30,11 @@ MaxMarks == IF Fact = "claim" THEN 3 ELSE 1
 MaxRestores == 2
 VARIABLES log, next, puts, marks, deltas, chain, waiting, acked, gone,
           look, proof, alarm, claimed, kept, deleted, unclaimed, restores,
-          insert, same, cut
+          insert, same, cut, saved, first
 vars == <<log, next, puts, marks, deltas, chain, waiting, acked, gone,
           look, proof, alarm, claimed, kept, deleted, unclaimed, restores,
-          insert, same, cut>>
-OfInsert == <<insert, same, cut>>
+          insert, same, cut, saved, first>>
+Rest == <<insert, same, cut, saved, first>>
 
 Event(t, who, id) == [t |-> t, who |-> who, id |-> id]
 Ids(l) == {l[i].id : i \in DOMAIN l}
@@ -55,8 +59,10 @@ Init ==
     /\ claimed = FALSE /\ kept = FALSE
     /\ deleted = FALSE /\ unclaimed = FALSE /\ restores = 0
     /\ insert = 0 /\ same = FALSE /\ cut = FALSE
+    /\ saved = {} /\ first = 0
 
-\* CREATE TABLE on another server. It compares the table first.
+\* CREATE TABLE on another server. It compares the table first, and a table
+\* that has an end in the object storage takes nobody.
 Join ==
     /\ Fact = "join" /\ ~deleted /\ "B" \notin Members(log) \cup acked \cup gone
     /\ Members(log) # {} /\ chain \subseteq Ids(log)
@@ -113,12 +119,14 @@ LandMark ==
     /\ UNCHANGED <<log, next, deltas, chain, waiting, acked, gone, look, proof, alarm,
                    claimed, kept, deleted, unclaimed, restores>>
 
-\* The writer sees in its session that the mark is there.
+\* The writer sees in its session that the mark is there, and that it is the
+\* newest one. An older Keeper can write a number again that was deleted.
 Confirm ==
     /\ ~kept
     /\ \E i, j \in DOMAIN log :
         /\ i < j /\ log[i].t = "claim" /\ log[j].t = "mark"
-        /\ \E m \in marks : m[2] = log[j].id
+        /\ \E m \in marks : /\ m[2] = log[j].id
+                            /\ m = Newest(marks) \/ Fault = "MarkIsThere"
     /\ kept' = TRUE
     /\ UNCHANGED <<log, next, puts, marks, deltas, chain, waiting, acked, gone, look, proof,
                    alarm, claimed, deleted, unclaimed, restores>>
@@ -132,7 +140,8 @@ Purge ==
 Judge(mark, known, count) ==
     LET good == CASE Fault = "CompareNumbers" -> mark # None /\ mark[1] <= count
                   [] Fault = "LookAtNext" -> ~\E m \in marks : m[1] = count + 1
-                  [] OTHER -> mark \in known
+                  [] Fault = "AnyKnownMark" -> mark \in known
+                  [] OTHER -> mark \in known /\ mark[1] > first
         older == mark[1] > count \/ \E k \in known : k[1] = mark[1] /\ k # mark
     IN /\ proof' = good
        /\ alarm' = (alarm \/ (IF Fault = "DoubtIsAlarm" THEN ~good /\ mark # None ELSE older))
@@ -177,19 +186,25 @@ Clean ==
     /\ UNCHANGED <<log, next, puts, marks, deltas, chain, waiting, acked, gone, look, proof,
                    alarm, claimed, kept, deleted, restores>>
 
-\* All sessions end, and with them what was proven or read in them.
+\* All sessions end, and with them what was proven or read in them. A copy
+\* that knows an insert is started within a day after one that does not know
+\* it. Later a sweep can have deleted the objects, as RECOVERY.md says.
 Restore ==
     /\ restores < MaxRestores
-    /\ \E n \in 1..(Len(log) - 1) : log' = SubSeq(log, 1, n)
+    /\ \E l \in saved \cup {log} : \E n \in 1..Len(l) :
+        /\ l # log \/ n < Len(l)
+        /\ ~(cut /\ insert \in Ids(SubSeq(l, 1, n)))
+        /\ log' = SubSeq(l, 1, n)
+    /\ saved' = saved \cup {log} /\ first' = Count(log')
     /\ restores' = restores + 1 /\ same' = FALSE
-    /\ look' = IF Fault = "ListOutlivesSession" THEN look ELSE NoLook
+    /\ look' = NoLook
     /\ proof' = (proof /\ Fault = "ProofOutlivesSession")
     /\ waiting' = IF Fault = "AnswerInNextSession" THEN waiting ELSE 0
     /\ UNCHANGED <<next, puts, marks, deltas, chain, acked, gone, alarm, claimed, kept,
                    deleted, unclaimed, insert, cut>>
 
 Others == <<puts, marks, deltas, chain, waiting, acked, gone, look, proof, alarm,
-            claimed, kept, deleted, unclaimed, restores>>
+            claimed, kept, deleted, unclaimed, restores, saved, first>>
 
 SendInsert ==
     /\ Fact = "insert" /\ insert = 0
@@ -215,7 +230,7 @@ Sweep ==
 Next ==
     \/ /\ \/ Join \/ SendDelta \/ LandDelta \/ Acknowledge \/ Claim \/ Announce \/ LandMark
           \/ Confirm \/ Purge \/ LookOnce \/ LookAgain \/ Drop \/ Clean
-       /\ UNCHANGED OfInsert
+       /\ UNCHANGED Rest
     \/ Restore \/ SendInsert \/ Discard \/ Sweep
 
 \* The table goes only after every replica that was confirmed to a user.
