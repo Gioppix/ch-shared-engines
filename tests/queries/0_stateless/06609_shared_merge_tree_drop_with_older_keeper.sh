@@ -46,6 +46,12 @@ function find_objects()
     url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
 }
 
+# How far the object storage has the log, before the last write. A copy of Keeper has the position and the log from the same moment.
+function remember_position()
+{
+    older_recovery=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/$1' AND name = 'recovery'")
+}
+
 # Keeper loses the last entry of the log and the nodes in `$2`, and the table `$1` finds that out in its next session. It has read its parts before, so its size is known.
 function make_older()
 {
@@ -55,7 +61,7 @@ function make_older()
     sql "SELECT extract(value, 'type: ([a-z ]*)') FROM system.zookeeper WHERE path = '$path/$name/log' AND name = '$entry'"
     wait_for "SELECT count() > 0 FROM s3('${url}recovery/$incarnation/delta-*', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') WHERE x LIKE '%$id%'"
     sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
-    $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/$name/log/$entry'${nodes}"
+    $CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/$name/log/$entry'${nodes}; set '$path/$name/recovery' '$older_recovery'"
     sql "SYSTEM RECONNECT ZOOKEEPER"
     sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
     wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '${name}_1'"
@@ -72,6 +78,7 @@ echo "-- a second replica has joined, and Keeper does not know it"
 create joined_1 joined
 sql "INSERT INTO joined_1 SELECT number FROM numbers(4)"
 find_objects joined
+remember_position joined
 create joined_2 joined
 epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/joined/members' AND name = 'joined_2'")
 [[ $epoch =~ ^[0-9a-f]{32}$ ]] || exit 1
@@ -88,6 +95,7 @@ echo "-- Keeper does not know the last insert"
 create insert_1 insert
 sql "INSERT INTO insert_1 VALUES (1)"
 find_objects insert
+remember_position insert
 sql "INSERT INTO insert_1 VALUES (2)"
 make_older insert
 sql "DROP TABLE insert_1 SYNC"
