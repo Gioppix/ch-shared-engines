@@ -56,7 +56,7 @@ public:
     void add(const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage);
     /// The same for each table with recovery, as soon as it is in use.
     void addSignOfLife(const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage);
-    /// Each deletion needs them, whether they are in use there or not. The endpoint does not matter.
+    /// Each deletion needs them, whether they are in use there or not.
     std::shared_ptr<SharedMergeTreeMarks> getMarks(Location location);
     /// After a table was dropped.
     void wakeup();

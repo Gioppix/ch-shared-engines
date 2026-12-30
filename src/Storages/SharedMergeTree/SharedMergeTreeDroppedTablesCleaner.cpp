@@ -246,7 +246,14 @@ private:
     /// table, or that it was recovered.
     void checkMarks(const String & root_id, bool has_recovery)
     {
-        const auto comparison = marks->compareSometimes(current_keeper, getObjects(fmt::format("recovery_cross/{}/", root_id)));
+        const auto objects = getObjects(fmt::format("recovery_cross/{}/", root_id));
+        auto comparison = marks->compareSometimes(current_keeper, objects);
+        /// A version without marks can have dropped the table, and no other table with recovery is in use here since then. So nobody else begins.
+        if (comparison.age == SharedMergeTreeMarks::Age::NoMarks && has_recovery)
+        {
+            marks->write(current_keeper, objects);
+            comparison = marks->compare(current_keeper, objects);
+        }
         waits_for_mark |= comparison.age == SharedMergeTreeMarks::Age::Unknown;
         if (const auto obstacle = SharedMergeTreeMarks::findObstacle(comparison, has_recovery))
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{}", *obstacle);
@@ -707,7 +714,7 @@ std::shared_ptr<SharedMergeTreeSignOfLife> SharedMergeTreeDroppedTablesCleaner::
 
 std::shared_ptr<SharedMergeTreeMarks> SharedMergeTreeDroppedTablesCleaner::getMarksLocked(Location location)
 {
-    location.endpoint.clear();
+    /// With the endpoint: two services can have the same names, and what one of them answers says nothing about the other.
     /// With or without a slash, it is the same place.
     location.prefix = (std::filesystem::path(location.prefix) / "").string();
     if (const auto found = marks.find(location); found != marks.end())
