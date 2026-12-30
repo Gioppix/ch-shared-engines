@@ -449,6 +449,8 @@ These statements end with an error and change nothing.
 | `ATTACH PARTITION ... FROM` a `Shared*` table into a table of another engine | `INSERT ... SELECT`, or `BACKUP` and `RESTORE` |
 | `ATTACH PART ... FROM` a directory | Attach the part to a `MergeTree` table, and use `ATTACH PARTITION ... FROM` |
 | `RENAME` if the path of the table contains the macro `{database}` or `{table}` | A path with `{uuid}` |
-| `UNIQUE KEY`, streaming queries and `OPTIMIZE ... DRY RUN` | |
+| A disk of the type `encrypted` | The server-side encryption of the object storage |
+| `CREATE TEMPORARY TABLE` with this engine | Another engine, such as `Memory` or `MergeTree` |
+| `UNIQUE KEY`, `FORGET PARTITION`, `OPTIMIZE ... DRY RUN`, transactions, and streaming queries, also those of an incremental refreshable materialized view | |
 | The settings `leader_election`, `table_disk`, `table_readonly`, `allow_remote_fs_zero_copy_replication` and `index_granularity_bytes = 0`, and a change of `index_granularity` | |
 | Replicas of one table in databases of different kinds, one `Atomic` and one `Replicated`, and a database with the engine `Ordinary` | |
