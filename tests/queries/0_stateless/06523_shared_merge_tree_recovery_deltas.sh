@@ -15,6 +15,7 @@ trap '
         SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op;
         SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome;
         SYSTEM DISABLE FAILPOINT smt_session_pause;
+        SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime;
     "
     ' EXIT
 
@@ -238,14 +239,22 @@ for _ in {1..20}; do
     [[ $(count_data_objects u) == "$before" ]] || { echo "objects were deleted"; break; }
     sleep 0.1
 done
-# Now Keeper is right, and the objects are not needed.
+# Now Keeper is right, and the insert has failed. But the session that has sent it is over, so only a sweep deletes the objects.
 remove_object "$delta"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
+# It waits for the outcome of the insert.
+sql "DETACH TABLE u_1 SYNC"
+[[ $(count_data_objects u) == "$before" ]] || echo "objects were deleted"
+sql "ATTACH TABLE u_1"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
+sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
+sql "SYSTEM START CLEANUP u_1"
 for _ in {1..300}; do
     [[ $(count_data_objects u) -lt $before ]] && break
     sleep 0.1
 done
 [[ $(count_data_objects u) -lt $before ]] || echo "the objects are still there"
+sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
 sql "SELECT k FROM u_1"
 
 echo "-- somebody recovers the table in another Keeper: nothing is deleted any more"

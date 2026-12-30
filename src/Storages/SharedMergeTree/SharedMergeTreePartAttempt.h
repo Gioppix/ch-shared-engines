@@ -123,7 +123,12 @@ public:
     /// The log entry names this attempt, but adds no part: the merge has left no rows. So the objects are deleted after the commit.
     void setAddsNothing() { adds_nothing = true; }
     void setCommitted();
-    /// The part was never sent, or Keeper has definitely refused it. The uid is never used again.
+    /// The session that has sent a request is over, and another one has to say whether it was committed. If that one says no, this is final
+    /// for the table, but Keeper can have started with an older copy of its data in between. Then others can have read the entry before,
+    /// and a delta that names the part can still arrive in the object storage. So the objects stay, also if a later request is refused.
+    void setReplyLost() { is_reply_lost = true; }
+    /// The part was never sent, or Keeper has definitely refused it. The uid is never used again. Deletes the objects, except after
+    /// `setReplyLost`: then a sweep deletes them if no part has them.
     void discard() noexcept;
 
 private:
@@ -158,6 +163,8 @@ private:
     String small_files;
     State state = State::Writing;
     bool adds_nothing = false;
+    /// Of any request, not only of the last one.
+    bool is_reply_lost = false;
     /// The files of the part, relative to its directory, that are copies.
     UnorderedSetWithMemoryTracking<String> copied_files;
 };

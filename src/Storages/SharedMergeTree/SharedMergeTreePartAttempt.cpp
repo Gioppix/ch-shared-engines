@@ -760,7 +760,11 @@ void SharedMergeTreePartAttempt::discard() noexcept
         directories->remove(writing_directories, writer);
         joined->attempts->discard(writer->id.kind, writer->id.counter);
         on_discard();
-        deleteObjects();
+        /// No entry ever names a part without rows.
+        if (is_reply_lost && !adds_nothing)
+            LOG_INFO(log, "The reply to a commit of the part {} was lost together with the session, so its objects stay for a sweep", id_string);
+        else
+            deleteObjects();
     }
     catch (...)
     {

@@ -377,6 +377,9 @@ public:
                 if (sent)
                 {
                     /// Its session is over, or it did not answer.
+                    if (!sent->commit->wasSentIn(*joined->keeper))
+                        for (const auto & new_part : sent->new_parts)
+                            new_part.attempt->setReplyLost();
                     const auto sequence = sent->commit->resolve(*joined->keeper);
                     auto resolved = std::move(*sent);
                     sent.reset();

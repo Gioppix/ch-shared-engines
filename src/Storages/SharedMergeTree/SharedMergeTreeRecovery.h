@@ -56,6 +56,10 @@ public:
     void lookBeforeCommit();
     /// After the last read that decides which objects can go, and before they are deleted.
     void lookBeforeDeletion(const Joined & current);
+    /// After the list of the objects that belong to nobody, and before they are deleted. A delta can arrive after `check`, from a server that has
+    /// read the log before Keeper has started with an older copy of its data. It names parts that this Keeper does not know. But objects that
+    /// are at least one day old belong to a commit whose delta has arrived by now.
+    void compareBeforeSweep(const Joined & current);
 
     /// Returns when the object storage has this entry, so that a recovery does not undo it. The entry is committed, so nothing that this
     /// throws may make the caller do the same again. If the table cannot go on, this is `UNKNOWN_STATUS_OF_TRANSACTION`.
@@ -77,6 +81,21 @@ public:
     [[noreturn]] void throwReplaced();
 
 private:
+    /// A table that is the same in Keeper and in the object storage.
+    struct Compared
+    {
+        UInt64 generation = 0;
+        Int64 position = 0;
+        /// The newest state, and how many deltas follow it.
+        Int64 base_position = 0;
+        size_t deltas_after_base = 0;
+        /// When the end of the generation was read.
+        UInt64 look_ns = 0;
+    };
+
+    /// Sets neither `compared` nor a problem if the recovery is not on.
+    std::optional<Problem> compare(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, std::optional<Compared> & compared) const;
     void run();
     UInt64 getPeriodMs() const;
 
