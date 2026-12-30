@@ -59,6 +59,8 @@ public:
         time_t last_modified = 0;
     };
     VectorWithMemoryTracking<ListedObject> listWithTimes() const;
+    /// Only the names with this prefix, and only the ones after `start_after` if the object storage can begin there.
+    VectorWithMemoryTracking<ListedObject> listWithTimes(const String & name_prefix, const std::optional<String> & start_after) const;
 
     /// For objects that decide nothing any more. Throws if one of them can still be there. While the deletion of objects is switched off,
     /// nothing happens, and it returns false.

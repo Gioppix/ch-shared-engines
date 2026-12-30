@@ -346,8 +346,8 @@ public:
 
     /// Only the epoch in `owner` leaves. If the name has another one, the result is `NotOwner`.
     /// On `Retry` the caller must check cancellation and start again from the reads.
-    /// If the table has recovery, its last replica may only leave if `is_compared`: in this session, Keeper had everything that the object
-    /// storage has. Otherwise Keeper can have lost the other replicas, and the table would be dropped for them too.
+    /// The last replica may only leave if `is_compared`: in this session, Keeper had everything that the object storage has. Otherwise Keeper can
+    /// have lost the other replicas, and the table would be dropped for them too.
     DropResult dropReplica(
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
         const SharedMergeTree::LogEntry & close, DropAuthor author = DropAuthor::OwnEpoch,

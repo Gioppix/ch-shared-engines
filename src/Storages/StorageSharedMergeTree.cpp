@@ -40,6 +40,7 @@
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMarks.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRestore.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
@@ -252,12 +253,16 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             {
                 return recovery->check(keeper, table, marker_czxid);
             },
+            .prove_keeper = [this](const auto & keeper, const auto & table, const auto & check_cancelled)
+            {
+                return proveKeeper(keeper, table, check_cancelled);
+            },
             .wait_for_recovery = [this](const auto & check_cancelled)
             {
                 if (const auto position = updater->getPosition(); position > SharedMergeTreeRecovery::first_join_entry)
                     recovery->waitForEntry(position, check_cancelled);
             },
-            .finish_recovery = [this](auto & keeper, const auto & opened, const auto & check_cancelled)
+            .finish_recovery = [this](const auto & keeper, const auto & opened, const auto & check_cancelled)
             {
                 return recovery->finishDroppedTable(keeper, *opened.table, opened.marker_czxid, check_cancelled);
             },
@@ -635,6 +640,45 @@ void StorageSharedMergeTree::showSignOfLife() const
     SharedMergeTreeDroppedTablesCleaner::instance().addSignOfLife(getContext(), getLocation(), overlay_disk->getObjectStorage());
 }
 
+std::optional<String> StorageSharedMergeTree::findMarksObstacle(const SharedMergeTreeSession::Joined & current) const
+{
+    const auto marks = SharedMergeTreeDroppedTablesCleaner::instance().getMarks(getLocation());
+    const auto comparison = marks->compareSometimes(current.keeper, getRootObjects(current.table->getMarker().root_id));
+    return SharedMergeTreeMarks::findObstacle(comparison, current.table->hasRecovery());
+}
+
+void StorageSharedMergeTree::checkMarks(const SharedMergeTreeSession::Joined & current) const
+{
+    if (const auto obstacle = findMarksObstacle(current))
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "{}", *obstacle);
+}
+
+std::optional<time_t> StorageSharedMergeTree::getTimeOfNewestMark(const SharedMergeTreeSession::Joined & current) const
+{
+    const auto marks = SharedMergeTreeDroppedTablesCleaner::instance().getMarks(getLocation());
+    const auto comparison = marks->compare(current.keeper, getRootObjects(current.table->getMarker().root_id));
+    if (const auto obstacle = SharedMergeTreeMarks::findObstacle(comparison, current.table->hasRecovery()))
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "{}", *obstacle);
+    if (comparison.age == SharedMergeTreeMarks::Age::Current && !comparison.time)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The object storage does not say when an object was written, so nobody knows the age of others");
+    return comparison.time;
+}
+
+std::optional<SharedMergeTreeSession::RecoveryProblem> StorageSharedMergeTree::proveKeeper(
+    const zkutil::ZooKeeperPtr & keeper, const SharedMergeTreeKeeper & table, const std::function<void()> & check_cancelled) const
+{
+    const ThreadGroupSwitcher switcher(
+        SharedMergeTreeRecovery::makeStoppableGroup(getContext(), check_cancelled), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
+    const auto marks = SharedMergeTreeDroppedTablesCleaner::instance().getMarks(getLocation());
+    const auto comparison = marks->compareAtOnce(
+        keeper, getRootObjects(table.getMarker().root_id), /*has_to_begin=*/ table.hasRecovery(), check_cancelled);
+    const auto obstacle = SharedMergeTreeMarks::findObstacle(comparison, table.hasRecovery());
+    if (!obstacle)
+        return {};
+    const bool is_older = comparison.age == SharedMergeTreeMarks::Age::Older;
+    return SharedMergeTreeSession::RecoveryProblem{.reason = *obstacle, .is_keeper_behind = is_older, .ends_by_itself = !is_older};
+}
+
 void StorageSharedMergeTree::shutdown(bool is_drop)
 {
     std::lock_guard lock(shutdown_mutex);
@@ -783,6 +827,8 @@ void StorageSharedMergeTree::releaseLostTables()
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::releaseLostTables");
     const auto joined = session->getJoined();
+    if (const auto problem = proveKeeper(joined->keeper, *joined->table, getCheckCancelled()))
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Cannot release the lost tables. {}", problem->reason);
     const auto released = DB::releaseLostTables(
         *joined->keeper, *joined->table, joined->epoch.marker_czxid, [this](const auto & incarnation) { return getRecoveryObjects(incarnation); });
     LOG_INFO(log, "SYSTEM RELEASE LOST TABLE has released {} lost tables that this one has replaced", released);

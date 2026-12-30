@@ -1258,7 +1258,7 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     if (must_not_exist)
         ops.emplace_back(makeCheckRequest(*must_not_exist, -1, true));
     const bool last = owner && names.size() == 1;
-    if (last && table.has_recovery && !is_compared)
+    if (last && !is_compared)
         return {RemoveResult::Retry, /*dropping=*/ false, /*is_not_compared=*/ true};
     if (!last)
     {

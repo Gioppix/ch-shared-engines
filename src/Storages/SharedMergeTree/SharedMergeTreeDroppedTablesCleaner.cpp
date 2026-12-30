@@ -67,6 +67,8 @@ constexpr UInt64 max_period_ms = 3600 * 1000;
 /// Each look lists all shards.
 constexpr UInt64 min_wait_after_look_ms = 3600 * 1000;
 constexpr UInt64 renew_lease_ms = 60 * 1000;
+/// The next one is written in so much time, after a new session begins.
+constexpr UInt64 wait_for_mark_ms = 30 * 1000;
 /// Not more than one request can delete.
 constexpr size_t objects_in_one_step = 1000;
 
@@ -75,9 +77,12 @@ constexpr size_t objects_in_one_step = 1000;
 class SharedMergeTreeDroppedTablesCleaner::Worker
 {
 public:
-    Worker(const ContextPtr & context_, const Location & location_, const ObjectStoragePtr & object_storage_)
+    Worker(
+        const ContextPtr & context_, const Location & location_, const ObjectStoragePtr & object_storage_,
+        std::shared_ptr<SharedMergeTreeMarks> marks_)
         : context(context_->getGlobalContext())
         , location(location_)
+        , marks(std::move(marks_))
         , storage_with_caches(object_storage_)
         , object_storage(object_storage_)
         , prefix((std::filesystem::path(location.prefix) / "").string())
@@ -187,9 +192,11 @@ private:
         auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeDroppedTablesCleaner::run");
         if (stopped)
             return;
+        waits_for_mark = false;
         try
         {
-            const auto keeper = context->getDefaultOrAuxiliaryZooKeeper(location.zookeeper_name);
+            current_keeper = context->getDefaultOrAuxiliaryZooKeeper(location.zookeeper_name);
+            const auto keeper = current_keeper;
             const auto incarnations = SharedMergeTreeDroppedTable::list(*keeper, location.root);
             auto is_gone = [&](const auto & entry) { return std::ranges::find(incarnations, entry.first) == incarnations.end(); };
             std::erase_if(waiting, is_gone);
@@ -230,7 +237,19 @@ private:
         {
             tryLogCurrentException(log, "Cannot read the list of dropped tables, will try again");
         }
-        task->scheduleAfter(getTimes().period_ms);
+        current_keeper.reset();
+        const UInt64 period_ms = getTimes().period_ms;
+        task->scheduleAfter(waits_for_mark ? std::min(period_ms, wait_for_mark_ms) : period_ms);
+    }
+
+    /// Throws if nothing proves that Keeper has everything that it had confirmed before. An older copy can lack references to the objects of the
+    /// table, or that it was recovered.
+    void checkMarks(const String & root_id, bool has_recovery)
+    {
+        const auto comparison = marks->compareSometimes(current_keeper, getObjects(fmt::format("recovery_cross/{}/", root_id)));
+        waits_for_mark |= comparison.age == SharedMergeTreeMarks::Age::Unknown;
+        if (const auto obstacle = SharedMergeTreeMarks::findObstacle(comparison, has_recovery))
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{}", *obstacle);
     }
 
     void process(zkutil::ZooKeeper & keeper, const String & incarnation)
@@ -275,7 +294,7 @@ private:
             /// The next round looks again.
             if (age_ms < std::min(max_wait_for_records_ms, lifetime_ms))
                 return;
-            finishDrop(keeper, table);
+            finishDrop(keeper, table, root_id);
         }
         if (age_ms < lifetime_ms)
         {
@@ -285,6 +304,7 @@ private:
 
         /// Also if there is nothing to delete, so that `last_error` has the reason why the table stays.
         auto recovery = checkRecovery(registry, root_id);
+        checkMarks(root_id, recovery.has_recovery);
         if (recovery.has_recovery && !recovery.right.is_deleted && !recovery.right.successor && !recovery.right.is_lost_attempt)
         {
             /// From here on nobody can bring the table back.
@@ -314,7 +334,7 @@ private:
     }
 
     /// The server that has dropped the table does this itself, unless it has stopped in the middle.
-    void finishDrop(zkutil::ZooKeeper & keeper, const SharedMergeTreeDroppedTable & table) const
+    void finishDrop(zkutil::ZooKeeper & keeper, const SharedMergeTreeDroppedTable & table, const String & root_id)
     {
         const auto & registry = table.getRegistry();
         const auto check_cancelled = [this] { checkStopped(); };
@@ -325,6 +345,8 @@ private:
         if (opened.state != SharedMergeTreeKeeper::OpenState::Dropping || opened.table->getMarker().incarnation != registry.incarnation)
             return;
         LOG_INFO(log, "Finishing the drop of the table {} at {}", registry.incarnation, registry.table_path);
+        /// It writes that the table was dropped, and removes its references to objects of others.
+        checkMarks(root_id, opened.table->hasRecovery());
         if (opened.table->hasRecovery())
         {
             /// The records have to be in the object storage before they go from Keeper. `end` is written after them, and decides whose they are.
@@ -332,7 +354,8 @@ private:
             {
                 checkTableObject(registry);
                 const auto reason = SharedMergeTreeRecovery::writeEndOfDroppedTable(
-                    keeper, *opened.table, opened.marker_czxid, getRecoveryObjects(registry.incarnation), check_cancelled);
+                    keeper, *opened.table, opened.marker_czxid, getRecoveryObjects(registry.incarnation),
+                    /*find_obstacle=*/ [] { return std::optional<String>(); }, check_cancelled);
                 if (!checkEnd(registry))
                     throw Exception(ErrorCodes::CORRUPTED_DATA, "The dropped table {} {}, so its records stay",
                         registry.incarnation, reason.value_or("has no end any more"));
@@ -441,6 +464,8 @@ private:
                 held = HeldLease{*renewed};
             }
 
+            /// Before the reads below, because the proof is about the whole session.
+            checkMarks(root_id, recovery.has_recovery);
             SharedMergeTreeDroppedTable::UIDs uids;
             for (const auto & [uid, _] : batch)
                 uids.insert(uid);
@@ -616,6 +641,7 @@ private:
 
     const ContextPtr context;
     const Location location;
+    const std::shared_ptr<SharedMergeTreeMarks> marks;
     /// To delete, so that the entries of the caches go, too.
     const ObjectStoragePtr storage_with_caches;
     /// To list.
@@ -628,6 +654,9 @@ private:
 
     /// The tables with which there is nothing to do for now. Only for the task.
     MapWithMemoryTracking<String, Waiting> waiting;
+    /// Only during a round of the task.
+    std::shared_ptr<zkutil::ZooKeeper> current_keeper;
+    bool waits_for_mark = false;
 
     mutable std::mutex mutex;
     MapWithMemoryTracking<String, String> errors;
@@ -648,18 +677,47 @@ void SharedMergeTreeDroppedTablesCleaner::add(
     const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage)
 {
     std::lock_guard lock(mutex);
-    if (!is_shut_down && !workers.contains(location))
-        workers.emplace(location, std::make_shared<Worker>(context, location, object_storage));
+    if (is_shut_down)
+        return;
+    if (!workers.contains(location))
+        workers.emplace(location, std::make_shared<Worker>(context, location, object_storage, getMarksLocked(location)));
+    getSignOfLifeLocked(context, location, object_storage);
 }
 
 void SharedMergeTreeDroppedTablesCleaner::addSignOfLife(
     const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage)
 {
     std::lock_guard lock(mutex);
-    if (!is_shut_down && !signs_of_life.contains(location))
-        signs_of_life.emplace(location, std::make_shared<SharedMergeTreeSignOfLife>(
+    if (!is_shut_down)
+        getSignOfLifeLocked(context, location, object_storage)->begin();
+}
+
+std::shared_ptr<SharedMergeTreeSignOfLife> SharedMergeTreeDroppedTablesCleaner::getSignOfLifeLocked(
+    const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage)
+{
+    auto & sign = signs_of_life[location];
+    if (!sign)
+        sign = std::make_shared<SharedMergeTreeSignOfLife>(
             context, location.zookeeper_name, location.root, location.endpoint + "\n" + location.bucket + "\n" + location.prefix,
-            location.bucket, object_storage, (std::filesystem::path(location.prefix) / "").string()));
+            getMarksLocked(location), object_storage, (std::filesystem::path(location.prefix) / "").string());
+    return sign;
+}
+
+std::shared_ptr<SharedMergeTreeMarks> SharedMergeTreeDroppedTablesCleaner::getMarksLocked(Location location)
+{
+    location.endpoint.clear();
+    /// With or without a slash, it is the same place.
+    location.prefix = (std::filesystem::path(location.prefix) / "").string();
+    auto & result = marks[location];
+    if (!result)
+        result = std::make_shared<SharedMergeTreeMarks>(location.root, location.bucket, location.prefix);
+    return result;
+}
+
+std::shared_ptr<SharedMergeTreeMarks> SharedMergeTreeDroppedTablesCleaner::getMarks(Location location)
+{
+    std::lock_guard lock(mutex);
+    return getMarksLocked(std::move(location));
 }
 
 void SharedMergeTreeDroppedTablesCleaner::wakeup()
