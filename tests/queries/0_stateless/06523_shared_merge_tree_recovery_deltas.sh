@@ -275,7 +275,9 @@ done
 
 echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
 close_generation t
-expect UNKNOWN_STATUS_OF_TRANSACTION "was recovered in another Keeper" "ALTER TABLE t_1 DROP PARTITION 5"
+# Usually it has committed before it finds that out. But the session of the table can have looked a moment earlier, and then nothing is committed.
+output=$(sql "ALTER TABLE t_1 DROP PARTITION 5")
+grep -F "was recovered in another Keeper" <<< "$output" | grep -qE "\((UNKNOWN_STATUS_OF_TRANSACTION|TABLE_IS_READ_ONLY)\)" || echo "unexpected: $output"
 sql "SELECT value FROM system.zookeeper WHERE path = '$root/t' AND name = 'replaced'"
 wait_for "SELECT countIf(is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%') = 2
     FROM system.replicas WHERE database = currentDatabase() AND table LIKE 't\_%'"
@@ -285,7 +287,7 @@ echo "-- also after a restart, and the rows can still be read"
 sql "DETACH TABLE t_1; ATTACH TABLE t_1"
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%' FROM system.replicas WHERE database = currentDatabase() AND table = 't_1'"
 for replica in 1 2; do
-    sql "SELECT groupArray(k) FROM (SELECT k FROM t_$replica ORDER BY k)"
+    sql "SELECT groupArray(k) FROM (SELECT k FROM t_$replica WHERE k != 5 ORDER BY k)"
 done
 expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "INSERT INTO t_1 VALUES (13)"
 

@@ -145,8 +145,18 @@ public:
     /// beginning, so nothing can be committed under it. Empty if the reservation has gone.
     std::optional<String> registerRecoveryEpoch(zkutil::ZooKeeper & keeper, const Reservation & reservation, Int64 created) const;
 
-    /// Which of these tables were dropped under this root and are not cleaned up yet. Their objects can be deleted at any moment.
+    /// Which of these tables were dropped or released under this root and are not cleaned up yet. An object of theirs can be deleted at any
+    /// moment, unless somebody has a reference to it.
     Strings findDroppedTables(zkutil::ZooKeeper & keeper, const Strings & incarnations) const;
+
+    struct HeldReference
+    {
+        String path;
+        Int64 czxid = 0;
+    };
+    /// For each of these uids that the table `holder` has a reference to, one of them. As long as it exists, the objects of the uid do, too.
+    MapWithMemoryTracking<String, HeldReference> findReferences(
+        zkutil::ZooKeeper & keeper, const Strings & owners, const String & holder) const;
 
     enum class BuildResult
     {
@@ -316,6 +326,8 @@ public:
         Retry,
         Left,
         Dropping,
+        /// This is the last replica that Keeper knows, and nobody has compared Keeper with the object storage yet. Nothing has changed.
+        NotCompared,
     };
 
     enum class DropAuthor
@@ -333,10 +345,13 @@ public:
 
     /// Only the epoch in `owner` leaves. If the name has another one, the result is `NotOwner`.
     /// On `Retry` the caller must check cancellation and start again from the reads.
+    /// If the table has recovery, its last replica may only leave if `is_compared`: in this session, Keeper had everything that the object
+    /// storage has. Otherwise Keeper can have lost the other replicas, and the table would be dropped for them too.
     DropResult dropReplica(
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
         const SharedMergeTree::LogEntry & close, DropAuthor author = DropAuthor::OwnEpoch,
-        std::optional<Observation> observation = {}, const std::optional<String> & local_data_directory = {}) const;
+        std::optional<Observation> observation = {}, const std::optional<String> & local_data_directory = {},
+        bool is_compared = false) const;
 
     /// Complete a drop already committed by the last replica. A cancellation
     /// can interrupt any batch. The next caller starts from the remaining nodes.
@@ -1186,10 +1201,11 @@ private:
     };
 
     static void sendCreation(zkutil::ZooKeeper & keeper, const Coordination::Requests & ops, Creation & creation);
-    /// The marker is the node that proves that nobody adds anything below `table_path` any more.
+    /// The marker is the node that proves that nobody adds anything below `table_path` any more. Releases all references of the records, or
+    /// only those to the objects of one table.
     static void removeTree(
         zkutil::ZooKeeper & keeper, const String & table_path, const String & root, const String & incarnation, const String & marker_name,
-        Int64 marker_czxid, Int32 format_version, const std::function<void()> & check_cancelled);
+        Int64 marker_czxid, Int32 format_version, const std::optional<String> & only_references_to, const std::function<void()> & check_cancelled);
 
     static OpenResult tryOpenOnce(
         zkutil::ZooKeeper & keeper, const String & table_path, const String & configured_root, const String & replica);
@@ -1208,13 +1224,16 @@ private:
     {
         RemoveResult status;
         bool dropping = false;
+        /// See `DropResult::NotCompared`.
+        bool is_not_compared = false;
     };
 
     LeaveResult leave(
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author,
         DropAuthor drop_author = DropAuthor::FreshEpoch, std::optional<Observation> observation = {},
-        const std::optional<String> & local_data_directory = {}, const std::optional<String> & must_not_exist = {}) const;
+        const std::optional<String> & local_data_directory = {}, const std::optional<String> & must_not_exist = {},
+        bool is_compared = false) const;
 
     std::unique_ptr<Commit> allocateNewParts(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,

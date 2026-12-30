@@ -480,9 +480,9 @@ void SharedMergeTreeSession::createOrJoin(
                 LOG_INFO(log, "Finishing the drop of the table {} at {} first", opened.table->getMarker().incarnation, identity.table_path);
                 try
                 {
-                    if (!callbacks.finish_recovery(*keeper, opened, check_cancelled))
+                    if (const auto reason = callbacks.finish_recovery(*keeper, opened, check_cancelled))
                         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                            "The previous table {} was recovered in another place, so its nodes stay here", opened.table->getMarker().incarnation);
+                            "The previous table {} {}, so its nodes stay here", opened.table->getMarker().incarnation, *reason);
                     opened.table->finishDrop(*keeper, check_cancelled);
                 }
                 catch (Exception & e)
@@ -569,7 +569,18 @@ void SharedMergeTreeSession::createOrJoin(
         {
             const auto pause_ms = join(keeper, std::move(opened), mode, observation);
             if (!pause_ms)
+            {
+                /// If Keeper starts with a copy from before this join, only the object storage can show that. So the statement does not succeed
+                /// before it can, and before Keeper has answered once more in the session of the join. In another session, the table is
+                /// compared again.
+                callbacks.wait_for_recovery([&]
+                {
+                    check_cancelled();
+                    if (keeper->expired())
+                        throw Coordination::Exception(Error::ZSESSIONEXPIRED);
+                });
                 return;
+            }
             sleepForMilliseconds(std::min<UInt64>(1000, *pause_ms));
         }
         catch (const Coordination::Exception & e)
@@ -1895,6 +1906,8 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
 
     auto keeper = getKeeper();
     size_t retries = 0;
+    /// The comparison counts for this session, because a Keeper that starts with other data does not know it any more.
+    bool is_compared = false;
     while (true)
     {
         check_cancelled();
@@ -1906,7 +1919,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             {
                 throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");
             });
-            if (!callbacks.finish_recovery(*keeper, opened, check_cancelled))
+            if (callbacks.finish_recovery(*keeper, opened, check_cancelled))
                 return;
             LOG_INFO(log, "Removing the nodes of the dropped table {} at {}", opened.table->getMarker().incarnation, identity.table_path);
             opened.table->finishDrop(*keeper, check_cancelled);
@@ -1931,12 +1944,13 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         {
             case Owner::This:
                 result = opened.table->dropReplica(
-                    *keeper, identity.replica, owner, closeEntry(epoch, next_fence.fetch_add(1), epoch), DropAuthor::OwnEpoch);
+                    *keeper, identity.replica, owner, closeEntry(epoch, next_fence.fetch_add(1), epoch), DropAuthor::OwnEpoch,
+                    {}, {}, is_compared);
                 break;
             case Owner::Nobody:
                 result = opened.table->dropReplica(
                     *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(*keeper), 0, epoch), DropAuthor::FreshEpoch,
-                    ownership.observation, identity.data_directory);
+                    ownership.observation, identity.data_directory, is_compared);
                 break;
             case Owner::Other:
                 LOG_INFO(log, "Another process with the same UUIDs has the name {} at {}, with the epoch {}, so nothing in Keeper is changed",
@@ -1965,6 +1979,25 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             case DropResult::Retry:
                 pauseBeforeRetry(retries++, log, fmt::format("the replica {} of the table at {}", identity.replica, identity.table_path));
                 continue;
+            case DropResult::NotCompared:
+            {
+                /// With another disk, the comparison would say nothing about Keeper.
+                callbacks.check_object_storage(*opened.table);
+                const auto problem = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid);
+                if (!problem)
+                {
+                    is_compared = true;
+                    continue;
+                }
+                if (!problem->is_replaced && !problem->is_keeper_behind)
+                    throw Exception(problem->ends_by_itself ? ErrorCodes::TABLE_IS_READ_ONLY : ErrorCodes::CORRUPTED_DATA,
+                        "Replica {} is the last one of the table at {} that Keeper knows, and it is not known whether there are others. {}",
+                        identity.replica, identity.table_path, problem->reason);
+                LOG_WARNING(log, "Replica {} is the last one of the table {} at {} that this Keeper knows, but others can have the table. So only "
+                    "the local table is removed, and its nodes in Keeper and all of its objects stay. {}",
+                    identity.replica, opened.table->getMarker().incarnation, identity.table_path, problem->reason);
+                return;
+            }
             case DropResult::Left:
                 LOG_INFO(log, "Replica {} has left the table at {}", identity.replica, identity.table_path);
                 return;

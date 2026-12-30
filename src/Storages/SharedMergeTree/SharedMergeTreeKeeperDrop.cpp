@@ -75,14 +75,15 @@ bool canHaveReferences(std::string_view directory)
     return directory == "parts" || directory == "detached" || directory == "retired" || directory == "log";
 }
 
-/// Also returns whose objects the parts in this record use.
-VectorWithMemoryTracking<UsedOwner> checkRecord(std::string_view path, std::string_view data)
+/// Also returns whose objects the parts in this record use, or only those of one table.
+VectorWithMemoryTracking<UsedOwner> checkRecord(std::string_view path, std::string_view data, const std::optional<String> & only_of)
 {
     VectorWithMemoryTracking<UsedOwner> result;
     auto add_owners = [&](const RemovedPart & part)
     {
         for (const auto & dep : part.deps)
-            result.push_back({dep.uid, part.uid});
+            if (!only_of || dep.incarnation == *only_of)
+                result.push_back({dep.uid, part.uid});
     };
 
     const auto slash = path.find('/');
@@ -167,12 +168,13 @@ void SharedMergeTreeKeeper::finishDrop(zkutil::ZooKeeper & keeper, const std::fu
     }
     removeTree(
         keeper, tablePath(), marker.root, marker.incarnation, "dropping-" + marker.incarnation, table.marker_czxid, table.format_version,
-        check_cancelled);
+        /// A table that can come back needs the objects of others until then. Whoever cleans those releases these references.
+        table.has_recovery ? std::make_optional(marker.incarnation) : std::nullopt, check_cancelled);
 }
 
 void SharedMergeTreeKeeper::removeTree(
     zkutil::ZooKeeper & keeper, const String & table_path, const String & root, const String & incarnation, const String & marker_name,
-    Int64 marker_czxid, Int32 format_version, const std::function<void()> & check_cancelled)
+    Int64 marker_czxid, Int32 format_version, const std::optional<String> & only_references_to, const std::function<void()> & check_cancelled)
 {
     const auto marker_path = zkutil::joinZooKeeperPath(table_path, marker_name);
     const auto format = table_path + "/format";
@@ -221,7 +223,7 @@ void SharedMergeTreeKeeper::removeTree(
                 {
                     try
                     {
-                        const auto owners = checkRecord(path, record.data);
+                        const auto owners = checkRecord(path, record.data, only_references_to);
                         used.insert(owners.begin(), owners.end());
                     }
                     catch (Exception & e)

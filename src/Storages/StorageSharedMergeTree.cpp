@@ -45,6 +45,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/getAttachQuery.h>
 #include <Storages/SharedMergeTree/getTTLHashes.h>
+#include <Storages/SharedMergeTree/releaseLostTables.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTablesCleaner.h>
@@ -244,11 +245,19 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         SharedMergeTreeSession::Callbacks
         {
             .check_table = [this](const auto & table, auto check) { checkTable(table, check); },
+            .check_object_storage = [this](const auto & table) { checkObjectStorage(table); },
             .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
             .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
             .check_recovery = [this](auto & keeper, const auto & table, Int64 marker_czxid)
             {
                 return recovery->check(keeper, table, marker_czxid);
+            },
+            .wait_for_recovery = [this](const auto & check_cancelled)
+            {
+                /// The entry 0 is the creation and the entry 1 the first join. Then the table has neither rows nor another replica yet, and
+                /// nothing is lost with them.
+                if (const auto position = updater->getPosition(); position > 1)
+                    recovery->waitForEntry(position, check_cancelled);
             },
             .finish_recovery = [this](auto & keeper, const auto & opened, const auto & check_cancelled)
             {
@@ -761,12 +770,25 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
         result = session->restore(check_cancelled);
     }
 
+    /// Like `CREATE`, see `SharedMergeTreeSession::createOrJoin`.
+    recovery->waitForEntry(updater->getPosition(), check_cancelled);
+
     /// After a restart, nothing but the definition tells whether this is the table that the replica had before. The operator can see it here.
     if (const auto & table = result.table)
         LOG_INFO(log, "SYSTEM RESTORE REPLICA has joined the table {} at {}, created at {}, with {} parts and {} rows",
             table->incarnation, zookeeper_info.path, DateLUT::serverTimezoneInstance().timeToString(table->created_ms / 1000),
             /// Also the ones that are not opened yet, which is all of them now.
             updater->getSnapshot().parts.size(), updater->getTotals().rows);
+}
+
+void StorageSharedMergeTree::releaseLostTables()
+{
+    auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::releaseLostTables");
+    const auto joined = session->getJoined();
+    const auto released = DB::releaseLostTables(
+        *joined->keeper, *joined->table, joined->epoch.marker_czxid, [this](const auto & incarnation) { return getRecoveryObjects(incarnation); });
+    LOG_INFO(log, "SYSTEM RELEASE LOST TABLE has released {} lost tables that this one has replaced", released);
+    SharedMergeTreeDroppedTablesCleaner::instance().wakeup();
 }
 
 void StorageSharedMergeTree::checkTableCanBeRenamed(const StorageID & new_name) const

@@ -30,7 +30,7 @@ function wait_for()
     echo "timeout: $1"
 }
 
-# With such a long period, no delta is written by itself.
+# With such a long period, no delta is written by itself. Only the `CREATE` of a second replica writes one.
 function create()
 {
     sql "CREATE TABLE $1_$2 (k UInt64) ENGINE = SharedMergeTree('$root/$1', '$2') ORDER BY k
@@ -54,6 +54,11 @@ function get_incarnation()
 function read_object()
 {
     sql "SELECT * FROM s3('$prefix/$1', 'clickhouse', 'clickhouse', 'LineAsString', 'x String')"
+}
+
+function delete_object()
+{
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$prefix/$1"
 }
 
 function count_objects()
@@ -81,6 +86,11 @@ sql "SELECT count() FROM system.zookeeper WHERE path = '$root' AND name = 'a'"
 echo "-- a drop that was interrupted is finished by the next CREATE, which writes the end first"
 create b 1
 incarnation=$(get_incarnation b)
+function get_node()
+{
+    sql "SELECT value FROM system.zookeeper WHERE path = '$root/b${2:-}' AND name = '$1'"
+}
+older=$(get_node recovery)
 sql "DETACH TABLE b_1; ATTACH TABLE b_1"
 sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_end"
 sql "DROP TABLE b_1 SYNC" &
@@ -92,6 +102,27 @@ sql "CREATE TABLE b_3 (k UInt64) ENGINE = SharedMergeTree('$root/b', '3') ORDER 
     grep -oE "while finishing the drop of the previous table|has its data in the bucket|\([A-Z_]{4,}\)" | sort -u
 echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
+# Keeper can have started with an older copy of its data. Others can have the table then, so there is no end.
+function refuse_older()
+{
+    echo "$1"
+    create b 2 | grep -oE "is newer in the object storage than in Keeper|\([A-Z_]{4,}\)" | sort -u
+}
+recovery=$(get_node recovery)
+last=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$root/b/log'")
+entry=$(get_node "$last" /log)
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$root/b/recovery' '$older'; rm '$root/b/log/$last'"
+refuse_older "the last entry is missing"
+$CLICKHOUSE_KEEPER_CLIENT -q "create '$root/b/log/$last' '$entry'; set '$root/b/recovery' '$(sed -E 's/id: [0-9a-f]{32}/id: 00000000000000000000000000000000/' <<< "$older")'"
+refuse_older "another entry at the position"
+$CLICKHOUSE_KEEPER_CLIENT -q "set '$root/b/recovery' '$recovery'"
+delta=$(sql "SELECT _file FROM s3('$prefix/recovery/$incarnation/delta-*', 'clickhouse', 'clickhouse', 'One')")
+position=$(sql "SELECT extract(value, 'position: ([0-9]+)') FROM system.zookeeper WHERE path = '$root/b' AND name = 'recovery'")
+newer="recovery/$incarnation/${delta%-*}-$(printf '%020d' "$position")"
+sql "INSERT INTO FUNCTION s3('$prefix/$newer', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
+    SELECT x FROM s3('$prefix/recovery/$incarnation/$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')"
+refuse_older "a delta after the last entry"
+delete_object "$newer"
 sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end"
 create b 2
 wait
@@ -103,12 +134,24 @@ echo "-- the object that identifies the table is missing: the drop ends with the
 create d 1
 incarnation=$(get_incarnation d)
 content=$(sql "SELECT base64Encode(x) FROM s3('$prefix/recovery/$incarnation/table', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')")
-curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$prefix/recovery/$incarnation/table"
+delete_object "recovery/$incarnation/table"
 sql "DROP TABLE d_1 SYNC" | grep -oE "/table of the table at|\([A-Z_]{4,}\)" | sort -u
 echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/table', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT base64Decode('$content')"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$root' AND name = 'd'"
 echo "$(count_objects "recovery/$incarnation/end*")"
+
+echo "-- the same if the state of the table cannot be read, because then nobody knows whether Keeper has everything"
+create e 1
+incarnation=$(get_incarnation e)
+start=$(sql "SELECT _file FROM s3('$prefix/recovery/$incarnation/start-*', 'clickhouse', 'clickhouse', 'One')")
+content=$(sql "SELECT base64Encode(x) FROM s3('$prefix/recovery/$incarnation/$start', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')")
+delete_object "recovery/$incarnation/$start"
+sql "DROP TABLE e_1 SYNC" | grep -oE "it is not known whether there are others|\([A-Z_]{4,}\)" | sort -u
+sql "SELECT count() FROM system.zookeeper WHERE path = '$root/e' AND name LIKE 'dropping-%'"
+sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/$start', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT base64Decode('$content')"
+wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$root' AND name = 'e'"
+count_objects "recovery/$incarnation/end*"
 
 echo "-- the table was recovered in another place, so its nodes and objects stay"
 create c 1
@@ -117,10 +160,12 @@ sql "INSERT INTO FUNCTION s3('$prefix/recovery/$incarnation/end', 'clickhouse', 
     SELECT 'format version: 1\ndecision: successor\nroot id: $(printf 'a%.0s' {1..32})\nsuccessor: $(printf 'b%.0s' {1..32})\n'"
 sql "DROP TABLE c_1 SYNC"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root/c' AND (name LIKE 'dropping-%' OR name IN ('log', 'recovery'))"
+# The end was there first. Then the deltas can be deleted already, and nobody would delete another one.
+count_objects "recovery/$incarnation/delta-*"
 create c 2 | grep -oE "was recovered in another place, so its nodes stay here|\([A-Z_]{4,}\)" | sort -u
 sql "SELECT count() FROM system.tables WHERE database = currentDatabase()"
 # The audit does not know such a table yet.
-curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$prefix/recovery/$incarnation/end"
+delete_object "recovery/$incarnation/end"
 create c 2
 sql "DROP TABLE c_2 SYNC"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$root'"
