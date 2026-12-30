@@ -548,11 +548,16 @@ StorageInMemoryMetadata ReplicatedMergeTreeTableMetadata::Diff::getNewMetadata(c
 
         if (sorting_key_changed)
         {
-            auto order_by_ast = parse_key_expr(new_sorting_key);
+            /// It is empty if it is the same as the primary key, see the constructor. An `ALTER` never goes back to that. But a `SharedMergeTree`
+            /// table that is recovered without its last `ALTER` does.
+            const bool is_primary_key = new_sorting_key.empty();
+            auto order_by_ast = is_primary_key ? new_metadata.primary_key.definition_ast->clone() : parse_key_expr(new_sorting_key);
 
             new_metadata.sorting_key.recalculateWithNewAST(order_by_ast, new_metadata.columns, virtuals, context);
 
-            if (new_metadata.primary_key.definition_ast == nullptr)
+            if (is_primary_key)
+                new_metadata.primary_key.definition_ast = nullptr;
+            else if (new_metadata.primary_key.definition_ast == nullptr)
             {
                 /// Primary and sorting key become independent after this ALTER so we have to
                 /// save the old ORDER BY expression as the new primary key.

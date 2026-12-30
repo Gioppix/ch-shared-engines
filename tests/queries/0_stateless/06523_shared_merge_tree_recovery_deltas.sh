@@ -192,6 +192,7 @@ sql "ATTACH TABLE old_1"
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The object storage has the log entry $((position + 2)), but Keeper does not have it. The table has to be recovered%'
     FROM system.replicas WHERE database = currentDatabase() AND table = 'old_1'"
 expect TABLE_IS_READ_ONLY "has to be recovered" "INSERT INTO old_1 VALUES (4)"
+expect BAD_ARGUMENTS "start Keeper without data, then use SYSTEM RESTORE REPLICA" "SYSTEM RESTORE REPLICA old_1"
 # It has not even joined.
 [[ $(get_last_entry old) == $((position + 1)) ]] || echo "the log has changed"
 remove_object "$delta"

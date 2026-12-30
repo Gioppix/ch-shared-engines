@@ -710,8 +710,11 @@ void StorageSharedMergeTree::applySchema(const Schema & schema, bool is_new)
             return;
         }
 
-        /// It was checked by whoever has written it. A replica must not refuse it because of its own settings.
-        setPropertiesAndResetSerializationHints(change.metadata, *current, /*attach=*/ true);
+        /// It was checked by whoever has written it. A replica must not refuse it because of its own settings. Or because the sorting key has
+        /// got a column that is not new: a recovered table is back at the key before the `ALTER` that was lost.
+        auto previous = *current;
+        previous.sorting_key = change.metadata.sorting_key;
+        setPropertiesAndResetSerializationHints(change.metadata, previous, /*attach=*/ true);
         ++schema_generation;
         LOG_INFO(log, "Changed the metadata version from {} to {}", version, schema.version);
     }
