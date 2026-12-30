@@ -769,9 +769,12 @@ public:
     /// `check_stopped` throws.
     virtual void waitForDurability(UInt64 /*timeout_ms*/, const std::function<void()> & /*check_stopped*/) {}
 
-    /// For a query in the log of a `Replicated` database that one replica of each shard executes, if no replica of the shard has done it. The
-    /// definition in Keeper, from which a replica of the database recovers, cannot replace such a query.
-    virtual ReplicatedQueryState getReplicatedQueryState(const ReplicatedDatabaseEntry & /*query*/) const { return ReplicatedQueryState::NotTracked; }
+    /// For a query in the log of a `Replicated` database or in the queue of `ON CLUSTER` that one replica of each shard executes, if no replica of
+    /// the shard has done it. The definition in Keeper, from which a replica of the database recovers, cannot replace such a query.
+    virtual ReplicatedQueryState getReplicatedQueryState(const DistributedQueryEntry & /*query*/) const { return ReplicatedQueryState::NotTracked; }
+
+    /// For an `ALTER` whose commands reach the table one after the other. Throws if the engine cannot do that in this context.
+    virtual void checkSeveralAlterCommandsArePossible(const ContextPtr & /*query_context*/) const {}
 
     /// For a replica of a `Replicated` database that has skipped queries and keeps its table. Takes over from the definition in the database what
     /// every replica changes for itself, such as settings and comments. Returns false if the structure is another one. An engine with its own copy

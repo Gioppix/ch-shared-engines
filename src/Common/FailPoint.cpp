@@ -83,6 +83,8 @@ namespace DB
     ONCE(smt_commit_write_zk_fail_before_op) \
     ONCE(smt_restore_attach_retry) \
     REGULAR(ddl_worker_short_wait_for_durability) \
+    REGULAR(ddl_worker_does_not_ask_the_table) \
+    ONCE(ddl_worker_forgets_on_cluster_query) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_open) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_close) \
     PAUSEABLE_ONCE(smt_get_status_pause_before_keeper_read) \
@@ -113,6 +115,7 @@ namespace DB
     REGULAR(smt_log_limit_for_small_files_is_three) \
     REGULAR(smt_unpublished_entries_limit_is_three) \
     REGULAR(smt_insert_memory_limit_after_commit) \
+    REGULAR(smt_on_cluster_fail_after_commit) \
     PAUSEABLE(smt_session_pause) \
     PAUSEABLE(smt_session_pause_before_joined) \
     REGULAR(smt_updater_fail_at_request) \
