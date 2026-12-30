@@ -57,6 +57,15 @@ bool isDamagedRecord(const Exception & e)
     return e.code() == ErrorCodes::CORRUPTED_DATA || e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION;
 }
 
+void checkKnownFeatures(const VectorWithMemoryTracking<String> & features)
+{
+    for (const auto & feature : features)
+        if (!std::ranges::contains(Format::known_features, std::string_view(feature)))
+            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown required SharedMergeTree feature {}",
+                quoteString(std::string_view(feature).substr(0, 64)));
+    checkUnique(features, "duplicate feature");
+}
+
 void checkKeeperPath(std::string_view path)
 {
     checkPath(path, ErrorCodes::BAD_ARGUMENTS);
@@ -215,11 +224,7 @@ template <> struct Codec<Format>
         io.list("feature", r.features);
         if (r.layout_version != 1)
             throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown SharedMergeTree layout version {}", r.layout_version);
-        for (const auto & feature : r.features)
-            if (!std::ranges::contains(Format::known_features, std::string_view(feature)))
-                throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown required SharedMergeTree feature {}",
-                    quoteString(std::string_view(feature).substr(0, 64)));
-        checkUnique(r.features, "duplicate feature");
+        checkKnownFeatures(r.features);
     }
 };
 
