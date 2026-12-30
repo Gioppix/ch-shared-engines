@@ -21,7 +21,7 @@ function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
-trap 'sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"' EXIT
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime; SYSTEM DISABLE FAILPOINT smt_dropped_tables_have_no_lifetime"' EXIT
 
 function wait_for()
 {
@@ -79,6 +79,7 @@ function create_with_orphan()
 }
 
 sql "CREATE TABLE somewhere (k UInt64) ENGINE = SharedMergeTree('$path/somewhere', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "INSERT INTO somewhere VALUES (1)"
 bucket=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
     FROM system.zookeeper WHERE path = '$root/tables' AND name = '$(get_incarnation somewhere)'")
 bucket=$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")
@@ -127,7 +128,6 @@ for table in with_recovery without_recovery; do
     sql "SELECT count(), sum(k) FROM $table"
 done
 sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
-delete_object "${orphans[with_recovery]}"
 
 echo "-- an object is old if the newest mark is so much younger, whatever the clock of Keeper says"
 create_with_orphan aged 0 20
@@ -138,3 +138,10 @@ sql "SELECT count() > 0 FROM $(objects "recovery_cross/$root_id/mark-*") WHERE t
     (SELECT toUnixTimestamp(max(event_time)) FROM system.blob_storage_log
         WHERE event_date >= yesterday() AND event_type = 'Delete' AND remote_path != '' AND endsWith('${orphans[aged]}', remote_path))"
 sql "SELECT count(), sum(k) FROM aged"
+
+# The audit after the test knows only the common place, where `somewhere` stays.
+sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
+for table in with_recovery without_recovery aged; do sql "DROP TABLE $table SYNC"; done
+wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE prefix LIKE '%$CLICKHOUSE_TEST_UNIQUE_NAME%'"
+sql "SYSTEM DISABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
+sql "SYSTEM STOP MERGES somewhere"
