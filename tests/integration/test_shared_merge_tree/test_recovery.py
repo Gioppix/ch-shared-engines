@@ -346,13 +346,13 @@ def test_replica_recovers_before_its_table_has_the_new_structure():
     for change in ("ADD COLUMN c UInt64 DEFAULT 5", "COMMENT COLUMN c 'a value'", "MODIFY SETTING old_parts_lifetime = 600"):
         node1.query(f"ALTER TABLE behind.t {change}", settings={"distributed_ddl_task_timeout": 0})
 
-    # The tables of node2 do not apply their logs until the recovery has come to them.
-    config = "/etc/clickhouse-server/config.d/pause_updater.xml"
-    failpoint = "smt_updater_task_pause"
+    # The table of node2 gets no session with Keeper before the recovery has come to it, so it has the structure of its file.
+    config = "/etc/clickhouse-server/config.d/no_session.xml"
+    failpoint = "smt_join_throw_before_request"
     active = f"<clickhouse><fail_points_active><{failpoint}>true</{failpoint}></fail_points_active></clickhouse>"
     node2.exec_in_container(["bash", "-c", f"echo '{active}' > {config}"])
     node2.start_clickhouse()
-    node2.wait_for_log_line("DatabaseReplicated (behind): All tables are created successfully", timeout=60)
+    node2.wait_for_log_line(r"\(behind\).*All tables are created successfully", timeout=60)
     node2.exec_in_container(["rm", config])
     node2.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
     sync_database(node2, "behind")
