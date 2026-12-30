@@ -348,7 +348,7 @@ def test_replica_recovers_before_its_table_has_the_new_structure():
 
     # The table of node2 gets no session with Keeper before the recovery has come to it, so it has the structure of its file.
     config = "/etc/clickhouse-server/config.d/no_session.xml"
-    failpoint = "smt_join_throw_before_request"
+    failpoint = "smt_join_out_of_memory"
     active = f"<clickhouse><fail_points_active><{failpoint}>true</{failpoint}></fail_points_active></clickhouse>"
     node2.exec_in_container(["bash", "-c", f"echo '{active}' > {config}"])
     node2.start_clickhouse()
