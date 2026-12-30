@@ -479,7 +479,8 @@ private:
     /// Set once the first attempt to join has ended.
     std::condition_variable first_attempt;
     bool attempted = false;
-    bool stopped = false;
+    /// Set under `mutex`. A request to the object storage looks at it without the lock.
+    std::atomic<bool> stopped = false;
 
     /// These are used by `create`, by the task, which starts later, and by `leave`, after the task has ended.
     ///
