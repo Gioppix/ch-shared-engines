@@ -159,6 +159,8 @@ protected:
         auto & state = result.state;
         state.incarnation = source;
         state.features = {String(Format::recovery)};
+        if (has_patch)
+            state.features.emplace_back(Format::lightweight_updates);
         state.generation = 3;
         state.position = 1000;
         state.id = String(32, 'f') + "-f1";

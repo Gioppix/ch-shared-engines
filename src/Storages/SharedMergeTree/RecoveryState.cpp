@@ -296,6 +296,9 @@ void StateFold::apply(Int64 number, const LogEntry & entry)
     applyTokens(entry);
     applySchema(entry);
     applyBlocks(entry);
+    /// `T/format` has the feature since before the first update, see `SharedMergeTreeKeeper::enableLightweightUpdates`.
+    if (entry.type == "update" && !std::ranges::contains(state.features, Format::lightweight_updates))
+        state.features.emplace_back(Format::lightweight_updates);
 
     state.position = number;
     state.id = entry.id;

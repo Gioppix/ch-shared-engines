@@ -1528,6 +1528,9 @@ class Audit:
                     else "different"
                 )
                 self.errors.append(f"{uid} of {inc} is {where}, compared with the chain of its recovery")
+        # The first update adds it before it commits, and can fail then.
+        if "lightweight updates" in table["features"] and "lightweight updates" not in schema["features"]:
+            schema["features"].append("lightweight updates")
         for key, value in {**schema, **mutations}.items():
             if value != table[key]:
                 self.errors.append(f"other {key} of {inc} in Keeper than in the chain of its recovery")
@@ -1547,6 +1550,9 @@ class Audit:
         for seq, entry in sorted(entries.items()):
             if entry.schema:
                 schema |= dict(zip(keys, entry.schema, strict=True))
+            # Only an update adds such a part.
+            if any(part.uid[33] == "u" for part in entry.additions) and "lightweight updates" not in schema["features"]:
+                schema["features"].append("lightweight updates")
             if entry.mutation:
                 name, text = entry.mutation
                 pending[name] = text

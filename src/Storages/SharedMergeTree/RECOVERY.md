@@ -416,7 +416,7 @@ The general rules of section 20 apply. In `predecessors`, `base`, `first`, `segm
 | Key | Content |
 |---|---|
 | `incarnation`, `generation`, `position` | where the state belongs to |
-| `feature` | repeated: all features of `T/format`, at least `recovery`. The recovered table gets this list. A reader checks it before all other keys, in the same way as `T/format`, and throws `UNKNOWN_FORMAT_VERSION` for one that it does not know. **An entry whose commit adds a feature has to show that,** by its type or by a key, so that the fold adds the feature to the list |
+| `feature` | repeated: all features of `T/format`, at least `recovery`. The recovered table gets this list. A reader checks it before all other keys, in the same way as `T/format`, and throws `UNKNOWN_FORMAT_VERSION` for one that it does not know. **An entry whose commit adds a feature has to show that,** by its type or by a key, so that the fold adds the feature to the list. The type `update` does this for `lightweight updates`. `T/format` can have that one although the state does not, if the first update has failed after it |
 | `id` | the id of the entry at `position` |
 | `metadata version`, `metadata`, `columns` | the schema, as in the last entry that has one |
 | `definition` | optional, a proposal for the operator: the `CREATE` statement of the replica that has written the state, with hidden secrets |

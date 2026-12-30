@@ -3319,6 +3319,48 @@ class AuditTest(unittest.TestCase):
                 self.put_delta(last_id, {seq: encode(self.nodes[f"{log}{seq}"]) for seq in entries})
                 self.assertIn("entry 6 removes the mutation 0000000007", self.audit()[1])
 
+    def test_recovery_features(self):
+        """The first lightweight update adds its feature to Keeper, and then its entry adds it to what a recovery restores."""
+        self.write_deltas()
+        with_updates = self.nodes["/t/format"] + "feature: lightweight updates\n"
+        # An update that has failed after the first step.
+        with patch.dict(self.nodes, {"/t/format": with_updates}):
+            self.assertEqual(self.audit(), (0, ""))
+
+        partition = f"patch-{'e' * 32}-p"
+        name, uid, key = f"{partition}_0_0_0_3", EPOCH + "-u0", BLOB.replace("/i0/", "/u0/")
+        part = PART.replace("p_1_1_1", name).replace(UID, uid).replace(BLOB, key)
+        self.objects[key] = b"data"
+        self.nodes |= {
+            f"/t/jobs/{partition}": b"",
+            f"/t/block_numbers/{partition}": "base: 0\n",
+            f"/t/parts/{name}": part,
+            "/t/log/log-0000000004": (
+                f"type: update\nepoch: {EPOCH}\nid: {EPOCH}-f4\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
+                f"add: {name}\n{part}\n"
+            ),
+        }
+        with patch.dict(self.nodes, {"/t/format": with_updates}):
+            self.assertEqual(self.audit(), (0, ""))
+        message = self.audit()[1]
+        self.assertIn("patch partitions without the feature", message)
+        self.assertIn(f"other features of {INC}", message)
+
+        # A recovery from a state without the feature would let older servers read the rows without their updates.
+        self.nodes |= {
+            "/t/format": with_updates,
+            "/t/recovery": f"generation: 1\nstate: on\nposition: 4\nid: {EPOCH}-f4\n",
+        }
+        parts = [("part", text.removeprefix("format version: 1\n")) for text in (self.nodes["/t/parts/p_2_2_1"], part)]
+        feature = "feature: recovery draft\n"
+        with patch.dict(self.objects):
+            self.put_base(4, f"{EPOCH}-f4", parts, change=lambda text: text.replace(feature, feature + "feature: lightweight updates\n"))
+            self.assertEqual(self.audit(), (0, ""))
+        with patch.dict(self.objects):
+            self.put_base(4, f"{EPOCH}-f4", parts)
+            with self.assertRaisesRegex(ValueError, "without the feature"):
+                self.audit()
+
     def test_recovery_of_dropped_tables(self):
         """What the chain says about a dropped table has to be the whole table, and its blobs have to be there."""
         texts = self.write_deltas()
