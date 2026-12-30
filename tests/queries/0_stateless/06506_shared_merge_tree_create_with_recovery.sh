@@ -35,7 +35,7 @@ function create()
     local name=$1 table=$2 replica=$3 settings=${4:-}
     sql "CREATE TABLE $name (k UInt64, v UInt64, PROJECTION p (SELECT v, k ORDER BY v))
         ENGINE = SharedMergeTree('$path/$table', '$replica') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1${settings:+, $settings}"
+        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1${settings:+, $settings}"
 }
 
 function expect()

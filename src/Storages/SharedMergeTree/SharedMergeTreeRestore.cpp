@@ -284,7 +284,8 @@ void SharedMergeTreeRestore::checkNotInUse(zkutil::ZooKeeper & keeper, const Tab
             "`SYSTEM RESTORE REPLICA ... FORCE`", source.root_id)
         : fmt::format("It seems to be there under another Keeper. Then this server has the wrong Keeper configuration, and a recovery would stop "
             "the table there. If Keeper was really lost, repeat the statement {} seconds after the last server has stopped, or use "
-            "`SYSTEM RESTORE REPLICA ... FORCE`", seconds_until_not_in_use);
+            "`SYSTEM RESTORE REPLICA ... FORCE`. A server that still runs with the other Keeper can confirm inserts for {} seconds after that, "
+            "and their rows are not in the recovered table", seconds_until_not_in_use, seconds_until_not_in_use);
     auto check = [&](const SharedMergeTreeRecoveryObjects::ListedObject & object, const String & what)
     {
         if (now - object.last_modified < seconds_until_not_in_use)

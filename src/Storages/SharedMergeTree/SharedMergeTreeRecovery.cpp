@@ -73,6 +73,11 @@ constexpr UInt64 max_retry_ms = 5'000;
 const String replaced_reason
     = "The table was recovered in another Keeper, and everything goes on there. Here it can only be read and dropped";
 
+/// `SYSTEM RESTORE REPLICA` shows it too, because it can do nothing as long as Keeper has the nodes of the table.
+constexpr auto lost_entries_advice
+    = "The table has to be recovered from the object storage, and that is only possible if Keeper does not have it any more: start Keeper "
+      "without data, then use SYSTEM RESTORE REPLICA. Tables that were created without recovery are lost by that";
+
 bool startsWith(const VectorWithMemoryTracking<Delta::Entry> & entries, const VectorWithMemoryTracking<Delta::Entry> & prefix)
 {
     return entries.size() >= prefix.size()
@@ -198,12 +203,12 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             if (chain->id != *read.recovery.id)
                 return Problem{.reason = fmt::format(
                     "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
-                    "snapshot. According to Keeper, the object storage has the log up to the entry {} with the id {}, but it does not. "
-                    "The table has to be recovered from the object storage", read.recovery.position, *read.recovery.id)};
+                    "snapshot. According to Keeper, the object storage has the log up to the entry {} with the id {}, but it does not. {}",
+                    read.recovery.position, *read.recovery.id, lost_entries_advice)};
             if (!startsWith(found.entries, chain->entries))
                 return Problem{.reason = fmt::format(
                     "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
-                    "snapshot. {}. The table has to be recovered from the object storage", describeEntry(chain->entries, found.entries))};
+                    "snapshot. {}. {}", describeEntry(chain->entries, found.entries), lost_entries_advice)};
 
             /// The table exists, and this replica has not committed anything yet.
             writeIndexEntry(table);
@@ -540,6 +545,20 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
     }
 }
 
+UInt64 SharedMergeTreeRecovery::getSecondsSince(Int64 time_ms)
+{
+    return std::max<Int64>(0, timeInMilliseconds(std::chrono::system_clock::now()) - time_ms) / 1000;
+}
+
+UInt64 SharedMergeTreeRecovery::getDelaySeconds() const
+{
+    const Int64 since_ms = missing_since_ms;
+    /// Nobody writes without a session, and then the table is readonly.
+    if (!since_ms || position >= missing_entry || !storage.session->tryGetJoined())
+        return 0;
+    return getSecondsSince(since_ms);
+}
+
 void SharedMergeTreeRecovery::run()
 {
     if (stopped || !generation)
@@ -554,10 +573,10 @@ void SharedMergeTreeRecovery::run()
         if (stopped)
             throw Exception(ErrorCodes::ABORTED, "The table is shut down");
     };
-    const ThreadGroupSwitcher switcher(
-        makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
     try
     {
+        const ThreadGroupSwitcher switcher(
+            makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
         /// While the table is not used, this costs nothing.
         const auto current = storage.session->tryGetJoined();
         if (current && storage.updater->getPosition() > position)
@@ -565,6 +584,12 @@ void SharedMergeTreeRecovery::run()
             Coordination::Stat stat;
             const auto recovery = parseRecord<Recovery>(current->keeper->get(current->table->recoveryPath(), &stat));
             position = recovery.position;
+            /// Before the attempt to write, which can take long if the object storage does not answer.
+            if (missing_entry != recovery.position + 1 || !missing_since_ms)
+            {
+                missing_since_ms = current->table->findTimeOfEntryAfter(*current->keeper, recovery.position).value_or(0);
+                missing_entry = recovery.position + 1;
+            }
             /// Every replica looks at this, and the first one that sees no progress for a whole period writes. After that, the others
             /// see progress, so it is always the same one as long as it lives.
             if (seen_version != stat.version)

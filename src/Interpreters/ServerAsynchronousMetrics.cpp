@@ -504,6 +504,7 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
         size_t max_deleted_objects = 0;
         size_t max_time_since_cleaning = 0;
         size_t max_log_entries = 0;
+        size_t max_recovery_delay = 0;
 
         size_t number_of_databases = 0;
         for (const auto & [db_name, _] : databases)
@@ -600,6 +601,7 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
                     calculateMax(max_deleted_objects, table_shared_merge_tree->getObjectsDeletedInLastHour());
                     calculateMax(max_time_since_cleaning, table_shared_merge_tree->getSecondsSinceCleaningIsDue());
                     calculateMax(max_log_entries, table_shared_merge_tree->getLogLength());
+                    calculateMax(max_recovery_delay, table_shared_merge_tree->getRecoveryDelaySeconds());
                     calculateMax(max_unopened_parts, table_shared_merge_tree->getUnopenedPartsCount());
                     calculateMax(max_unresolved_attempts, table_shared_merge_tree->getUnresolvedAttemptsCount());
                 }
@@ -674,6 +676,8 @@ void ServerAsynchronousMetrics::updateImpl(TimePoint update_time, TimePoint curr
         new_values["SharedMergeTreeMaxTimeSinceCleaning"] = { max_time_since_cleaning, "Maximum number of seconds that a `SharedMergeTree` table of this server waits already for a round of cleaning that removes all it can. 0 if nothing waits. If it grows, no server cleans the table, or `last_cleaning` of the table in ClickHouse Keeper has an error." };
 
         new_values["SharedMergeTreeMaxLogEntries"] = { max_log_entries, "Maximum number of entries in the log of a `SharedMergeTree` table in ClickHouse Keeper, across all such tables, when this server has read it for the last time. It reads it only together with new entries, so on a table without writes the value can be old. If it is above 10,000, no replica cleans the table, or one replica holds back the log: see `holds_cleaning` in `system.shared_merge_tree_epochs`. Each new part then costs every replica one more request to the object storage." };
+
+        new_values["SharedMergeTreeMaxRecoveryDelay"] = { max_recovery_delay, "Maximum number of seconds for which the object storage already lacks an entry of the log of a `SharedMergeTree` table that was created with `shared_merge_tree_recovery_period_seconds`, across all such tables. If ClickHouse Keeper loses its data, everything since then is lost or uncertain. A bit more than the period is normal. If it grows, the object storage refuses the state of the table, see the log of the server." };
 
         new_values["MaxPartCountForPartition"] = { max_part_count_for_partition, "Maximum number of parts per partition across all partitions of all tables of MergeTree family. Values larger than 300 indicates misconfiguration, overload, or massive data loading." };
 

@@ -34,6 +34,8 @@ protected:
     std::unique_ptr<Poco::TemporaryFile> directory = createTemporaryFile(std::filesystem::temp_directory_path());
     DataLocation lost;
     DataLocation recovered;
+    /// By the last `copy`.
+    std::atomic<size_t> damaged = 0;
 
     void SetUp() override
     {
@@ -90,9 +92,10 @@ protected:
         return serializeRecord(manifest);
     }
 
-    std::optional<CopiedInsert> copy(const UncertainInsert & insert) const
+    std::optional<CopiedInsert> copy(const UncertainInsert & insert)
     {
-        auto manifest = readUncertainInsert(lost, insert, getLogger("SharedMergeTreeUncertainInserts"));
+        damaged = 0;
+        auto manifest = readUncertainInsert(lost, insert, getLogger("SharedMergeTreeUncertainInserts"), damaged);
         if (!manifest)
             return {};
         return copyUncertainInsert(lost, insert, std::move(*manifest), recovered, copy_uid);
@@ -175,6 +178,7 @@ TEST_F(SharedMergeTreeUncertainInserts, OneObject)
     {
         std::filesystem::remove(recovered.getPath(copy_uid, 0));
         EXPECT_FALSE(copy(put(uid, {object}))) << object.size();
+        EXPECT_EQ(damaged, 0) << "a client has got no answer";
         EXPECT_FALSE(std::filesystem::exists(recovered.getPath(copy_uid, 0)));
     }
 }
@@ -209,14 +213,19 @@ TEST_F(SharedMergeTreeUncertainInserts, SeveralObjects)
         return changed;
     };
     EXPECT_TRUE(is_left_out(without(2))) << "the manifest is missing";
+    EXPECT_EQ(damaged, 0);
     EXPECT_TRUE(is_left_out(without(1)));
+    EXPECT_EQ(damaged, 1);
     EXPECT_TRUE(is_left_out(without(0)));
     auto shorter = insert;
     shorter.sizes[1] = 3;
     EXPECT_TRUE(is_left_out(shorter));
+    EXPECT_EQ(damaged, 1);
     EXPECT_TRUE(is_left_out(put(uid, {files[0], files[1], manifest.substr(0, manifest.size() - 1)})));
+    EXPECT_EQ(damaged, 1);
     EXPECT_TRUE(is_left_out(put(uid, {files[0], files[1], makeManifest(a + "-i1", files)}))) << "of another insert";
     EXPECT_FALSE(is_left_out(put(uid, {files[0], files[1], manifest})));
+    EXPECT_EQ(damaged, 0);
 
     EXPECT_FALSE(isBeingDeleted(lost, insert));
     /// It was there when the table was listed.

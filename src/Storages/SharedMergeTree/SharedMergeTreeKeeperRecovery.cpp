@@ -131,6 +131,14 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
     }
 }
 
+std::optional<Int64> SharedMergeTreeKeeper::findTimeOfEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const
+{
+    Coordination::Stat stat;
+    if (!keeper.exists(logPath(position + 1), &stat))
+        return {};
+    return stat.ctime;
+}
+
 bool SharedMergeTreeKeeper::advanceRecovery(
     zkutil::ZooKeeper & keeper, Int64 marker_czxid, const RecoveryLog & read, Int64 position, const String & id, LogOf log_of) const
 {
