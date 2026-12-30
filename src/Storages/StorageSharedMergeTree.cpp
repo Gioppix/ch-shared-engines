@@ -1250,6 +1250,18 @@ bool StorageSharedMergeTree::beginStatement(
 
 void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::function<void()> & check_stopped)
 {
+    repeatInSession(timeout_ms, check_stopped, [&](const auto & joined, const auto & check)
+    {
+        /// The entry was committed before anybody asks this, so it is not above the head.
+        updater->waitForHead(joined, check);
+        recovery->waitForEntry(updater->getPosition(), check);
+    });
+}
+
+void StorageSharedMergeTree::repeatInSession(
+    UInt64 timeout_ms, const std::function<void()> & check_stopped,
+    const std::function<void(const SharedMergeTreeSession::JoinedPtr &, const std::function<void()> &)> & step)
+{
     const Stopwatch watch;
     const auto check_query = getCheckCancelled();
     const auto check = [&]
@@ -1270,17 +1282,14 @@ void StorageSharedMergeTree::waitForDurability(UInt64 timeout_ms, const std::fun
         {
             try
             {
-                /// The entry was committed before anybody asks this, so it is not above the head.
-                updater->waitForHead(joined, check);
-                recovery->waitForEntry(updater->getPosition(), check);
+                step(joined, check);
                 return;
             }
             catch (...)
             {
                 check();
-                /// An error that can go away, like a lost connection, only costs time. The client must not get it for a query that has
-                /// succeeded.
-                tryLogCurrentException(log, "Cannot find out whether the object storage has the change, will try again");
+                /// Such an error only costs time. The client must not get it for a query that has succeeded.
+                tryLogCurrentException(log, "Cannot wait for the newest state of the table, will try again");
             }
         }
         sleepForMilliseconds(std::min<UInt64>(1000, 100ULL << std::min<size_t>(failures++, 4)));

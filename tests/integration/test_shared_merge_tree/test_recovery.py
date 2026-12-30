@@ -231,6 +231,9 @@ def test_shard_cannot_execute_an_alter_yet():
     node2.query("SYSTEM RESTORE DATABASE REPLICA obstacle")
     sync_database(node2, "obstacle")
     assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
+    # Also if the entry is not in the log of the database any more.
+    differs = "has another structure in the shard s2 than in the definition of the database"
+    assert node2.count_in_log(differs) == "1\n"
     reports = f"SELECT name FROM system.zookeeper WHERE path = '{path}/log/{entry}/finished' ORDER BY name"
     assert node2.query(reports) == "s1|1\n"
     assert node2.query("SELECT * FROM obstacle.t") == "1\t1\n"
@@ -254,12 +257,15 @@ def test_shard_cannot_execute_an_alter_yet():
     sync_database(node2, "new_shard")
     assert node2.query("SELECT groupArray(name) FROM system.columns WHERE database = 'new_shard'") == "['k','v','c','d']\n"
     assert not node2.contains_in_log("no replica of the shard s3 has executed this query")
+    assert not node2.contains_in_log("has another structure in the shard s3")
     node2.query("DROP DATABASE new_shard SYNC")
 
     # A new server in the old shard finds the old table there.
     node2.query(f"CREATE DATABASE obstacle ENGINE = Replicated('{path}', 's2', 'successor')")
     sync_database(node2, "obstacle")
     assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
+    # A new file since the last start of the server.
+    assert node2.count_in_log(differs) == "1\n"
     assert node2.query("SELECT * FROM obstacle.t") == "1\t1\t7\n"
     node1.query("ALTER TABLE obstacle.t ADD COLUMN IF NOT EXISTS d UInt64 DEFAULT 8")
     for node in (node1, node2):
@@ -275,12 +281,20 @@ def test_shard_is_down_for_too_many_statements():
         "CREATE TABLE missed.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000"
     )
+    node1.query("CREATE TABLE missed.unchanged (k UInt64, e Decimal(10,2) EPHEMERAL) ENGINE = SharedMergeTree ORDER BY k SETTINGS storage_policy = 's3'")
     for node in (node1, node2):
         node.query("INSERT INTO missed.t VALUES (1, 0)")
     sync_database(node2, "missed")
     node2.stop_clickhouse()
     entries = []
-    for change in ("ADD COLUMN a UInt64 DEFAULT 5", "UPDATE v = v + 1 WHERE 1", "ADD COLUMN b UInt64 DEFAULT 6"):
+    for change in (
+        "ADD COLUMN a UInt64 DEFAULT 5",
+        "MODIFY SETTING old_parts_lifetime = 600",
+        "MODIFY COMMENT 'new comment'",
+        "COMMENT COLUMN v 'a value'",
+        "UPDATE v = v + 1 WHERE 1",
+        "ADD COLUMN b UInt64 DEFAULT 6",
+    ):
         node1.query(f"ALTER TABLE missed.t {change}", settings={"distributed_ddl_task_timeout": 0, "mutations_sync": 1})
         entries.append(node1.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{path}/log'").strip())
     # As the cleaner of the database does it after a while.
@@ -294,8 +308,17 @@ def test_shard_is_down_for_too_many_statements():
 
     number = int(entries[0].removeprefix("query-"))
     assert node2.contains_in_log(f"The entries {number} to {number} were removed from the log of the database before any replica of the shard s2")
-    for entry in entries[1:]:
+    for entry in entries[4:]:
         assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
+    assert node2.contains_in_log("The table missed.t .* has another structure in the shard s2 than in the definition of the database")
+    assert not node2.contains_in_log("The table missed.unchanged .* has another structure")
+    # Every replica changes these for itself, so it takes them from the definition.
+    local_changes = """
+        SELECT create_table_query LIKE '%old_parts_lifetime = 600%', comment,
+            (SELECT groupArray((name, comment)) FROM system.columns WHERE database = 'missed' AND comment != '')
+        FROM system.tables WHERE database = 'missed' AND name = 't'
+    """
+    assert node2.query(local_changes) == node1.query(local_changes) == "1\tnew comment\t[('v','a value')]\n"
     # Each of them would write the definition of this shard into the database.
     for change in ("ADD COLUMN c UInt64", "MODIFY COMMENT 'a comment'"):
         assert "so the shard has missed an ALTER" in node2.query_and_get_error(f"ALTER TABLE missed.t {change}"), change
@@ -305,6 +328,40 @@ def test_shard_is_down_for_too_many_statements():
     node2.query("ALTER TABLE missed.t MODIFY COMMENT 'a comment'")
     wait_for(node1, "SELECT * FROM missed.t", "1\t1\t5\t6\t7\n")
     wait_for(node2, "SELECT * FROM missed.t", "1\t0\t5\t6\t7\n")
+
+
+def test_replica_recovers_before_its_table_has_the_new_structure():
+    """A replica that has missed too many statements takes settings and comments from the definition. Right after a start, its table can still have
+    the old structure. The comment of a new column must not be lost then."""
+    path = "/clickhouse/databases/behind"
+    for node in (node1, node2):
+        node.query(f"CREATE DATABASE behind ENGINE = Replicated('{path}', 's1', '{{replica}}') SETTINGS logs_to_keep = 1")
+    node1.query(
+        "CREATE TABLE behind.t (k UInt64) ENGINE = SharedMergeTree ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000"
+    )
+    node1.query("INSERT INTO behind.t VALUES (1)")
+    sync_database(node2, "behind")
+    node2.stop_clickhouse()
+    for change in ("ADD COLUMN c UInt64 DEFAULT 5", "COMMENT COLUMN c 'a value'", "MODIFY SETTING old_parts_lifetime = 600"):
+        node1.query(f"ALTER TABLE behind.t {change}", settings={"distributed_ddl_task_timeout": 0})
+
+    # The table of node2 gets no session with Keeper before the recovery has come to it, so it has the structure of its file.
+    config = "/etc/clickhouse-server/config.d/no_session.xml"
+    failpoint = "smt_join_out_of_memory"
+    active = f"<clickhouse><fail_points_active><{failpoint}>true</{failpoint}></fail_points_active></clickhouse>"
+    node2.exec_in_container(["bash", "-c", f"echo '{active}' > {config}"])
+    node2.start_clickhouse()
+    node2.wait_for_log_line(r"\(behind\).*All tables are created successfully", timeout=60)
+    node2.exec_in_container(["rm", config])
+    node2.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+    sync_database(node2, "behind")
+    definition = """
+        SELECT create_table_query LIKE '%old_parts_lifetime = 600%',
+            (SELECT groupArray((name, default_expression, comment)) FROM system.columns WHERE database = 'behind')
+        FROM system.tables WHERE database = 'behind'
+    """
+    assert node2.query(definition) == node1.query(definition) == "1\t[('k','',''),('c','5','a value')]\n"
 
 
 def test_shards_with_one_table():

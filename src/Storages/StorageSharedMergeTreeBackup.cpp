@@ -8,7 +8,9 @@
 #include <Databases/DatabasesCommon.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
+#include <Parsers/ASTColumnDeclaration.h>
 #include <Parsers/ASTCreateQuery.h>
+#include <Parsers/ASTFunction.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Common/Exception.h>
@@ -211,6 +213,21 @@ bool StorageSharedMergeTree::haveSameStructure(const ASTPtr & left, const ASTPtr
         create.reset(create.comment);
         if (create.storage && create.storage->settings)
             create.storage->reset(create.storage->settings);
+
+        /// For `EPHEMERAL` without a value the parser adds this expression, with the type as the user has written it. `T/columns` has the
+        /// expression, but not that nobody has written it.
+        if (!create.columns_list || !create.columns_list->columns)
+            continue;
+        for (const auto & column : create.columns_list->columns->children)
+        {
+            auto & declaration = column->as<ASTColumnDeclaration &>();
+            if (declaration.default_specifier != ColumnDefaultSpecifier::Ephemeral)
+                continue;
+            const auto expression = declaration.getDefaultExpression();
+            const auto * function = expression ? expression->as<ASTFunction>() : nullptr;
+            if (function && function->name == "defaultValueOfTypeName")
+                declaration.ephemeral_default = true;
+        }
     }
     return BackupUtils::compareRestoredTableDef(*left_copy, *right_copy, getContext()->getGlobalContext());
 }
