@@ -88,7 +88,8 @@ private:
     bool writeDelta(const Joined & current, Int64 last_entry, std::optional<Int32> * seen = nullptr);
     /// The position of a table only goes up. That of another incarnation at the same path means nothing here.
     void advancePosition(const String & incarnation, Int64 new_position);
-    /// The last entry of a replica that has joined, if the object storage lacks it. Its statement did not wait for that until the end.
+    /// The last entry of a replica that has joined, if the object storage lacks it. Its statement did not wait for that until the end. If more
+    /// than one delta is missing, the newest entry, because nobody looks whether it has one.
     std::optional<Int64> findMissingJoin(const Joined & current) const;
     /// Whether recovery would have to read many deltas.
     bool isBaseDue() const;

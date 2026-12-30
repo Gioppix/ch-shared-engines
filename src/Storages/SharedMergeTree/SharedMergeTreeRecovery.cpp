@@ -452,6 +452,9 @@ std::optional<Int64> SharedMergeTreeRecovery::findMissingJoin(const Joined & cur
         if (type == "empty" || type == "close epoch")
             result = entry.number;
     }
+    /// More than one delta is missing, and a join can be behind the entries that were read. To write all is not more work than to read all.
+    if (const auto newest = storage.updater->getNewestEntry(); !read.entries.empty() && read.entries.back().number < newest)
+        result = newest;
     return result;
 }
 
