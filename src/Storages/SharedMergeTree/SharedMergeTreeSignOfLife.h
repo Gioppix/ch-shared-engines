@@ -77,6 +77,7 @@ private:
     std::optional<Stopwatch> since_old_marks_are_removed;
     const std::shared_ptr<SharedMergeTreeMarks> marks;
     std::atomic<bool> has_recovery = false;
+    std::atomic<bool> stopped = false;
     BackgroundSchedulePoolTaskHolder task;
 };
 
