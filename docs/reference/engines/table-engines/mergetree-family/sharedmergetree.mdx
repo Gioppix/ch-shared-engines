@@ -95,6 +95,12 @@ An `ALTER` that rewrites parts waits until all earlier mutations of the table ar
 ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout = 3600;
 ```
 
+### Inserts during an ALTER {#inserts-during-an-alter}
+
+An `ALTER` that rewrites parts or changes a `TTL` stops the inserts that are running at this moment. They end with `METADATA_MISMATCH` and have to be repeated. Other changes, such as `ADD COLUMN`, do not disturb them.
+
+**With `async_insert = 1` and `wait_for_async_insert = 0`, no client gets this error, and the rows are lost.** So use `wait_for_async_insert = 1`, the default, or stop these inserts before such an `ALTER`. `system.asynchronous_insert_log` shows the inserts that have failed, if this log is enabled on the server.
+
 ### In a Replicated database {#changes-in-a-replicated-database}
 
 One replica of each shard executes an `ALTER` of the structure. If the database has several shards, the same holds for `UPDATE` and `DELETE`. With `alter_sync` or `mutations_sync`, the statement waits for the mutation in the shard of the server that got it, not for the mutations of the other shards. `KILL MUTATION` also reaches only one shard, so run it on one server of each shard.
