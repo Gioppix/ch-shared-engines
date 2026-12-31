@@ -1187,6 +1187,9 @@ void StorageSharedMergeTree::getStatus(ReplicatedTableStatus & res, bool with_zk
     res.columns_version = metadata_snapshot->metadata_version;
     res.absolute_delay = getAbsoluteDelay();
     res.zookeeper_exception = session->getReadonlyReason();
+    /// The table works, but nobody would look for the reason why it cannot be recovered any more.
+    if (res.zookeeper_exception.empty())
+        res.zookeeper_exception = recovery->getLostEntry();
     res.log_pointer = joined ? updater->getPosition() + 1 : 0;
     res.queue.queue_size = static_cast<UInt32>(updater->getUnopenedCount());
     res.queue.last_queue_update = static_cast<UInt32>(updater->getLastUpdateTime());

@@ -6151,7 +6151,8 @@ can have repeated the insert. The table recognizes that only for a time, by the 
 that are there twice yourself. A detached part cannot be read, so attach it first, and detach it again if the table had its rows already. Before that,
 stop the merges of the table on every replica, because a part that was merged cannot be taken out again.
 
-If the table still knows a token of the part, the statement is refused with this setting, too. If it knows all of them, it has the rows already.
+If the table still knows a token of the part, the statement is refused with this setting, too. If it knows all of them, it has an insert with the
+same data. Drop the part only if the same data cannot have been inserted twice on purpose, because then the rows of one insert are only there.
 If it knows only some of them, do not drop the part: an asynchronous insert can have the rows of several clients, and those of the clients that have
 not repeated their insert are only there. Together with `deduplicate_insert = 'disable'`, this setting attaches the part also in these cases, and
 then rows can appear twice.

@@ -80,7 +80,7 @@ function check()
     last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$path/$t/log'")
     lost="$path/$t/log/log-$(printf %010d $((last + 1)))"
     for ((i = 1; i <= $1; ++i)); do
-        requests+="create '$path/$t/log/log-$(printf %010d $((last + i)))' ''; rm '$path/$t/log/log-$(printf %010d $((last + i)))'; "
+        requests+="create '$path/$t/log/log-$(printf %010d $((last + i)))' 'x'; rm '$path/$t/log/log-$(printf %010d $((last + i)))'; "
     done
     $CLICKHOUSE_KEEPER_CLIENT -q "$requests"
 
@@ -95,10 +95,11 @@ function check()
     sql "INSERT INTO $t VALUES (3)"
     sql "SELECT count() FROM $t"
     sql "SELECT recovery_delay >= 3 FROM system.shared_merge_tree_epochs WHERE database = currentDatabase() AND table = '$t' AND is_local AND state = 'active'"
+    wait_for "SELECT NOT is_readonly AND position(zookeeper_exception, '$lost is missing') > 0 FROM system.replicas WHERE database = currentDatabase() AND table = '$t'"
     wait_for "SYSTEM RELOAD ASYNCHRONOUS METRICS; SELECT value >= 3 FROM system.asynchronous_metrics WHERE metric = 'SharedMergeTreeMaxRecoveryDelay'"
 
     echo "the statements are committed, and are not repeated"
-    describe "$(sql "ALTER TABLE $t ON CLUSTER test_shard_localhost ATTACH PARTITION ALL FROM source")"
+    describe "$(sql "ALTER TABLE $t ON CLUSTER test_shard_localhost ATTACH PARTITION tuple() FROM source")"
     sql "SELECT count() FROM $t"
     describe "$(sql "ALTER TABLE $t ADD COLUMN v UInt64")"
     sql "SELECT count() FROM system.columns WHERE database = currentDatabase() AND table = '$t' AND name = 'v'"

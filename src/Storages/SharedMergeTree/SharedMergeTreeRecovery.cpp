@@ -77,8 +77,7 @@ const String replaced_reason
     = "The table was recovered in another Keeper, and everything goes on there. Here it can only be read and dropped";
 
 constexpr auto lost_log_entry_advice
-    = "Nothing that comes after it gets into the object storage any more. Do not repeat the statement, "
-      "and see \"An entry of the log is missing\" in `RUNBOOK.md`";
+    = "Nothing that comes after it gets into the object storage any more, see \"An entry of the log is missing\" in `RUNBOOK.md`";
 
 /// `SYSTEM RESTORE REPLICA` shows it too, because it can do nothing as long as Keeper has the nodes of the table.
 constexpr auto lost_entries_advice
@@ -689,6 +688,21 @@ void SharedMergeTreeRecovery::checkHasNextEntry(const Joined & current, Int64 la
         current.table->checkHasEntryAfter(*current.keeper, current.epoch.marker_czxid, from, last_entry);
 }
 
+String SharedMergeTreeRecovery::rememberLostEntry(const LostLogEntryException & e)
+{
+    auto message = fmt::format("{}. {}", e.message(), lost_log_entry_advice);
+    std::lock_guard lock(lost_entry_mutex);
+    lost_entry_after = position;
+    lost_entry_message = message;
+    return message;
+}
+
+String SharedMergeTreeRecovery::getLostEntry() const
+{
+    std::lock_guard lock(lost_entry_mutex);
+    return generation && lost_entry_after == position ? lost_entry_message : "";
+}
+
 void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void()> & check_cancelled)
 {
     if (!generation || position >= entry)
@@ -742,7 +756,7 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
             catch (const LostLogEntryException & e)
             {
                 is_lost = true;
-                throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION, "{}. {}", e.message(), lost_log_entry_advice);
+                throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION, "{}", rememberLostEntry(e));
             }
             catch (...)
             {
@@ -882,10 +896,10 @@ void SharedMergeTreeRecovery::run()
             }
         }
     }
-    catch (const LostLogEntryException &)
+    catch (const LostLogEntryException & e)
     {
         /// Nobody can bring it back, so there is no hurry to try again.
-        tryLogCurrentException(log, "Cannot write the log of the table to the object storage");
+        LOG_ERROR(log, "{}", rememberLostEntry(e));
         since_seen.restart();
     }
     catch (...)

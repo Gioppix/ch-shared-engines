@@ -57,6 +57,8 @@ public:
     UInt64 getDelaySeconds() const;
     /// The same for an entry that was committed at this moment, by the clock of Keeper.
     static UInt64 getSecondsSince(Int64 time_ms);
+    /// Which entry of the log Keeper has lost, as long as the object storage would need it next. Otherwise empty.
+    String getLostEntry() const;
 
     /// Before each commit. A recovery waits for ten periods before it looks for the last inserts, so nobody commits for longer than that
     /// without a look. Usually it is not longer ago, and then this costs nothing.
@@ -123,6 +125,8 @@ private:
     /// After `writeDelta` has written nothing, although `last_entry` was committed. Throws `LostLogEntryException` if Keeper has lost the entry that
     /// comes next. `readRecoveryLog` finds that only if a later entry is in the same request.
     void checkHasNextEntry(const Joined & current, Int64 last_entry) const;
+    /// For `getLostEntry`. Returns the message with what follows from it.
+    String rememberLostEntry(const LostLogEntryException & e);
     /// The position of a table only goes up. That of another incarnation at the same path means nothing here.
     void advancePosition(const String & incarnation, Int64 new_position);
     /// The last entry of a replica that has joined, if the object storage lacks it. Its statement did not wait for that until the end. If more
@@ -155,6 +159,10 @@ private:
     /// at which `run` has seen it, so up to a third of the period later.
     std::atomic<Int64> missing_entry = 0;
     std::atomic<Int64> missing_since_ms = 0;
+    mutable std::mutex lost_entry_mutex;
+    /// The position from which nothing could be written any more. With another one, the message does not count.
+    Int64 lost_entry_after = -1;
+    String lost_entry_message;
     /// The start of the last look that has found nothing, by the monotonic clock.
     std::atomic<UInt64> last_look_ns = 0;
     /// The same for `end`, which can arrive after the comparison.

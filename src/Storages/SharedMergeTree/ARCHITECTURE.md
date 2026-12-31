@@ -1296,7 +1296,7 @@ Joining a table with 100,000 parts: about 40 MB from Keeper and 100,000 `GET` re
 | Column | Meaning for this engine |
 |---|---|
 | `is_leader`, `can_become_leader` | the replica has joined; always 1 |
-| `is_readonly`, `readonly_start_time`, `zookeeper_exception` | not joined, since when, and why |
+| `is_readonly`, `readonly_start_time`, `zookeeper_exception` | not joined, since when, and why. For a table that works, `zookeeper_exception` names an entry of the log that Keeper has lost before the object storage had it (`RECOVERY.md`) |
 | `log_pointer`, `log_max_index` | position + 1; head of the log |
 | `absolute_delay` | age of the oldest entry that is not applied, 0 at the head. If nobody has read it yet, the time since the watch on it has fired, so it also grows if the updater gets no thread. Without a session, the time since the last answer of Keeper |
 | `queue_size` | live parts that are not opened yet |
