@@ -1,6 +1,7 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <IO/SharedThreadPools.h>
 #include <IO/WriteBufferFromFileBase.h>
+#include <Storages/SharedMergeTree/RecordIO.h>
 #include <Storages/SharedMergeTree/RecoveredTree.h>
 #include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/RecoveryIndex.h>
@@ -454,19 +455,103 @@ TEST_F(SharedMergeTreeRecoveryObjectsTest, ConditionalWritesAreProven)
     EXPECT_EQ(check(), ErrorCodes::NETWORK_ERROR);
 }
 
+/// Replaces the content of an object, so that the checksum fits again. Otherwise every change has the same error.
+String changeContent(String text, const String & from, const String & to)
+{
+    using enum RecordIO::Checksum;
+    const bool has_end_mark = text.ends_with("\nend\n");
+    if (has_end_mark)
+        text.resize(text.size() - RecordIO::end_mark.size());
+    const auto last_line = text.rfind('\n', text.size() - 2) + 1;
+    const bool is_required = text.substr(last_line).starts_with("checksum: ");
+    EXPECT_TRUE(is_required || text.substr(last_line).starts_with("x-checksum: ")) << text;
+    text.resize(last_line);
+
+    const auto position = text.find(from);
+    EXPECT_NE(position, String::npos) << from;
+    if (position != String::npos)
+        text.replace(position, from.size(), to);
+
+    RecordIO::addChecksum(text, is_required ? Required : Optional);
+    if (has_end_mark)
+        text += RecordIO::end_mark;
+    return text;
+}
+
 TEST(SharedMergeTreeRecoveryRecords, RoundTrip)
 {
-    auto check = [](const auto & record, std::string_view text)
+    auto check = [](const auto & record, String content, bool has_end_mark = false)
     {
+        using Record = std::remove_cvref_t<decltype(record)>;
+        const auto end = has_end_mark ? "end\n" : "";
+        /// As older versions have written it, and tables without recovery.
+        EXPECT_EQ(parseRecord<Record>(content + end), record);
+        const auto text = content + "x-checksum: " + sipHash128String(content) + "\n" + end;
         EXPECT_EQ(serializeRecord(record), text);
-        EXPECT_EQ(parseRecord<std::remove_cvref_t<decltype(record)>>(text), record);
+        EXPECT_EQ(parseRecord<Record>(text), record);
     };
     check(GenerationEnd{"closed", {}}, "format version: 1\ndecision: closed\n");
     check(GenerationStart{candidate, {}}, "format version: 1\nfirst: " + candidate + "\n");
     check(dropped, "format version: 1\ndecision: dropped\nroot id: " + root_a + "\n");
     check(replaced, "format version: 1\ndecision: successor\nroot id: " + root_b + "\nsuccessor: " + successor + "\n");
+    check(AfterDrop{"deleted", root_a, {}, {}}, "format version: 1\ndecision: deleted\nroot id: " + root_a + "\n");
+    check(RecoveryAttempt{root_a, {}}, "format version: 1\nroot id: " + root_a + "\n");
+    check(Mark{root_a, {}}, "format version: 1\nid: " + root_a + "\n");
+    check(RecoveryIndexEntry{"/t", {}}, "format version: 1\npath: /t\n", /*has_end_mark=*/ true);
     check(Predecessors{{{root_a, root_b, 16}, {root_b, root_b, 1}}, {}},
-        "format version: 1\npredecessor: " + root_a + "\t" + root_b + "\t16\npredecessor: " + root_b + "\t" + root_b + "\t1\nend\n");
+        "format version: 1\npredecessor: " + root_a + "\t" + root_b + "\t16\npredecessor: " + root_b + "\t" + root_b + "\t1\n",
+        /*has_end_mark=*/ true);
+
+    /// The hash is a part of the format. `lower(hex(reverse(sipHash128(...))))` calculates the same.
+    EXPECT_EQ(serializeRecord(GenerationEnd{"closed", {}}),
+        "format version: 1\ndecision: closed\nx-checksum: 624ae489c2a54662adeffe6b9de627d5\n");
+}
+
+/// Changes each bit of the object. Nothing may take it for another one.
+template <typename T>
+void expectEachChangeIsNoticed(const String & text)
+{
+    constexpr std::string_view optional_key = "x-checksum";
+    const auto key = text.rfind(String(optional_key) + ": ");
+    size_t accepted = 0;
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        for (size_t bit = 0; bit < 8; ++bit)
+        {
+            auto changed = text;
+            changed[i] = static_cast<char>(changed[i] ^ (1 << bit));
+            try
+            {
+                auto record = parseRecord<T>(changed);
+                ++accepted;
+                /// It is another key with `x-` now, and everything before it is as it was written.
+                EXPECT_TRUE(key != String::npos && i >= key + strlen("x-") && i < key + optional_key.size()) << i << " " << bit;
+                EXPECT_EQ(record.extensions.size(), 1);
+                record.extensions.clear();
+                EXPECT_EQ(serializeRecord(record), text);
+            }
+            catch (const Exception & e)
+            {
+                const bool is_version = i == strlen("format version: ");
+                EXPECT_TRUE(e.code() == ErrorCodes::CORRUPTED_DATA || (is_version && e.code() == ErrorCodes::UNKNOWN_FORMAT_VERSION))
+                    << i << " " << bit << " " << e.message();
+            }
+        }
+    }
+    EXPECT_EQ(accepted > 0, key != String::npos);
+}
+
+TEST(SharedMergeTreeRecoveryRecords, EachChangedBitIsNoticed)
+{
+    expectEachChangeIsNoticed<GenerationEnd>(serializeRecord(GenerationEnd{"closed", {}}));
+    expectEachChangeIsNoticed<GenerationStart>(serializeRecord(GenerationStart{candidate, {}}));
+    expectEachChangeIsNoticed<IncarnationEnd>(serializeRecord(replaced));
+    expectEachChangeIsNoticed<AfterDrop>(serializeRecord(AfterDrop{"deleted", root_a, {}, {}}));
+    expectEachChangeIsNoticed<RecoveryAttempt>(serializeRecord(RecoveryAttempt{root_a, {}}));
+    expectEachChangeIsNoticed<Mark>(serializeRecord(Mark{root_a, {}}));
+    expectEachChangeIsNoticed<RecoveryIndexEntry>(serializeRecord(RecoveryIndexEntry{"/t", {}}));
+    expectEachChangeIsNoticed<Predecessors>(serializeRecord(Predecessors{{{root_a, root_b, 16}}, {}}));
+    expectEachChangeIsNoticed<TableObject>(serializeRecord(TableObject{root_a, "/t", "/smt", root_b, 16, 1, {}}));
 }
 
 template <typename T>
@@ -499,8 +584,11 @@ TEST(SharedMergeTreeRecoveryRecords, Damaged)
 template <typename T>
 void expectNoShorterOne(const String & text)
 {
+    /// Without this line, an object without an end mark is complete, as an older version has written it.
+    const auto complete = text.ends_with("\nend\n") ? String::npos : text.rfind("x-checksum: ");
     for (size_t size = 0; size < text.size(); ++size)
-        EXPECT_THROW(parseRecord<T>(text.substr(0, size)), Exception) << size;
+        if (size != complete)
+            EXPECT_THROW(parseRecord<T>(text.substr(0, size)), Exception) << size;
     EXPECT_NO_THROW(parseRecord<T>(text));
 }
 
@@ -833,7 +921,10 @@ TEST(SharedMergeTreeRecoveryState, FirstStateOfARecovery)
         content.replace(position, from.size(), to);
         EXPECT_THROW(parseRecord<Record>(content), Exception) << content;
     };
-    auto check_state = [&](const String & from, const String & to) { check_replaced(text, from, to, &state); };
+    auto check_state = [&](const String & from, const String & to)
+    {
+        EXPECT_THROW(parseRecord<TableState>(changeContent(text, from, to)), Exception) << to;
+    };
     check_state("created: 1234\n", "");
     check_state("replica: r9\n", "");
     check_state("position: 0\n", "position: 1\n");
@@ -1071,13 +1162,9 @@ TEST_F(SharedMergeTreeRecoveredTree, Nodes)
 
 TEST_F(SharedMergeTreeRecoveredTree, NoDetachedPatchPart)
 {
-    auto text = serializeRecord(withSegment(makeRecoveredState(lost(), reservation, writer, {})));
-    const String name = "all_2_2_0";
-    const auto position = text.find(name);
-    ASSERT_NE(position, String::npos);
+    const auto text = serializeRecord(withSegment(makeRecoveredState(lost(), reservation, writer, {})));
     EXPECT_NO_THROW(parseRecord<TableState>(text));
-    text.replace(position, name.size(), "patch-x-all_2_2_0_4");
-    EXPECT_THROW(parseRecord<TableState>(text), Exception);
+    EXPECT_THROW(parseRecord<TableState>(changeContent(text, "all_2_2_0", "patch-x-all_2_2_0_4")), Exception);
 }
 
 /// The state of a recovered table can be lost too.
@@ -1230,26 +1317,30 @@ TEST(SharedMergeTreeRecoveryState, Formats)
 
     const auto state = withSegment(std::move(folded));
     const auto text = serializeRecord(state);
-    EXPECT_EQ(text,
+    const String content =
         "format version: 1\nincarnation: " + root_a + "\nfeature: recovery\ngeneration: 1\nposition: 2\nid: " + epoch_a + "-i1\n"
         "metadata version: 0\nmetadata: metadata 0\ncolumns: columns 0\nnext: 0\ntoken window: 100\nsegments: 1\n"
         "partition: all\t1\npart: all_0_0_0\t" + epoch_a + "-i0\t0\npart: all_1_1_0\t" + epoch_a + "-i1\t0\n"
         "token: x\tall_0_0_0\t" + epoch_a + "-i0\t0\ntoken: y\tall_1_1_0\t" + epoch_a + "-i1\t1\n"
-        "epoch: " + epoch_a + "\topen\t0\nepoch: " + creator + "\tclosed\t0\ncommitted: " + epoch_a + "-i0\ncommitted: " + epoch_a + "-i1\nend\n");
+        "epoch: " + epoch_a + "\topen\t0\nepoch: " + creator + "\tclosed\t0\ncommitted: " + epoch_a + "-i0\ncommitted: " + epoch_a + "-i1\n";
+    EXPECT_EQ(text, content + "checksum: " + sipHash128String(content) + "\nend\n");
     EXPECT_EQ(serializeRecord(parseRecord<TableState>(text)), text);
     expectNoShorterOne<TableState>(text);
     expectNoShorterOne<Segment>(segment_text);
-    auto change = [](String value, const String & from, const String & to) { return value.replace(value.find(from), from.size(), to); };
+    expectEachChangeIsNoticed<TableState>(text);
+    expectEachChangeIsNoticed<Segment>(segment_text);
+    /// The checksum is required here, no older version has written such an object.
+    EXPECT_THROW(parseRecord<TableState>(content + "end\n"), Exception);
     /// A part without a segment, above the last block, and an insert below the mark.
-    EXPECT_THROW(parseRecord<TableState>(change(text, "-i1\t0\n", "-i1\t1\n")), Exception);
-    EXPECT_THROW(parseRecord<TableState>(change(text, "partition: all\t1", "partition: all\t0")), Exception);
-    EXPECT_THROW(parseRecord<TableState>(change(text, "\topen\t0", "\topen\t1")), Exception);
+    EXPECT_THROW(parseRecord<TableState>(changeContent(text, "-i1\t0\n", "-i1\t1\n")), Exception);
+    EXPECT_THROW(parseRecord<TableState>(changeContent(text, "partition: all\t1", "partition: all\t0")), Exception);
+    EXPECT_THROW(parseRecord<TableState>(changeContent(text, "\topen\t0", "\topen\t1")), Exception);
     /// Without the list, the recovered table would not have its features.
-    EXPECT_THROW(parseRecord<TableState>(change(text, "feature: recovery\n", "")), Exception);
+    EXPECT_THROW(parseRecord<TableState>(changeContent(text, "feature: recovery\n", "")), Exception);
     /// This says that a newer server can read it, whatever else the feature changes.
     try
     {
-        parseRecord<TableState>(change(text, "generation: 1\nposition", "feature: future\nplace"));
+        parseRecord<TableState>(changeContent(text, "generation: 1\nposition", "feature: future\nplace"));
         FAIL() << "Accepted an unknown feature";
     }
     catch (const Exception & e)
@@ -1266,8 +1357,9 @@ TEST(SharedMergeTreeRecoveryState, Formats)
     EXPECT_EQ(serializeRecord(parsed), delta_text);
     EXPECT_EQ(parsed.entries.at(1).text, delta.entries[1].text);
     expectNoShorterOne<Delta>(delta_text);
+    expectEachChangeIsNoticed<Delta>(delta_text);
     /// A gap.
-    EXPECT_THROW(parseRecord<Delta>(change(change(delta_text, "to: 2", "to: 3"), "entry: 2", "entry: 3")), Exception);
+    EXPECT_THROW(parseRecord<Delta>(changeContent(changeContent(delta_text, "to: 2", "to: 3"), "entry: 2", "entry: 3")), Exception);
 }
 
 class SharedMergeTreeRecoveryChain : public SharedMergeTreeRecoveryObjectsTest

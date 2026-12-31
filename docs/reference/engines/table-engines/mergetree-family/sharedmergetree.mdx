@@ -381,6 +381,8 @@ Stop the servers first, also if you restore ClickHouse Keeper from a snapshot. A
    ```
 
    If no server has the table any more, run the statement in `attach_query` first, after you have checked it. If the statement says that the table is in use, find out by whom. Do not add `FORCE` to save time: it takes the table away from the servers that use it.
+
+   If the statement ends with `CORRUPTED_DATA` and the name of an object, this object is damaged, and nothing was changed. If your bucket keeps versions, bring back the last good version of the object and repeat the statement. Otherwise delete nothing, because all rows are still in the bucket.
 9. When all tables are recovered on this server, run the same statements on the others, one server after the other. No data is copied. Then compare the tables, see below, and decide about the unconfirmed inserts.
 10. Allow the deletion of objects again, after **all** tables were compared.
 11. The objects that only the lost table had stay in the bucket, and you pay for them. When you are sure that you need nothing from it any more, run this once for each recovered table. It needs the rights `SYSTEM RESTORE REPLICA` and `DROP TABLE`:

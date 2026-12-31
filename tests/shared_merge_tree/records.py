@@ -111,8 +111,12 @@ def unescape(value):
 
 
 def lines(data):
-    # Escaped files may contain arbitrary non-UTF-8 bytes.
     require(data.endswith(b"\n"), "truncated record")
+    # Objects of the recovery that older versions have written, too, can be without it.
+    optional = b"x-checksum: "
+    if optional in data:
+        data = verified(data, optional)
+    # Escaped files may contain arbitrary non-UTF-8 bytes.
     header, *body = data[:-1].decode(errors="surrogateescape").split("\n")
     require(header == "format version: 1", f"invalid header {header!r}")
     for line in body:
@@ -350,8 +354,19 @@ def read_start(data):
     return first
 
 
+def verified(data, key=b"checksum: "):
+    """An object of the recovery without its last line, which is a hash of everything before it."""
+    # Another version can end in another way.
+    require(data.startswith(b"format version: 1\n"), "invalid header of a recovery object")
+    content, _, _ = data.rpartition(key)
+    require(content.endswith(b"\n"), "missing checksum of a recovery object")
+    require(data == content + key + siphash128(content).encode() + b"\n", "wrong checksum of a recovery object")
+    return content
+
+
 def read_delta(data):
     """An object `delta-<generation>-<from>`. Returns the id of the entry before it, and the entries as they were in Keeper."""
+    data = verified(data)
     head, _, body = data.partition(b"\n\n")
     fields = record(lines(head + b"\n"), {"from id": 1, "to": 1}, repeated={"entry": 2})
     entries = {}
@@ -373,7 +388,7 @@ def read_state(data):
     end = b"end\n"
     require(data.endswith(b"\n" + end), "a recovery state that was cut")
     fields = record(
-        lines(data[: -len(end)]),
+        lines(verified(data[: -len(end)])),
         dict.fromkeys(
             (
                 "incarnation",
@@ -420,7 +435,7 @@ def read_segment(data):
     """An object `segment-...` with the records of parts. A state names the parts and the numbers of its segments."""
     end = b"end\n"
     require(data.endswith(b"\n" + end), "a recovery segment that was cut")
-    source = lines(data[: -len(end)])
+    source = lines(verified(data[: -len(end)]))
     parts = {}
     for line in source:
         require(line is not None and line[0] == "part" and len(line[1]) == 1, "expected a part in a segment")

@@ -179,7 +179,7 @@ SELECT path, state, last_write_time, parts, rows, detached_parts, last_error, at
 | You see | It means | What to do |
 |---|---|---|
 | `recoverable` | the table can be recovered, up to about `last_write_time` | go on |
-| `unknown` | an object is missing or damaged. `last_error` names it | bring back its last version, if the bucket keeps versions. Do not write it by hand and delete nothing. Ask somebody who knows the engine |
+| `unknown` | an object is missing or damaged. `last_error` names it | see [An object of the recovery is damaged](#an-object-of-the-recovery-is-damaged) |
 | `attempt` | somebody has begun to recover the table and has lost against another attempt | nothing |
 | the table is not there | it was created without recovery (step 4), or its disk was defined only in its statement, and no server has this statement any more | in the second case, define a disk with the same endpoint and prefix in the config of the server |
 
@@ -319,6 +319,21 @@ For example because somebody has removed them, and the other tables work. **Do n
 1. Deny `DeleteObject` as above. Make sure that this is the Keeper that the tables have always used, and not a copy of it.
 2. On each server that has such a table: `DETACH TABLE db.table` and `ATTACH TABLE db.table`, or restart the server. In a `Replicated` database only a restart is possible. If the nodes of the database are gone as well, go on with step 7 above after that.
 3. On one server: `SYSTEM RESTORE REPLICA db.table FORCE`. Here `FORCE` is right: without it, the statement refuses as long as any server uses another table of this Keeper. Repeat it on the other servers, and go on with step 10.
+
+### An object of the recovery is damaged
+
+`SYSTEM RESTORE REPLICA` reads everything that it needs before it changes anything. If one byte of an object is wrong, or if an object is missing, it stops with `CORRUPTED_DATA` and names the object, below `recovery/<incarnation>/`. Nothing was recovered or closed then, and you can repeat the statement when the object is repaired. **No object is left out by itself,** because nobody would know which rows are missing. **Copy the whole directory `recovery/<incarnation>` before you change anything in it, and delete nothing.**
+
+1. **Always first:** if the bucket keeps versions, bring back the last good version of this object, and repeat the statement.
+2. If it does not, it depends on the object:
+
+| Object | What you can do |
+|---|---|
+| `start-`, `generation-`, `end`, `after-drop`, `attempt-`, `table` | they contain a few known values and can be written by hand, without the line `x-checksum`. "Formats of recovery" in `RECOVERY.md` describes them. Let somebody do that who knows the engine |
+| `first-`, `base-`, `segment-`, `delta-` | there is no second copy in this version. The next steps say what is possible |
+
+3. **If Keeper still has the table,** nothing is lost, because Keeper knows all parts. Do this before you restart a server, because a table with a damaged delta is not loaded any more: create a new table, copy everything with `ALTER TABLE new ATTACH PARTITION ALL FROM old`, and exchange the names with `EXCHANGE TABLES`.
+4. **If Keeper has lost the table, this version cannot recover it.** Change and delete nothing: all its data is still in the bucket, and a later version could recover the table up to the entry before the damaged one. Until then load the rows from their source or from a backup, into a table with another path.
 
 ### Practise it
 

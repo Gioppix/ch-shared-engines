@@ -113,7 +113,7 @@ count_blobs "$first"
 is_registered "$first"
 
 # Another recovery of the first table has stopped after the second one had won.
-read_object "$first/table" | sed "s/$first/$other/" | write_object "$other/table"
+read_object "$first/table" | sed "/^x-checksum: /d; s/$first/$other/" | write_object "$other/table"
 read_object "$second/predecessors" | write_object "$other/predecessors"
 printf 'format version: 1\nroot id: %s\n' "$other" | write_object "$first/attempt-$other"
 

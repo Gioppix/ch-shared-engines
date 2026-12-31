@@ -200,6 +200,8 @@ template <> struct Codec<RegistryEntry>
 
 template <> struct Codec<TableObject>
 {
+    static constexpr auto checksum = RecordIO::Checksum::Optional;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("incarnation", r.incarnation);

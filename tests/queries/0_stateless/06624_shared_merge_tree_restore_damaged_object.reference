@@ -1,0 +1,41 @@
+-- the table was created and has a log
+first: '\`s\`' is '\`r\`'
+(CORRUPTED_DATA)
+The checksum of the record does not fit
+the object is named
+the objects are the same
+0
+delta: 'rows: 100' is 'rows: 101'
+(CORRUPTED_DATA)
+The checksum of the record does not fit
+the object is named
+the objects are the same
+0
+start: 'first: first-0' is 'first: first-1'
+(CORRUPTED_DATA)
+The checksum of the record does not fit
+the object is named
+the objects are the same
+0
+table: 'shards: 1' is 'shards: 2'
+(CORRUPTED_DATA)
+The checksum of the record does not fit
+the object is named
+the objects are the same
+0
+100	4950	a
+-- the table was recovered, so its state has a segment
+segment: 'rows: 100' is 'rows: 101'
+(CORRUPTED_DATA)
+The checksum of the record does not fit
+the object is named
+the objects are the same
+0
+predecessors: '\t' is ' '
+(CORRUPTED_DATA)
+The checksum of the record does not fit
+the object is named
+the objects are the same
+0
+100	4950	a
+101

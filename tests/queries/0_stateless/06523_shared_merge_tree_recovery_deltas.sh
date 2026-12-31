@@ -99,7 +99,8 @@ function write_other_delta()
     done
     header=$(IFS=,; echo "${numbers[*]}")
     sql "INSERT INTO FUNCTION s3('$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
-        SELECT concat('format version: 1\nfrom id: $id\nto: $((position + $#))', $header, '\n\n', $(IFS=,; echo "${texts[*]}"))"
+        SELECT concat(content, 'checksum: ', lower(hex(reverse(sipHash128(content)))), '\n')
+        FROM (SELECT concat('format version: 1\nfrom id: $id\nto: $((position + $#))', $header, '\n\n', $(IFS=,; echo "${texts[*]}")) AS content)"
 }
 
 function remove_object()

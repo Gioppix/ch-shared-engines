@@ -428,7 +428,7 @@ private:
         {
             if (attempt == recovery.right.successor)
                 continue;
-            if (const auto root = objects.tryRead<RootID>(getRecoveryAttemptName(attempt)))
+            if (const auto root = objects.tryRead<RecoveryAttempt>(getRecoveryAttemptName(attempt)))
                 has_attempts |= add_if_left(attempt, root->root_id, registry.shards);
         }
         if (recovery.right.is_deleted)
