@@ -32,8 +32,9 @@ function wait_for()
     echo "timeout: $1"
 }
 
+# With recovery, because only servers with such a table write marks.
 sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, old_parts_lifetime = 0,
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1, old_parts_lifetime = 0,
         cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "SYSTEM STOP CLEANUP t"
 for k in 1 2; do sql "INSERT INTO t VALUES ($k)"; done
