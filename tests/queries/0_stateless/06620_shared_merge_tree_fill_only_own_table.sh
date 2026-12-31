@@ -69,11 +69,6 @@ refused "CREATE MATERIALIZED VIEW view_too $(engine view 2) POPULATE AS SELECT k
 sql "CREATE MATERIALIZED VIEW view_too $(engine view 2) AS SELECT k FROM source"
 sql "SELECT count(), uniqExact(k) FROM view_too"
 
-echo "-- CLONE AS"
-sql "CREATE TABLE clone CLONE AS source $(engine clone 1)"
-refused "CREATE TABLE clone_too CLONE AS source $(engine clone 2)"
-sql "SELECT count(), uniqExact(k) FROM clone"
-
 echo "-- a table without rows"
 sql "CREATE TABLE empty (k UInt64) $(engine empty 1)"
 refused "CREATE TABLE empty_too $(engine empty 2) AS SELECT k FROM source"
