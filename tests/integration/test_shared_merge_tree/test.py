@@ -260,27 +260,26 @@ def test_size_limits_in_a_database_with_shards():
         """node1 executes the statement and creates a table. node2 gets there without executing the statement."""
         settings = {"distributed_ddl_task_timeout": 0}
         refusals = "SELECT sum(value) FROM system.errors WHERE name = 'TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT'"
-        seen = node2.query(refusals)
+        counts = [int(node2.query(refusals))]
         node2.query(f"SYSTEM ENABLE FAILPOINT {stop}")
         node1.query(f"{statement} SETTINGS max_table_size_to_drop = 100000", settings=settings)
         node1.query(f"CREATE TABLE shards.{next_table} (k UInt64) ENGINE = MergeTree ORDER BY k", settings=settings)
         # The table gets another size after the first and after the second attempt. A debug build also stops at the failpoint when it only
-        # checks the queue, so the number of stops is not the number of attempts.
-        inserts = 0
-        while inserts < 2:
+        # checks the queue, so not every stop is an attempt.
+        while len(counts) < 3:
             node2.query(f"SYSTEM WAIT FAILPOINT {stop} PAUSE", timeout=180)
-            now = node2.query(refusals)
-            if now != seen:
-                seen = now
-                inserts += 1
+            count = int(node2.query(refusals))
+            if count != counts[-1]:
+                counts.append(count)
                 node2.query("INSERT INTO shards.t SELECT number, randomString(1000) FROM numbers(100)")
             node2.query(f"SYSTEM NOTIFY FAILPOINT {stop}")
-        # The failpoint stays on. If the size was in the error, the three errors would differ. Then the database would not give up, and node2
-        # would stand still before the fourth attempt.
+        node2.query(f"SYSTEM DISABLE FAILPOINT {stop}")
+
         exists = f"EXISTS TABLE shards.{next_table}"
         node2.query_with_retry(exists, retry_count=180, sleep_time=1, check_callback=lambda result: result == "1\n")
         assert node2.query(exists) == "1\n"
-        node2.query(f"SYSTEM DISABLE FAILPOINT {stop}")
+        # If the size was in the error, only the errors from the third attempt on would be equal, and the database would need five attempts.
+        assert int(node2.query(refusals)) - counts[0] == 3 * (counts[1] - counts[0])
 
     try:
         for node, shard in ((node1, "s1"), (node2, "s2")):
