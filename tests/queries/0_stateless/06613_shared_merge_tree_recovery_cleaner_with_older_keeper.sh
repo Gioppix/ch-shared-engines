@@ -135,9 +135,8 @@ for table in with_recovery without_recovery; do
     sql "SYSTEM START CLEANUP $table"
 done
 for table in with_recovery without_recovery; do
-    # The part of the last insert. No sweep looks at a table with recovery yet, so its orphan stays as well.
-    left=$([[ $table == with_recovery ]] && echo 2 || echo 1)
-    wait_for "SELECT count() = $left FROM $(inserted $table)"
+    # The part of the last insert. The orphan goes in both tables.
+    wait_for "SELECT count() = 1 FROM $(inserted $table)"
     wait_for "SELECT value NOT LIKE '%error%' FROM system.zookeeper WHERE path = '$path/$table' AND name = 'last_cleaning'"
     sql "SELECT count(), sum(k) FROM $table"
 done

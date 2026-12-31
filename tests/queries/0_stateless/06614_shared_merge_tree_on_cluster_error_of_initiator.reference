@@ -1,0 +1,11 @@
+-- the reply is lost when the statement is put into the queue
+It is not known whether the query is in the queue
+KEEPER_EXCEPTION
+1
+-- the session ends while the server waits for the others
+KEEPER_EXCEPTION
+the servers of the cluster execute it nevertheless
+2
+-- this server does not have the table, but another one has executed the statement
+Of the 2 servers of the cluster, 1 have no error: each has executed the query or has only waited until another one had ended it. 0 have not finished it yet
+UNKNOWN_TABLE

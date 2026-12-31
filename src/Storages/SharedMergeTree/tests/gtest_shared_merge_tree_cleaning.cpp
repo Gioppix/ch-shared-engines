@@ -1148,13 +1148,22 @@ TEST_F(SharedMergeTreeCleaningTest, FeatureStopsSweep)
 
     const auto format = zk->get("/t/format");
     zk->set("/t/format", format + "feature: recovery draft\n");
-    EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
-    EXPECT_TRUE(table.readSweepTimes(*zk, first.joined).has_features);
+    EXPECT_EQ(find_orphans().size(), 1);
+    EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).feature_without_sweep);
+
+    /// The parts of the recovered table use the objects of this one.
+    zk->create("/t/replaced", "format version: 1\ngeneration: 1\n", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(errorOf([&] { find_orphans(); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    zk->remove("/t/replaced");
+    EXPECT_EQ(find_orphans().size(), 1);
 
     /// A newer server can keep objects for reasons that this one does not know.
     zk->set("/t/format", format + "feature: future\n");
     EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
     EXPECT_NE(errorOf([&] { table.readSweepTimes(*zk, first.joined); }), 0);
+    Format future;
+    future.features = {String(Format::recovery), "future"};
+    EXPECT_EQ(SharedMergeTreeKeeper::findFeatureWithoutSweep(future), "future");
 }
 
 TEST_F(SharedMergeTreeCleaningTest, TimesOfSweep)
