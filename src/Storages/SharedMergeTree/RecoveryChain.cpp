@@ -39,6 +39,19 @@ String randomID()
 /// The newest base, or the first state if there is none. A base is only written at the end of a delta of this chain, after `T/recovery` has
 /// reached it. So nothing has to be compared with the deltas before it. They may be missing, or a delayed request may have written
 /// one of them again, with an earlier or a later end than the deleted one had.
+StateName parseStateName(const String & name)
+{
+    try
+    {
+        return StateName::parse(name);
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("The directory of the recovery contains the object {}, which no server has written", name);
+        throw;
+    }
+}
+
 StateName findBeginning(const Names & names, const StateName & first)
 {
     StateName result = first;
@@ -46,7 +59,7 @@ StateName findBeginning(const Names & names, const StateName & first)
     {
         if (!name.starts_with("base-"))
             continue;
-        auto base = StateName::parse(name);
+        auto base = parseStateName(name);
         if (base.generation != first.generation || base.position <= first.position)
             continue;
         /// Two bases at one position have the same content.
@@ -557,6 +570,8 @@ bool isNeededAndDamaged(const SharedMergeTreeRecoveryObjects & objects, UInt64 g
         return true;
 
     std::optional<DamagedRecoveryObject> damaged;
+    if (name == "table")
+        return !tryReadUnlessDamaged<TableObject>(objects, name, damaged);
     const auto beginning = findBeginning(objects.list(), *first);
     if (name.starts_with("delta-"))
         return name >= getDeltaName(generation, beginning.position) && !tryReadUnlessDamaged<Delta>(objects, name, damaged);
@@ -588,7 +603,7 @@ void removeReplacedRecoveryObjects(
     {
         if (name != first->toString() && !name.starts_with("base-"))
             continue;
-        const auto state = StateName::parse(name);
+        const auto state = parseStateName(name);
         if (state.generation == generation && state.position < beginning.position && (!kept || state.position > *kept))
             kept = state.position;
     }

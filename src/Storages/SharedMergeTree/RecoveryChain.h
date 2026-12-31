@@ -72,7 +72,7 @@ struct RecoveryChainEnd
 /// Throws if a delta is damaged that begins at `position` or later: it can have entries that Keeper has lost.
 std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 position);
 
-/// Whether the chain needs this state, segment or delta, and cannot read it. Not if a newer base has replaced it.
+/// Whether a recovery needs this object, `table`, a state, a segment or a delta, and cannot read it. Not if a newer base has replaced it.
 bool isNeededAndDamaged(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, const String & name);
 
 /// Writes the state at the end of the chain as a new base, so that nobody needs the objects before it any more. `recovery` is `T/recovery`,

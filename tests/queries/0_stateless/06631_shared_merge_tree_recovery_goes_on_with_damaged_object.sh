@@ -124,6 +124,26 @@ repair
 wait_for "SELECT ($delay) = 0"
 sql "SELECT state, rows FROM system.shared_merge_tree_recoverable WHERE path = '$path/t'"
 
+echo "-- two are damaged, and the log names only the last one"
+sql "ALTER TABLE t ADD COLUMN e UInt64"
+damage 'delta-*'
+newest=$name newest_content=$content
+before=$(sql "SELECT _file FROM $(objects 'delta-*' One 'x UInt8') ORDER BY _file DESC LIMIT 1 OFFSET 1")
+damage "$before"
+before_content=$content
+sql "DETACH TABLE t"
+sql "ATTACH TABLE t"
+wait_for "SELECT ($delay) >= 1"
+name=$newest content=$newest_content
+repair
+# The server looks again every ten periods, so it has seen by then that this one is repaired.
+wait_for "SELECT ($delay) >= 25"
+sql "SELECT state FROM system.shared_merge_tree_recoverable WHERE path = '$path/t'"
+name=$before content=$before_content
+repair
+wait_for "SELECT ($delay) = 0"
+sql "SELECT state, rows FROM system.shared_merge_tree_recoverable WHERE path = '$path/t'"
+
 echo "-- a delta that Keeper does not know yet is damaged"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
 before=$(sql "SELECT count() FROM $(objects 'delta-*' One 'x UInt8')")

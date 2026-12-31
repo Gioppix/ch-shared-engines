@@ -758,8 +758,36 @@ void SharedMergeTreeRecovery::lookAtDamagedObject(const Joined & current)
         std::lock_guard lock(checked_mutex);
         name = damaged_object;
     }
-    if (isNeededAndDamaged(storage.getRecoveryObjects(current.table->getMarker().incarnation), generation, name))
+    const auto & incarnation = current.table->getMarker().incarnation;
+    const auto objects = storage.getRecoveryObjects(incarnation);
+    if (isNeededAndDamaged(objects, generation, name))
         return;
+
+    /// Often there is more than one, so read everything that a recovery needs. This happens only after a repair.
+    try
+    {
+        const auto table = objects.tryRead<TableObject>("table");
+        if (!table)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The object recovery/{}/table is missing", incarnation);
+        readRecoveryState(objects, *table, generation, [this]
+        {
+            if (stopped)
+                throw Exception(ErrorCodes::ABORTED, "The table is shut down");
+        });
+    }
+    catch (const DamagedRecoveryObjectException & e)
+    {
+        setDamagedObject(e.getObjectName());
+        LOG_ERROR(log, "The object {} of the recovery was repaired or replaced, but another one is damaged, so the table still cannot be recovered: {}",
+            name, e.message());
+        return;
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, fmt::format(
+            "The object {} of the recovery was repaired or replaced, but the rest cannot be read. Will look again", name));
+        return;
+    }
 
     std::lock_guard lock(checked_mutex);
     if (damaged_object != name)

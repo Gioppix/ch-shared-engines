@@ -8,6 +8,9 @@ unknown
 12	66
 -- it is repaired
 recoverable	12
+-- two are damaged, and the log names only the last one
+unknown
+recoverable	12
 -- a delta that Keeper does not know yet is damaged
 (TABLE_IS_READ_ONLY)
 0	14

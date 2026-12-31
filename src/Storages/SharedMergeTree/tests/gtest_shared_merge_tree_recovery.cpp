@@ -1993,6 +1993,20 @@ TEST_F(SharedMergeTreeRecoveryChain, NewestBase)
     EXPECT_EQ(read().beginning, base);
     expectState(6);
 
+    /// Somebody has left a copy under another name. The error has to say which object that is.
+    const auto copy = base + ".damaged";
+    std::ofstream(directory->path() + "/recovery/" + root_a + "/" + copy) << "x";
+    try
+    {
+        read();
+        ADD_FAILURE() << "There is a base with an unknown name";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_NE(e.message().find(copy), String::npos) << e.message();
+    }
+    remove(copy);
+
     /// Everything before it can be deleted.
     remove(first);
     remove(getDeltaName(1, 0));
