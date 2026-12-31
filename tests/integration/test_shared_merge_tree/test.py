@@ -259,12 +259,20 @@ def test_size_limits_in_a_database_with_shards():
     def refuse(statement, next_table):
         """node1 executes the statement and creates a table. node2 gets there without executing the statement."""
         settings = {"distributed_ddl_task_timeout": 0}
+        refusals = "SELECT sum(value) FROM system.errors WHERE name = 'TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT'"
+        seen = node2.query(refusals)
         node2.query(f"SYSTEM ENABLE FAILPOINT {stop}")
         node1.query(f"{statement} SETTINGS max_table_size_to_drop = 100000", settings=settings)
         node1.query(f"CREATE TABLE shards.{next_table} (k UInt64) ENGINE = MergeTree ORDER BY k", settings=settings)
-        for attempt in range(3):
+        # The table gets another size after the first and after the second attempt. A debug build also stops at the failpoint when it only
+        # checks the queue, so the number of stops is not the number of attempts.
+        inserts = 0
+        while inserts < 2:
             node2.query(f"SYSTEM WAIT FAILPOINT {stop} PAUSE", timeout=180)
-            if attempt > 0:
+            now = node2.query(refusals)
+            if now != seen:
+                seen = now
+                inserts += 1
                 node2.query("INSERT INTO shards.t SELECT number, randomString(1000) FROM numbers(100)")
             node2.query(f"SYSTEM NOTIFY FAILPOINT {stop}")
         # The failpoint stays on. If the size was in the error, the three errors would differ. Then the database would not give up, and node2
