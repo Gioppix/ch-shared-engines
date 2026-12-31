@@ -45,7 +45,7 @@ function register_as_dropped()
         FROM system.zookeeper WHERE path = '$root/tables' AND name = '$incarnation'")
     url=$(sed -E 's|([^:])/+|\1/|g' <<< "$url")
     # Nobody has decided that the table is deleted.
-    count_table_object="SELECT count() FROM s3('${url}recovery/$incarnation/{table,after-drop}', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
+    count_table_object="SELECT count() FROM s3('${url}recovery/$incarnation/*', 'clickhouse', 'clickhouse', 'One', 'x UInt8') WHERE _file IN ('table', 'after-drop')"
     sql "$count_table_object"
     sql "INSERT INTO system.zookeeper (name, path, value)
         SELECT name, '$root/dropped_tables', value FROM system.zookeeper WHERE path = '$root/tables' AND name = '$incarnation'"
