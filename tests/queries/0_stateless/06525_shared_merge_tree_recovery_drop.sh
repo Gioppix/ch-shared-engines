@@ -9,7 +9,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end; SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup"' EXIT
+trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_end; SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup;
+    SYSTEM DISABLE FAILPOINT smt_recovery_client_repeats_write"' EXIT
 
 # When the last replica of a table with recovery is dropped, the object storage gets the rest of the log and the end of the table, before
 # anything is removed from Keeper.
@@ -72,11 +73,14 @@ create a 2
 incarnation=$(get_incarnation a)
 prefix=$(get_prefix "$incarnation")
 sql "SELECT x = 'path: $root/a' FROM s3('$prefix/recovery_index/*/$incarnation', 'clickhouse', 'clickhouse', 'LineAsString', 'x String') WHERE x LIKE 'path: %'"
+# The end of an epoch and a join do not wait for the period, so without this a replica could write them before the `DROP`.
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write"
 sql "DETACH TABLE a_1; ATTACH TABLE a_1"
 sql "DROP TABLE a_1 SYNC"
 last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$root/a/log'")
 echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 sql "DROP TABLE a_2 SYNC"
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_client_repeats_write"
 echo "$(count_objects "recovery/$incarnation/delta-*") $(count_objects "recovery/$incarnation/end*")"
 [[ "$last" -gt 0 ]] || echo "the log has no entries"
 read_object "recovery/$incarnation/delta-*" | grep -xF "to: $last" | sed "s/$last/the last entry before the drop/"
@@ -91,10 +95,12 @@ function get_node()
     sql "SELECT value FROM system.zookeeper WHERE path = '$root/b${2:-}' AND name = '$1'"
 }
 older=$(get_node recovery)
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write"
 sql "DETACH TABLE b_1; ATTACH TABLE b_1"
 sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_end"
 sql "DROP TABLE b_1 SYNC" &
 wait_for "SELECT count() FROM system.zookeeper WHERE path = '$root/b' AND name LIKE 'dropping-%'"
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_client_repeats_write"
 create b 2 | grep -oF "Injected failure before the end of the dropped table" | head -n 1
 # Not on another disk: the end has to be where the objects are.
 sql "CREATE TABLE b_3 (k UInt64) ENGINE = SharedMergeTree('$root/b', '3') ORDER BY k
