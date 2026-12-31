@@ -79,7 +79,8 @@ public:
         std::unique_ptr<MergeTreeSettings> settings_,
         const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
         const String & create_query_without_secrets_,
-        const ZooKeeperMetadataTransactionPtr & database_transaction);
+        const ZooKeeperMetadataTransactionPtr & database_transaction,
+        bool is_filled_by_create);
 
     ~StorageSharedMergeTree() override;
 

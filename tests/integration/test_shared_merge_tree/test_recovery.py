@@ -276,7 +276,7 @@ def test_shard_is_down_for_too_many_statements():
     """The shard skips what it has missed. It must not take the changes away from the others then, and its log has to say what is lost."""
     path = "/clickhouse/databases/missed"
     for shard, node in enumerate((node1, node2), start=1):
-        node.query(f"CREATE DATABASE missed ENGINE = Replicated('{path}', 's{shard}', '{{replica}}') SETTINGS logs_to_keep = 1")
+        node.query(f"CREATE DATABASE missed ENGINE = Replicated('{path}', 's{shard}', '{{replica}}')")
     node1.query(
         "CREATE TABLE missed.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000"
@@ -297,8 +297,9 @@ def test_shard_is_down_for_too_many_statements():
     ):
         node1.query(f"ALTER TABLE missed.t {change}", settings={"distributed_ddl_task_timeout": 0, "mutations_sync": 1})
         entries.append(node1.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{path}/log'").strip())
-    # As the cleaner of the database does it after a while.
+    # As the cleaner of the database does it after a while. The first server has read the old value, so its own cleaner does not remove more.
     keeper = cluster.get_kazoo_client("zoo1")
+    keeper.set(f"{path}/logs_to_keep", b"1")
     for entry in keeper.get_children(f"{path}/log"):
         if entry <= entries[0]:
             keeper.delete(f"{path}/log/{entry}", recursive=True)
