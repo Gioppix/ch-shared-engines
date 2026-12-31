@@ -87,26 +87,34 @@ sql "ALTER TABLE t ADD COLUMN a UInt64"
 
 echo "-- the newest delta is damaged, and the session is new"
 damage 'delta-*'
+epoch=$(sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/t/members' AND name = 't'")
+session=$(sql "SELECT ephemeralOwner FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active'")
 sql "SYSTEM RECONNECT ZOOKEEPER"
-wait_for "SELECT is_readonly = 0 AND active_replicas = 1 FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
+# The replica gets this node only after the comparison with the object storage.
+wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/t/epochs/$epoch' AND name = 'active' AND ephemeralOwner != $session"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 sql "INSERT INTO t (k) VALUES (10)"
 show
 wait_for "SELECT ($delay) >= 3"
 wait_for "SYSTEM RELOAD ASYNCHRONOUS METRICS; SELECT value >= 3 FROM system.asynchronous_metrics WHERE metric = 'SharedMergeTreeMaxRecoveryDelay'"
 
 echo "-- the table was attached again"
+# The insert has written another delta. Now the damaged one is the newest again.
+repair
+sql "ALTER TABLE t ADD COLUMN b UInt64"
+damage 'delta-*'
 sql "DETACH TABLE t"
 sql "ATTACH TABLE t"
 sql "INSERT INTO t (k) VALUES (11)"
 show
 # This one waits until the object storage has it.
-sql "ALTER TABLE t ADD COLUMN b UInt64"
+sql "ALTER TABLE t ADD COLUMN c UInt64"
 sql "SELECT state FROM system.shared_merge_tree_recoverable WHERE path = '$path/t'"
 
 echo "-- another replica, and a copy"
-sql "CREATE TABLE t_2 (k UInt64, a UInt64, b UInt64) ENGINE = SharedMergeTree('$path/t', 't_2') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "CREATE TABLE t_2 (k UInt64, a UInt64, b UInt64, c UInt64) ENGINE = SharedMergeTree('$path/t', 't_2') ORDER BY k SETTINGS storage_policy = 's3_cache'"
 sql "SELECT count() FROM t_2"
-sql "CREATE TABLE copy (k UInt64, a UInt64, b UInt64) ENGINE = SharedMergeTree('$path/copy', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "CREATE TABLE copy (k UInt64, a UInt64, b UInt64, c UInt64) ENGINE = SharedMergeTree('$path/copy', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
 sql "ALTER TABLE copy ATTACH PARTITION ALL FROM t"
 sql "SELECT count(), sum(k) FROM copy"
 
@@ -133,7 +141,7 @@ sql "DETACH TABLE t"
 sql "ATTACH TABLE t"
 sql "INSERT INTO t (k) VALUES (13)"
 show
-sql "ALTER TABLE t ADD COLUMN c UInt64"
+sql "ALTER TABLE t ADD COLUMN d UInt64"
 sql "SELECT state, rows FROM system.shared_merge_tree_recoverable WHERE path = '$path/t'"
 
 echo "-- the table is dropped although the newest delta is damaged"
