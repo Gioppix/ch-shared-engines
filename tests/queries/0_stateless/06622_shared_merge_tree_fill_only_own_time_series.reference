@@ -2,6 +2,8 @@ refused
 -- no table is left from the refused statement
 5	4
 100	100
--- a plain CREATE joins it, and another path is free
+-- a plain CREATE joins it, and INSERT adds rows
 100	100
+200	200
+-- another path is free
 100	100

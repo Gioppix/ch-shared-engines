@@ -27,18 +27,25 @@ function engine()
         METRIC FAMILIES INNER ENGINE = SharedReplacingMergeTree('$path/$1/metric_families', '$2') $settings"
 }
 
-rows="SELECT 'm' AS metric_name, map('env', 'prod') AS tags, [(toDateTime64(100 + number, 3), toFloat64(number))] AS samples,
-    '' AS metric_family, '' AS type, '' AS unit, '' AS help FROM numbers(100)"
+function rows()
+{
+    echo "SELECT 'm' AS metric_name, map('env', 'prod') AS tags, [(toDateTime64($1 + number, 3), toFloat64(number))] AS samples,
+        '' AS metric_family, '' AS type, '' AS unit, '' AS help FROM numbers(100)"
+}
 
-sql "CREATE TABLE first $(engine same 1) AS $rows"
-output=$(sql "CREATE TABLE repeated $(engine same 2) AS $rows")
+sql "CREATE TABLE first $(engine same 1) AS $(rows 100)"
+output=$(sql "CREATE TABLE repeated $(engine same 2) AS $(rows 100)")
 [[ $output == *"already exists, so this statement cannot fill it"*"(REPLICA_ALREADY_EXISTS)"* ]] && echo "refused" || echo "not refused: $output"
 echo "-- no table is left from the refused statement"
 sql "SELECT count(), countIf(name LIKE '.inner_id.%') FROM system.tables WHERE database = currentDatabase()"
 sql "SELECT count(), uniqExact(timestamp) FROM timeSeriesSamples(first)"
 
-echo "-- a plain CREATE joins it, and another path is free"
+echo "-- a plain CREATE joins it, and INSERT adds rows"
 sql "CREATE TABLE joined $(engine same 2)"
 sql "SELECT count(), uniqExact(timestamp) FROM timeSeriesSamples(joined)"
-sql "CREATE TABLE other $(engine other 1) AS $rows"
+sql "INSERT INTO joined $(rows 200)"
+sql "SELECT count(), uniqExact(timestamp) FROM timeSeriesSamples(joined)"
+
+echo "-- another path is free"
+sql "CREATE TABLE other $(engine other 1) AS $(rows 100)"
 sql "SELECT count(), uniqExact(timestamp) FROM timeSeriesSamples(other)"
