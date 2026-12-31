@@ -76,7 +76,8 @@ sql "DROP TABLE default.$second SYNC"
 echo "-- a view that is left from an inner table of a dropped TimeSeries table, in a database without UUIDs"
 series="ENGINE = TimeSeries SETTINGS version = 9, store_time_ranges = 0, recent_samples_ttl_seconds = 0
     SAMPLES INNER ENGINE = Memory TAGS INNER ENGINE = Memory METRIC FAMILIES INNER ENGINE = Memory"
-samples="SELECT 'm' AS metric_name, [(toDateTime64(number, 3), toFloat64(number))] AS samples FROM numbers(10)"
+samples="SELECT 'm' AS metric_name, map('env', 'prod') AS tags, [(toDateTime64(100 + number, 3), toFloat64(number))] AS samples,
+    '' AS metric_family, '' AS type, '' AS unit, '' AS help FROM numbers(10)"
 sql "CREATE DATABASE $memory ENGINE = Memory"
 sql "CREATE TABLE $memory.series $series"
 sql "CREATE MATERIALIZED VIEW waits TO $first AS SELECT toUInt64(value) AS k FROM $memory.\`.inner.samples.series\`"
