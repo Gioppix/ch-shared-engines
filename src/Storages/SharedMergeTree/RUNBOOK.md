@@ -333,7 +333,7 @@ For example because somebody has removed them, and the other tables work. **Do n
 | `start-`, `generation-`, `end`, `after-drop`, `attempt-`, `table` | they contain a few known values and can be written by hand, without the line `x-checksum`. "Formats of recovery" in `RECOVERY.md` describes them. Let somebody do that who knows the engine |
 | `first-`, `base-`, `segment-`, `delta-` | there is no second copy in this version. The next steps say what is possible |
 
-3. **If Keeper still has the table,** nothing is lost, because Keeper knows all parts. Do this before you restart a server, because a table with a damaged delta is not loaded any more: create a new table, copy everything with `ALTER TABLE new ATTACH PARTITION ALL FROM old`, and exchange the names with `EXCHANGE TABLES`.
+3. **If Keeper still has the table,** nothing is lost, because Keeper knows all parts. Do this before you restart a server, because a table with a damaged delta is not loaded any more: stop the inserts, create a new table, copy everything with `ALTER TABLE new ATTACH PARTITION ALL FROM old`, compare the number of rows, and exchange the names with `EXCHANGE TABLES`. The damaged table still accepts inserts, and what arrives after the copy stays there. The copy does not contain detached parts, and after a recovery these can be unconfirmed inserts. So look at `system.detached_parts` of the old table, and decide about them before you drop it.
 4. **If Keeper has lost the table, this version cannot recover it.** Change and delete nothing: all its data is still in the bucket, and nothing deletes it. A later version could bring back what is still known. Until then load the rows from their source or from a backup, into a table with another path.
 
 ### Practise it
