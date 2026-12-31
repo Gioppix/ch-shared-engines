@@ -121,9 +121,12 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
         {
             if (reads[i].error == Error::ZNONODE)
             {
+                /// What comes before a lost entry can still be written. The next read begins with the lost one.
+                if (!last_entry && !result->entries.empty())
+                    return std::move(*result);
                 for (size_t j = i + 1; j < paths.size(); ++j)
                     if (reads[j].error == Error::ZOK)
-                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing, but {} exists", paths[i], paths[j]);
+                        throw LostLogEntryException(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing, but {} exists", paths[i], paths[j]);
                 return std::move(*result);
             }
             checkRead(reads[i], paths[i]);
@@ -146,12 +149,41 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
     }
 }
 
-std::optional<Int64> SharedMergeTreeKeeper::findTimeOfEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const
+std::optional<SharedMergeTreeKeeper::FoundEntry> SharedMergeTreeKeeper::findEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const
 {
     Coordination::Stat stat;
-    if (!keeper.exists(logPath(position + 1), &stat))
+    if (keeper.exists(logPath(position + 1), &stat))
+        return FoundEntry{.number = position + 1, .time_ms = stat.ctime};
+
+    /// The log ends there, or entries are lost.
+    std::optional<Int64> next;
+    Strings names;
+    /// If this node is missing, somebody is removing the table.
+    keeper.tryGetChildren(logPath(), names);
+    for (const auto & name : names)
+        if (const auto number = parseLogName(name); number > position && (!next || number < *next))
+            next = number;
+    if (!next || !keeper.exists(logPath(*next), &stat))
         return {};
-    return stat.ctime;
+    return FoundEntry{.number = *next, .time_ms = stat.ctime};
+}
+
+void SharedMergeTreeKeeper::checkHasEntryAfter(zkutil::ZooKeeper & keeper, Int64 marker_czxid, Int64 position, Int64 last) const
+{
+    chassert(position < last);
+    /// One request shows one state.
+    const Strings paths{markerPath(), recoveryPath(), replacedPath(), logPath(position + 1)};
+    auto reads = keeper.tryGet(paths);
+    for (size_t i = 0; i < paths.size(); ++i)
+        if (reads[i].error != Error::ZNONODE)
+            checkRead(reads[i], paths[i]);
+    auto exists = [&](size_t i) { return reads[i].error == Error::ZOK; };
+    if (!exists(0) || reads[0].stat.czxid != marker_czxid || !exists(1) || exists(2) || exists(3))
+        return;
+    const auto recovery = parseRecord<Recovery>(reads[1].data);
+    if (recovery.state == "on" && recovery.position == position)
+        throw LostLogEntryException(ErrorCodes::CORRUPTED_DATA,
+            "The log entry {} is missing, although the entry {} was committed", paths[3], last);
 }
 
 bool SharedMergeTreeKeeper::advanceRecovery(

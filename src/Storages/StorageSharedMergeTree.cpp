@@ -271,6 +271,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
                 return recovery->finishDroppedTable(keeper, *opened.table, opened.marker_czxid, check_cancelled);
             },
             .has_recovery_problem = [this] { return recovery->hasProblem(); },
+            .find_foreign_deletion = [this](const auto & joined) { return recovery->findForeignDeletion(joined, getCheckCancelled()); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
@@ -1081,8 +1082,8 @@ StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() c
         if (joined->table->hasRecovery())
         {
             const auto recovery_record = parseRecord<Recovery>(joined->keeper->get(joined->table->recoveryPath()));
-            const auto since = joined->table->findTimeOfEntryAfter(*joined->keeper, recovery_record.position);
-            res.recovery_delay = std::max(since ? SharedMergeTreeRecovery::getSecondsSince(*since) : 0, recovery->getDamagedSeconds());
+            const auto missing = joined->table->findEntryAfter(*joined->keeper, recovery_record.position);
+            res.recovery_delay = std::max(missing ? SharedMergeTreeRecovery::getSecondsSince(missing->time_ms) : 0, recovery->getDamagedSeconds());
         }
     }
     catch (const Coordination::Exception & e)
@@ -1187,6 +1188,9 @@ void StorageSharedMergeTree::getStatus(ReplicatedTableStatus & res, bool with_zk
     res.columns_version = metadata_snapshot->metadata_version;
     res.absolute_delay = getAbsoluteDelay();
     res.zookeeper_exception = session->getReadonlyReason();
+    /// The table works, but nobody would look for the reason why it cannot be recovered any more.
+    if (res.zookeeper_exception.empty())
+        res.zookeeper_exception = recovery->getLostEntry();
     res.log_pointer = joined ? updater->getPosition() + 1 : 0;
     res.queue.queue_size = static_cast<UInt32>(updater->getUnopenedCount());
     res.queue.last_queue_update = static_cast<UInt32>(updater->getLastUpdateTime());

@@ -520,7 +520,7 @@ void SharedMergeTreeCleaner::run()
         const bool is_requested = [&]
         {
             std::lock_guard lock(mutex);
-            return is_full_round_requested;
+            return is_full_round_requested || is_sweep_requested || is_sweep_requested_now;
         }();
         if (is_requested)
             scheduleRequestedRun(look_delay_ms);

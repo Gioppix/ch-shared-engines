@@ -1176,7 +1176,10 @@ From then on nothing written under that epoch can be committed, and cleaning no 
 **A read that finds an object missing looks at its own epoch before it reports**, that is the one under which the query took its parts, not the current one of the table: the same process can have joined again meanwhile. It reads the epoch in one session after `sync`. A Keeper node that lags could still show a closed epoch as open, and a legal delete would be reported as damage. Otherwise a query that has only lost its protection looks like lost data, for the operator and for every checker.
 
 - The epoch is closed, or the incarnation is gone: `TABLE_IS_READ_ONLY`, the same error as for every query under a closed epoch, with the reason. A client can repeat the query, on this replica after it has joined again or on another one.
-- The epoch is open: an object of a live part is missing. That is damage: `CORRUPTED_DATA`, with the name of the part and the key.
+- The epoch is open: nobody of this Keeper was allowed to delete the object. But if a table with recovery was recovered in another Keeper, its servers delete objects without asking here. A recovery closes the generation before that, so the query reads `T/replaced`, `end` and the end of the generation (`RECOVERY.md`), for 10 seconds at most.
+    - One of them says that the table was recovered or dropped: `TABLE_IS_READ_ONLY`, with the reason. The whole table stops then as well, and for that this read can create `T/replaced`.
+    - None of them does, or the table has no recovery: an object of a live part is missing. That is damage: `CORRUPTED_DATA`, with the name of the part and the key.
+    - The object storage gives no answer: `ABORTED`. The error says that it is not known whether data is lost.
 - Keeper cannot be asked: `KEEPER_EXCEPTION`. The error says that the part cannot be read and that the reason is not known, because the epoch could not be checked.
 
 The audit and the checker of histories accept the first error only for a query whose epoch was closed before it ended. No other missing object is ever legal.
@@ -1300,7 +1303,7 @@ Joining a table with 100,000 parts: about 40 MB from Keeper and 100,000 `GET` re
 | Column | Meaning for this engine |
 |---|---|
 | `is_leader`, `can_become_leader` | the replica has joined; always 1 |
-| `is_readonly`, `readonly_start_time`, `zookeeper_exception` | not joined, since when, and why |
+| `is_readonly`, `readonly_start_time`, `zookeeper_exception` | not joined, since when, and why. For a table that works, `zookeeper_exception` names an entry of the log that Keeper has lost before the object storage had it (`RECOVERY.md`) |
 | `log_pointer`, `log_max_index` | position + 1; head of the log |
 | `absolute_delay` | age of the oldest entry that is not applied, 0 at the head. If nobody has read it yet, the time since the watch on it has fired, so it also grows if the updater gets no thread. Without a session, the time since the last answer of Keeper |
 | `queue_size` | live parts that are not opened yet |

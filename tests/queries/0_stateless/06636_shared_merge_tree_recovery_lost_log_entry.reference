@@ -1,0 +1,36 @@
+-- one entry is lost
+a replica that runs
+(CORRUPTED_DATA)
+after a restart it has everything, and only the object storage lacks something
+2
+3
+1
+the statements are committed, and are not repeated
+(ABORTED)
+The statement has changed the table before this error, completely or in part, so it is not executed again
+4
+(UNKNOWN_STATUS_OF_TRANSACTION)
+1
+a copy, and the end of the table
+(CORRUPTED_DATA)
+0
+4	10
+-- many entries are lost
+a replica that runs
+(CORRUPTED_DATA)
+after a restart it has everything, and only the object storage lacks something
+2
+3
+1
+the statements are committed, and are not repeated
+(ABORTED)
+The statement has changed the table before this error, completely or in part, so it is not executed again
+4
+(UNKNOWN_STATUS_OF_TRANSACTION)
+1
+a copy, and the end of the table
+(CORRUPTED_DATA)
+0
+4	10
+-- nothing is left in this place
+0

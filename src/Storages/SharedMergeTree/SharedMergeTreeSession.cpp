@@ -293,9 +293,26 @@ std::exception_ptr SharedMergeTreeSession::explainMissingObject(const String & p
     switch (status)
     {
         case EpochStatus::Open:
+        {
+            std::optional<String> reason;
+            try
+            {
+                reason = callbacks.find_foreign_deletion(Joined{getKeeper(), protector->table, protector->epoch, /*attempts=*/ {}});
+            }
+            catch (...) // Ok: the message has the reason
+            {
+                return std::make_exception_ptr(Exception(ErrorCodes::ABORTED,
+                    "An object of the part {} is missing. It is not known whether data is lost, or whether the table was recovered in another "
+                    "Keeper and the object was deleted there ({}): {}", part_name, getCurrentExceptionMessage(/*with_stacktrace=*/ false), error));
+            }
+            if (reason)
+                return std::make_exception_ptr(Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                    "An object of the part {} is missing, and somebody outside of this Keeper was allowed to delete it. {}: {}",
+                    part_name, *reason, error));
             return std::make_exception_ptr(Exception(ErrorCodes::CORRUPTED_DATA,
                 "An object of the part {} is missing, although the epoch {} of this replica is open, so nobody was allowed to delete it. "
                 "Data is lost: {}", part_name, epoch, error));
+        }
         case EpochStatus::Closed:
             return describe_closed(fmt::format("the epoch {} of the replica was closed", epoch));
         case EpochStatus::Lost:

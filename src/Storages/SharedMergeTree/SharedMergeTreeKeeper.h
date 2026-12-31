@@ -5,6 +5,7 @@
 #include <Storages/SharedMergeTree/RecoveryState.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 
+#include <Common/Exception.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
@@ -42,6 +43,20 @@ public:
 private:
     String partition;
     Int64 base;
+};
+
+/// Keeper has lost an entry of the log that the object storage still needs: a later one was committed. It does not come back by itself.
+class LostLogEntryException : public Exception
+{
+public:
+    using Exception::Exception;
+
+    LostLogEntryException * clone() const override { return new LostLogEntryException(*this); }
+    void rethrow() const override { throw *this; } /// NOLINT(bugprone-exception-copy-constructor-throws,cert-err60-cpp)
+
+private:
+    const char * name() const noexcept override { return "DB::LostLogEntryException"; }
+    const char * className() const noexcept override { return "DB::LostLogEntryException"; }
 };
 
 /// One table incarnation. A caller supplies the same session throughout an operation.
@@ -220,11 +235,23 @@ public:
     };
     /// Reads one entry after the other until the limit, or until `last_entry` if it is given. `T/replaced` is read together with the last
     /// ones, so if it did not exist, all of them are from before. `marker_czxid` is the one of the table that was opened.
+    /// If an entry is lost, this returns the ones before it. Without any, or with `last_entry`, it throws `LostLogEntryException`, but only
+    /// if a later one is in the same request.
     RecoveryLog readRecoveryLog(
         zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry = {},
         LogOf log_of = LogOf::Table, const std::optional<ExpectedRecoveryLog> & expected = {}) const;
-    /// When the first entry after `position` was committed, in milliseconds by the clock of Keeper. Nothing if there is none.
-    std::optional<Int64> findTimeOfEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const;
+    struct FoundEntry
+    {
+        Int64 number = 0;
+        /// When it was committed, in milliseconds by the clock of Keeper.
+        Int64 time_ms = 0;
+    };
+    /// The first entry after `position`. Nothing if there is none. Nobody removes the entries after the position of `T/recovery`, so if it is
+    /// that one and the next entry is another one, Keeper has lost what was between them. Only then the log is listed, or at its end.
+    std::optional<FoundEntry> findEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const;
+    /// Throws `LostLogEntryException` if the entry after `position` is missing. Only for a `last` after it that was committed, and after a `sync`.
+    /// Does nothing if `T/recovery` has another position by now, or if the table was dropped or has stopped.
+    void checkHasEntryAfter(zkutil::ZooKeeper & keeper, Int64 marker_czxid, Int64 position, Int64 last) const;
     /// After the object storage has got the entries up to `position`. Returns false if somebody else was faster.
     bool advanceRecovery(
         zkutil::ZooKeeper & keeper, Int64 marker_czxid, const RecoveryLog & read, Int64 position, const String & id,
