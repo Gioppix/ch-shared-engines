@@ -10,9 +10,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # sequential consistency the other one must too. Neither waits for a sync.
 
 for replica in 1 2; do
-    # Each part is one object and there are no merges, because the merge gate compares the number of objects.
+    # Each part is one object, there are no merges and no recovery, because the merge gate compares the number of objects.
     $CLICKHOUSE_CLIENT -q "CREATE TABLE r$replica (writer UInt8, n UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/t', '$replica') ORDER BY n
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
 done
 
 function insert_and_read()

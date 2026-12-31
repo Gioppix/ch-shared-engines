@@ -447,7 +447,8 @@ private:
     UInt64 getMaxLogEntries() const;
     /// After the commit of a statement: returns when the object storage has the entry, if the table can be recovered from it.
     void waitForRecovery(Int64 entry) const;
-    /// As long as the table has not been checked since the start of the server, only the setting is known.
+    /// As long as the table has not been checked since the start of the server, only the setting is known. It is on by default, so then this is
+    /// also true for a table without recovery.
     bool hasRecovery() const;
     /// For a statement of a `Replicated` database that has found nothing to do, maybe because an earlier one was not confirmed. The worker of
     /// the database waits before it reports the statement. Does nothing if there is no transaction, or if it was committed.

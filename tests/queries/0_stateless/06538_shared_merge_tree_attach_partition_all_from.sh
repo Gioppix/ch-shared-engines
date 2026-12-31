@@ -28,7 +28,7 @@ function show()
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 columns="p UInt8, k UInt64, v UInt64, s String"
 settings="min_bytes_for_full_part_storage = 1, min_rows_for_full_part_storage = 0, min_bytes_for_wide_part = 0"
-shared="$settings, storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, enable_block_number_column = 1"
+shared="$settings, storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1, enable_block_number_column = 1"
 sql "CREATE TABLE source ($columns) ENGINE = ReplacingMergeTree PARTITION BY p ORDER BY (p, k) SETTINGS $settings"
 sql "SYSTEM STOP MERGES source"
 for table in t moved; do

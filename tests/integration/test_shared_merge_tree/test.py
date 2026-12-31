@@ -31,7 +31,7 @@ cluster = ClickHouseCluster(__file__)
 for replica in (1, 2):
     cluster.add_instance(
         f"node{replica}",
-        main_configs=["configs/storage.xml", "configs/cluster.xml"],
+        main_configs=["configs/storage.xml", "configs/cluster.xml", "configs/without_recovery.xml"],
         macros={"replica": str(replica)},
         with_minio=True,
         with_zookeeper=True,

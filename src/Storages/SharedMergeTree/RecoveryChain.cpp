@@ -63,7 +63,7 @@ void append(RecoveryChain & chain, Delta && delta)
             "The recovery chain that begins with {} has the entry {} at position {}, but the next delta begins after the entry {} at position {}",
             chain.beginning, chain.id, chain.position, delta.from_id, delta.entries.front().number - 1);
     chain.position = delta.entries.back().number;
-    chain.id = parseRecord<LogEntry>(delta.entries.back().text).id;
+    chain.id = parseEntryOfDelta(delta.entries.back().text).id;
     chain.deltas.emplace_back(std::move(delta));
 }
 
@@ -253,7 +253,7 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
             if (const auto delta = objects.tryRead<Delta>(last))
             {
                 end = delta->entries.back().number;
-                result.id = parseRecord<LogEntry>(delta->entries.back().text).id;
+                result.id = parseEntryOfDelta(delta->entries.back().text).id;
             }
         }
         else if (const auto state = objects.tryRead<TableState>(beginning.toString()))
@@ -293,7 +293,7 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
                     throw Exception(ErrorCodes::CORRUPTED_DATA, "{} does not begin after the entry {}",
                         getDeltaName(generation, last_position), last_id);
                 last_position = delta->entries.back().number;
-                last_id = parseRecord<LogEntry>(delta->entries.back().text).id;
+                last_id = parseEntryOfDelta(delta->entries.back().text).id;
                 for (auto & entry : delta->entries)
                     result.entries.push_back(std::move(entry));
             }
@@ -545,7 +545,7 @@ FoldedState RecoveryChain::fold(UInt64 token_window) &&
         /// Free it as soon as it is applied, because the records in the result need as much memory again.
         const auto delta = std::move(next);
         for (const auto & entry : delta.entries)
-            result.apply(entry.number, parseRecord<LogEntry>(entry.text));
+            result.apply(entry.number, parseEntryOfDelta(entry.text));
     }
     return std::move(result).finish();
 }

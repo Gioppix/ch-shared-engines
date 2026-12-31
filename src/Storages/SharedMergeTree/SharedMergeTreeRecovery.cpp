@@ -233,7 +233,10 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
     zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid)
 {
     if (!table.hasRecovery())
+    {
+        was_checked = true;
         return {};
+    }
 
     std::optional<Problem> result;
     try
@@ -249,8 +252,13 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             last_look_for_end_ns = compared->look_ns;
             base_position = compared->base_position;
             deltas_after_base = compared->deltas_after_base;
-            position = compared->position;
+            {
+                std::lock_guard lock(checked_mutex);
+                checked_incarnation = table.getMarker().incarnation;
+                position = compared->position;
+            }
             generation = compared->generation;
+            was_checked = true;
             storage.showSignOfLife();
         }
     }
@@ -463,31 +471,48 @@ void SharedMergeTreeRecovery::compareBeforeSweep(const Joined & current)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The recovery of the table is not on, so the objects that seem to belong to nobody stay");
 }
 
-bool SharedMergeTreeRecovery::lacksJoin(const Joined & current) const
+void SharedMergeTreeRecovery::advancePosition(const String & incarnation, Int64 new_position)
 {
-    const auto read = current.table->readRecoveryLog(*current.keeper, current.epoch.marker_czxid, max_bytes_in_delta);
-    return std::ranges::any_of(read.entries, [](const auto & entry)
-    {
-        if (entry.number <= first_join_entry)
-            return false;
-        const auto type = parseRecord<LogEntry>(entry.text).type;
-        return type == "empty" || type == "close epoch";
-    });
+    std::lock_guard lock(checked_mutex);
+    if (checked_incarnation == incarnation && position < new_position)
+        position = new_position;
 }
 
-bool SharedMergeTreeRecovery::writeDelta(const Joined & current)
+std::optional<Int64> SharedMergeTreeRecovery::findMissingJoin(const Joined & current) const
+{
+    const auto read = current.table->readRecoveryLog(*current.keeper, current.epoch.marker_czxid, max_bytes_in_delta);
+    std::optional<Int64> result;
+    for (const auto & entry : read.entries)
+    {
+        if (entry.number <= first_join_entry)
+            continue;
+        const auto type = parseRecord<LogEntry>(entry.text).type;
+        if (type == "empty" || type == "close epoch")
+            result = entry.number;
+    }
+    /// More than one delta is missing, and a join can be behind the entries that were read. To write all is not more work than to read all.
+    if (const auto newest = storage.updater->getNewestEntry(); !read.entries.empty() && read.entries.back().number < newest)
+        result = newest;
+    return result;
+}
+
+bool SharedMergeTreeRecovery::writeDelta(const Joined & current, Int64 last_entry, std::optional<Int32> * seen)
 {
     auto & keeper = *current.keeper;
     const auto & table = *current.table;
     const auto marker_czxid = current.epoch.marker_czxid;
 
-    auto read = table.readRecoveryLog(keeper, marker_czxid, max_bytes_in_delta);
+    auto read = table.readRecoveryLog(keeper, marker_czxid, max_bytes_in_delta, /*last_entry=*/ {}, SharedMergeTreeKeeper::LogOf::Table,
+        SharedMergeTreeKeeper::ExpectedRecoveryLog{.position = position, .last_entry = last_entry});
     if (read.is_replaced)
         throwReplaced();
     if (read.recovery.state != "on" || read.recovery.generation != generation)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The recovery of the table is {} in the generation {} instead of on in {}",
             read.recovery.state, read.recovery.generation, generation.load());
     position = read.recovery.position;
+    /// Another replica has written a delta, and no entry has come since that would have shown it.
+    if (seen && std::exchange(*seen, read.version) != read.version)
+        return false;
     if (read.entries.empty())
         return false;
 
@@ -531,6 +556,8 @@ bool SharedMergeTreeRecovery::writeDelta(const Joined & current)
     if (table.advanceRecovery(keeper, marker_czxid, read, last, parseRecord<LogEntry>(delta.entries.back().text).id))
     {
         position = last;
+        if (seen)
+            *seen = read.version + 1;
         last_written = last;
         ++deltas_after_base;
         LOG_DEBUG(log, "The object storage has the log up to the entry {}", last);
@@ -639,7 +666,7 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
             {
                 const ThreadGroupSwitcher switcher(
                     makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
-                if (current && writeDelta(*current))
+                if (current && writeDelta(*current, std::max(entry, storage.updater->getNewestEntry())))
                 {
                     failures = 0;
                     continue;
@@ -705,40 +732,57 @@ void SharedMergeTreeRecovery::run()
         const auto current = storage.session->tryGetJoined();
         /// Before anything is read, because a statement can set it again meanwhile.
         const bool may_be_urgent = current && may_lack_join.exchange(false);
+        if (current && seen_epoch != current->epoch.epoch)
+        {
+            seen_epoch = current->epoch.epoch;
+            seen_version.reset();
+            since_seen.restart();
+        }
         if (current && storage.updater->getPosition() > position)
         {
-            Coordination::Stat stat;
-            const auto recovery = parseRecord<Recovery>(current->keeper->get(current->table->recoveryPath(), &stat));
-            position = recovery.position;
-            /// Before the attempt to write, which can take long if the object storage does not answer.
-            if (missing_entry != recovery.position + 1 || !missing_since_ms)
+            /// Every replica looks at this, and the first one that sees no progress for long enough writes. After that, the others see
+            /// progress, so it is always the same one as long as it lives.
+            const auto seen = storage.updater->tryGetSeenRecovery(seen_epoch);
+            if (seen && (!seen_version || *seen_version < seen->version))
             {
-                missing_since_ms = current->table->findTimeOfEntryAfter(*current->keeper, recovery.position).value_or(0);
-                missing_entry = recovery.position + 1;
-            }
-            /// Every replica looks at this, and the first one that sees no progress for a whole period writes. After that, the others
-            /// see progress, so it is always the same one as long as it lives. Only a join does not wait: if Keeper starts with a copy from
-            /// before it, a `DROP TABLE` on another replica has to find it in the object storage.
-            const bool is_urgent = may_be_urgent && lacksJoin(*current);
-            if (!is_urgent && seen_version != stat.version)
-            {
-                seen_version = stat.version;
+                seen_version = seen->version;
                 since_seen.restart();
+                advancePosition(current->table->getMarker().incarnation, parseRecord<Recovery>(seen->record).position);
             }
-            else if (is_urgent || since_seen.elapsedMilliseconds() + next_run_ms / 2 >= period_ms)
+        }
+        if (current && storage.updater->getPosition() > position)
+        {
+            const Int64 next_entry = position + 1;
+            /// Before the attempt to write, which can take long if the object storage does not answer.
+            if (missing_entry != next_entry || !missing_since_ms)
+            {
+                missing_since_ms = missing_since_ms
+                    ? timeInMilliseconds(std::chrono::system_clock::now())
+                    : current->table->findTimeOfEntryAfter(*current->keeper, next_entry - 1).value_or(0);
+                missing_entry = next_entry;
+            }
+            /// Only a join does not wait for the period: if Keeper starts with a copy from before it, a `DROP TABLE` on another replica has to
+            /// find it in the object storage.
+            const auto missing_join = may_be_urgent ? findMissingJoin(*current) : std::nullopt;
+            /// The others leave the one that wrote the last delta enough time for the next one. With the same time for all, two of them that
+            /// have written at once would do so again in each period, because both begin to wait when they have finished.
+            const UInt64 wait_ms = last_written == position ? period_ms : period_ms + next_run_ms;
+            if (missing_join || since_seen.elapsedMilliseconds() + next_run_ms / 2 >= wait_ms)
             {
                 /// Otherwise a statement is writing. A thread of the pool does not wait for it, the next run looks again.
                 std::unique_lock lock(write_mutex, std::try_to_lock);
                 if (lock)
                 {
-                    /// After the object storage was away for some time, one delta is not enough.
-                    while (!stopped && storage.updater->getPosition() > position && writeDelta(*current))
+                    /// After the object storage was away for some time, one delta is not enough. But what comes meanwhile is for the next
+                    /// period, otherwise a table with many inserts would get a small delta after each large one.
+                    const auto last_entry = std::max(storage.updater->getNewestEntry(), missing_join.value_or(0));
+                    /// The delta of another replica can end before the join.
+                    auto * seen = missing_join ? nullptr : &seen_version;
+                    while (!stopped && last_entry > position && writeDelta(*current, last_entry, seen))
                         ;
-                    current->keeper->exists(current->table->recoveryPath(), &stat);
-                    seen_version = stat.version;
                     since_seen.restart();
                 }
-                else if (is_urgent)
+                else if (missing_join)
                     may_lack_join = true;
             }
         }

@@ -189,6 +189,10 @@ void SharedMergeTreeDroppedTable::registerOthers(
         /// Somebody else was faster, or the reply of the first attempt was lost.
         if (code == Error::ZNODEEXISTS && zkutil::getFailedOpIndex(code, responses) == ops.size() - 1)
             continue;
+        /// It was never dropped here. Either it is still used, or somebody has removed its nodes by hand.
+        if (code == Error::ZNODEEXISTS && zkutil::getFailedOpIndex(code, responses) == ops.size() - 2)
+            throw Exception(ErrorCodes::METADATA_MISMATCH,
+                "The table {} is still registered in Keeper as {}, so its data stays", other.incarnation, ops[ops.size() - 2]->getPath());
         zkutil::KeeperMultiException::check(code, ops, responses);
     }
 }

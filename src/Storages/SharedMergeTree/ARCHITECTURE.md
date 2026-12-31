@@ -1465,7 +1465,7 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 
 ## 19. Constraints from recovery
 
-A table must be recoverable after a complete loss of Keeper. That design is a separate document, `RECOVERY.md` in this directory, with its own review and its own invariants (I21 to I28 are reserved for it). What of it exists is said at its beginning. It is off by default until its format is frozen, and **every change that deletes blobs has to follow its rules for a table with recovery**.
+A table must be recoverable after a complete loss of Keeper. That design is a separate document, `RECOVERY.md` in this directory, with its own review and its own invariants (I21 to I28 are reserved for it). What of it exists is said at its beginning. New tables have it by default, and **every change that deletes blobs has to follow its rules for a table with recovery**.
 
 Recovery needs some things in the layout from the first format version on, because they cannot be added to existing tables later:
 
@@ -1487,7 +1487,7 @@ Recovery needs some things in the layout from the first format version on, becau
 
 ## 20. Formats
 
-Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept as they are. Such a key matches `^x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?$`, that is, lower-case letters, digits, hyphens and spaces, ending with a letter or digit. Any other key is an error. The values follow the same rules as all others: fields separated by one tab, each a string escaped as below. So the escaping has one form for every line and every reader, see below. This section is version 1, and it is frozen: a change needs a feature in `T/format` or a key with `x-` (section 14). **Not frozen here** are the formats that belong to ClickHouse: the files of the parts, and the text of `metadata`, `columns` and mutations, which comes from `ReplicatedMergeTree`. For them the rules of ClickHouse apply.
+Text, in the style of the log entries of `ReplicatedMergeTree`: the first line is `format version: 1`, then one `key: value` for each line. Strings are escaped as in `TSV`. Binary values are lower-case hex. An unknown key is an error unless it starts with `x-`; those are kept as they are, except in a record that says what belongs to a position of the log, see "The format of a state" in `RECOVERY.md`. The objects of the recovery also have a checksum, see "Formats of recovery" there. Such a key matches `^x-[a-z0-9]([a-z0-9 -]*[a-z0-9])?$`, that is, lower-case letters, digits, hyphens and spaces, ending with a letter or digit. Any other key is an error. The values follow the same rules as all others: fields separated by one tab, each a string escaped as below. So the escaping has one form for every line and every reader, see below. This section is version 1, and it is frozen: a change needs a feature in `T/format` or a key with `x-` (section 14). **Not frozen here** are the formats that belong to ClickHouse: the files of the parts, and the text of `metadata`, `columns` and mutations, which comes from `ReplicatedMergeTree`. For them the rules of ClickHouse apply.
 
 **Rules for a parser**
 
@@ -1498,7 +1498,7 @@ Text, in the style of the log entries of `ReplicatedMergeTree`: the first line i
 - Integers are decimal, without sign or leading zeros. Only `applied` can be -1. Counters are `UInt64`. Sequence numbers, block numbers and times are `Int64`.
 - A repeated key is a list in the order of the lines. A list without lines is empty. Where the list is a set, a duplicate makes the record invalid: closed epochs, `cleaning`, inputs of a job, `in use`, features, forgotten mutations, and tokens. Void ranges are no set, they may touch and overlap.
 - A missing required key, a second line for a key that is not a list, or an unknown version makes the record invalid. An invalid or unreadable record makes an audit incomplete. It never counts as "no reference".
-- **Unknown version or damage?** A reader must be able to tell them apart, because the first one stops a server for good reason and the second one must not always (section 7, `DROP TABLE`). `UNKNOWN_FORMAT_VERSION` only if the first line is `format version: <n>` with a valid number other than 1, in decimal without leading zeros. Everything else is `CORRUPTED_DATA`: an empty node, a cut first line, `format version: 01`, and also a broken escape sequence in a field. **The formats are frozen**, except for what belongs to the recovery, which is off by default and whose feature is called `recovery draft` until then. A new key needs a feature in `T/format` or the prefix `x-`, because it is damage for an older server. A new type of an entry or another meaning of a key needs a feature, too. `tests/shared_merge_tree/mixed_versions.py` runs an older and a newer server on the same tables.
+- **Unknown version or damage?** A reader must be able to tell them apart, because the first one stops a server for good reason and the second one must not always (section 7, `DROP TABLE`). `UNKNOWN_FORMAT_VERSION` only if the first line is `format version: <n>` with a valid number other than 1, in decimal without leading zeros. Everything else is `CORRUPTED_DATA`: an empty node, a cut first line, `format version: 01`, and also a broken escape sequence in a field. **The formats are frozen**, also those of the recovery. A new key needs a feature in `T/format` or the prefix `x-`, because it is damage for an older server. A new type of an entry or another meaning of a key needs a feature, too. `tests/shared_merge_tree/mixed_versions.py` runs an older and a newer server on the same tables.
 - A uid matches `^[0-9a-f]{32}-[iumc](0|[1-9][0-9]*)$`. A fence id has the kind `f`. Each kind of an epoch has its own counter.
 
 | Kind | Origin | Own blobs |
@@ -1618,7 +1618,7 @@ Incarnations and epochs are 32 lower-case hex digits. `<shard>` is `crc32(uid) %
 
 | Node | Keys |
 |---|---|
-| `format` | `layout version` (1), repeated `feature`. The only one so far is `recovery draft`, see "Order of the work" in `RECOVERY.md` |
+| `format` | `layout version` (1), repeated `feature`. The only one so far is `recovery`, see `RECOVERY.md` |
 | `metadata`, `columns` | the text of `ReplicatedMergeTree`, without `format version` |
 | `epochs/<e>` | `replica`, `server` (server UUID), `host`, `supported layout` (this version writes 1), repeated `supported feature`, `created`, `session timeout` (the one that Keeper has granted to the session in which the owner joined, in milliseconds), and optionally `data directory` (32 hex digits, section 8). A reader accepts every layout from 1 on and every feature here, since they only say what **another** server can do |
 | `epochs/<e>/active` | `server` |

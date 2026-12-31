@@ -53,7 +53,8 @@ function count_objects()
     sql "SELECT count() FROM s3('$url$directory/*', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
 }
 
-settings="storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+# Only a table without recovery can have a lifetime of less than a day.
+settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
     cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0,
     shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "CREATE TABLE r1 (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k

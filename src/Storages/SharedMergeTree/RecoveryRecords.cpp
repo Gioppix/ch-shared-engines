@@ -162,6 +162,8 @@ RecoveryObjectKind getRecoveryObjectKind(std::string_view name)
 
 template <> struct Codec<GenerationEnd>
 {
+    static constexpr auto checksum = Checksum::Optional;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("decision", r.decision);
@@ -171,6 +173,8 @@ template <> struct Codec<GenerationEnd>
 
 template <> struct Codec<GenerationStart>
 {
+    static constexpr auto checksum = Checksum::Optional;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("first", r.first);
@@ -180,6 +184,7 @@ template <> struct Codec<GenerationStart>
 
 template <> struct Codec<RecoveryIndexEntry>
 {
+    static constexpr auto checksum = Checksum::Optional;
     static constexpr bool has_end_mark = true;
 
     void operator()(auto & io, auto & r) const { io.field("path", r.table_path); }
@@ -187,6 +192,8 @@ template <> struct Codec<RecoveryIndexEntry>
 
 template <> struct Codec<IncarnationEnd>
 {
+    static constexpr auto checksum = Checksum::Optional;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("decision", r.decision);
@@ -202,6 +209,8 @@ template <> struct Codec<IncarnationEnd>
 
 template <> struct Codec<AfterDrop>
 {
+    static constexpr auto checksum = Checksum::Optional;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("decision", r.decision);
@@ -215,8 +224,21 @@ template <> struct Codec<AfterDrop>
     }
 };
 
+template <> struct Codec<RecoveryAttempt>
+{
+    static constexpr auto checksum = Checksum::Optional;
+
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("root id", r.root_id);
+        checkUUID(r.root_id);
+    }
+};
+
 template <> struct Codec<Mark>
 {
+    static constexpr auto checksum = Checksum::Optional;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("id", r.id);
@@ -241,6 +263,7 @@ template <> struct Codec<AnnouncedMark>
 
 template <> struct Codec<Predecessors>
 {
+    static constexpr auto checksum = Checksum::Optional;
     static constexpr bool has_end_mark = true;
 
     void operator()(auto & io, auto & r) const
@@ -263,6 +286,7 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationEnd);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationStart);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(IncarnationEnd);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(AfterDrop);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(RecoveryAttempt);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Mark);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(AnnouncedMark);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Predecessors);

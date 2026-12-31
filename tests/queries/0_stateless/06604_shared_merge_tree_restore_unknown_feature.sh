@@ -54,15 +54,16 @@ $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/t' 1000"
 sql "DETACH TABLE t"
 sql "ATTACH TABLE t"
 
-# $1 is replaced by $2
+# $1 is replaced by $2. The checksum of everything before it is directly before the last line.
 function change_state()
 {
     sql "INSERT INTO FUNCTION $(objects "$incarnation/$first" RawBLOB 'x String') SETTINGS s3_truncate_on_insert = 1
-        SELECT replaceOne(x, '$1', '$2') FROM $(objects "$incarnation/$first" RawBLOB 'x String')"
+        SELECT concat(content, 'checksum: ', lower(hex(reverse(sipHash128(content)))), '\nend\n')
+        FROM (SELECT replaceOne(replaceRegexpOne(x, 'checksum: [0-9a-f]{32}\nend\n$', ''), '$1', '$2') AS content FROM $(objects "$incarnation/$first" RawBLOB 'x String'))"
 }
 
 echo "-- a feature that this version does not know"
-change_state "feature: recovery draft\n" "feature: recovery draft\nfeature: future\n"
+change_state "feature: recovery\n" "feature: recovery\nfeature: future\n"
 get_features "$incarnation/$first"
 before=$(list)
 sql "SYSTEM RESTORE REPLICA t FORCE" | grep -oE "Unknown required SharedMergeTree feature '[a-z ]*'" | uniq

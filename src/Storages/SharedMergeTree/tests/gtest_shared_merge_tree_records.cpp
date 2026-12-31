@@ -145,7 +145,14 @@ TEST(SharedMergeTreeRecords, Identity)
     EXPECT_TRUE(with_entry.ends_with("\nx-database entry: /db\t12\t0\n"));
     EXPECT_EQ(serializeRecord(parseRecord<TableMarker>(with_entry)), with_entry);
     EXPECT_THROW(parseRecord<TableMarker>(with_entry + "x-database entry: /db\t12\t0\n"), Exception);
-    auto t = checkFixture<TableObject>(table);
+
+    /// The fixture has no checksum, as older versions have written it. Now there is always one.
+    const String without_checksum(reinterpret_cast<const char *>(table), sizeof(table));
+    const auto t = parseRecord<TableObject>(without_checksum);
+    const auto with_checksum = serializeRecord(t);
+    EXPECT_EQ(with_checksum, without_checksum + "x-checksum: " + sipHash128String(without_checksum) + "\n");
+    EXPECT_EQ(serializeRecord(parseRecord<TableObject>(with_checksum)), with_checksum);
+
     auto r = checkFixture<RegistryEntry>(registry);
     auto ref = checkFixture<Reference>(reference);
     EXPECT_EQ(m.root, t.root);
@@ -395,10 +402,10 @@ TEST(SharedMergeTreeRecords, RecoverableTable)
     Format format;
     EXPECT_FALSE(format.has(Format::recovery));
     format.features.emplace_back(Format::recovery);
-    const String format_text = "format version: 1\nlayout version: 1\nfeature: recovery draft\n";
+    const String format_text = "format version: 1\nlayout version: 1\nfeature: recovery\n";
     EXPECT_EQ(serializeRecord(format), format_text);
     EXPECT_TRUE(parseRecord<Format>(format_text).has(Format::recovery));
-    EXPECT_THROW(parseRecord<Format>(format_text + "feature: recovery draft\n"), Exception);
+    EXPECT_THROW(parseRecord<Format>(format_text + "feature: recovery\n"), Exception);
 
     const auto id = AttemptID{epoch, 'f', 0}.toString();
     auto text = [&](const String & generation, const String & state, const String & last, const String & id_line)

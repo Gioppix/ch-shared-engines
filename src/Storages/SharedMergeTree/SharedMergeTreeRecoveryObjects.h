@@ -4,6 +4,7 @@
 #include <IO/ReadSettings.h>
 #include <IO/WriteSettings.h>
 #include <Storages/SharedMergeTree/Records.h>
+#include <Common/Exception.h>
 #include <Common/Logger_fwd.h>
 
 #include <ctime>
@@ -29,7 +30,7 @@ public:
     template <typename T>
     T writeOnce(const String & name, const T & record) const
     {
-        return SharedMergeTree::parseRecord<T>(writeContentOnce(name, SharedMergeTree::serializeRecord(record)));
+        return parse<T>(name, writeContentOnce(name, SharedMergeTree::serializeRecord(record)));
     }
 
     /// For an object that decides nothing by itself, because nobody else can have its name.
@@ -46,7 +47,7 @@ public:
     std::optional<T> tryRead(const String & name) const
     {
         const auto content = tryReadContent(name);
-        return content ? std::make_optional(SharedMergeTree::parseRecord<T>(*content)) : std::nullopt;
+        return content ? std::make_optional(parse<T>(name, *content)) : std::nullopt;
     }
 
     /// The names of all objects, in no particular order. More than one request can be needed, and what changes meanwhile can be missing.
@@ -75,6 +76,22 @@ public:
     time_t getStorageTime() const;
 
 private:
+    template <typename T>
+    T parse(const String & name, const String & content) const
+    {
+        try
+        {
+            return SharedMergeTree::parseRecord<T>(content);
+        }
+        catch (Exception & e)
+        {
+            addObject(e, name);
+            throw;
+        }
+    }
+
+    /// Which object it was, and what to do if it is damaged.
+    void addObject(Exception & e, const String & name) const;
     void writeContent(const String & name, const String & content) const;
     String writeContentOnce(const String & name, const String & content) const;
     std::optional<String> tryReadContent(const String & name) const;

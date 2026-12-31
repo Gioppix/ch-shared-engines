@@ -211,11 +211,18 @@ public:
         /// Without the entry of the drop itself.
         DroppedTable,
     };
+    /// What the caller expects to find. If it is right, one request is enough. If it is wrong, the result is right nevertheless. The reading
+    /// ends with `last_entry` or some entries later, also if there are more. If it is not after the position, it does not count.
+    struct ExpectedRecoveryLog
+    {
+        Int64 position = 0;
+        Int64 last_entry = 0;
+    };
     /// Reads one entry after the other until the limit, or until `last_entry` if it is given. `T/replaced` is read together with the last
     /// ones, so if it did not exist, all of them are from before. `marker_czxid` is the one of the table that was opened.
     RecoveryLog readRecoveryLog(
         zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry = {},
-        LogOf log_of = LogOf::Table) const;
+        LogOf log_of = LogOf::Table, const std::optional<ExpectedRecoveryLog> & expected = {}) const;
     /// When the first entry after `position` was committed, in milliseconds by the clock of Keeper. Nothing if there is none.
     std::optional<Int64> findTimeOfEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const;
     /// After the object storage has got the entries up to `position`. Returns false if somebody else was faster.

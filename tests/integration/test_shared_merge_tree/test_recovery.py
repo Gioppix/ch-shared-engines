@@ -307,8 +307,9 @@ def test_shard_is_down_for_too_many_statements():
     node2.start_clickhouse()
     sync_database(node2, "missed")
 
+    # The cleaner of the database runs once in a minute. If the statements took longer than that, it has removed more entries.
     number = int(entries[0].removeprefix("query-"))
-    assert node2.contains_in_log(f"The entries {number} to {number} were removed from the log of the database before any replica of the shard s2")
+    assert node2.contains_in_log(f"The entries {number} to [0-9]* were removed from the log of the database before any replica of the shard s2")
     for entry in entries[4:]:
         assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
     assert node2.contains_in_log("The table missed.t .* has another structure in the shard s2 than in the definition of the database")

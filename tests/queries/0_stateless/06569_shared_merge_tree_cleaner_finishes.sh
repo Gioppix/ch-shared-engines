@@ -44,7 +44,7 @@ function create()
         SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
             cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0, shared_merge_tree_sweep_period = 0,
             shared_merge_tree_dropped_parts_lifetime = 0, shared_merge_tree_inactive_replica_cutoff_seconds = 1,
-            shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+            shared_merge_tree_disable_merges_and_mutations_assignment = 1$3"
 }
 
 function count_retired() { sql "SELECT count() FROM system.zookeeper WHERE path = '$path/retired'"; }
@@ -117,8 +117,9 @@ count_retired
 
 echo "-- a replica joins and cannot read the newest entry, and the one that uses its parts is lost"
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE/unread"
-create unread 1
-create unread 2
+# With recovery, a replica that joins leaves an entry, and the one of the merge would not be the newest any more.
+create unread 1 ", shared_merge_tree_recovery_period_seconds = 0"
+create unread 2 ", shared_merge_tree_recovery_period_seconds = 0"
 # They would know the entry.
 sql "SYSTEM STOP CLEANUP unread_1"
 sql "SYSTEM STOP CLEANUP unread_2"
@@ -134,7 +135,7 @@ sql "OPTIMIZE TABLE unread_1 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
 merge=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
 wait_for "SELECT oldest_entry_in_use = toUInt64('${merge#log-}') FROM system.shared_merge_tree_epochs WHERE database = currentDatabase() AND table = 'unread_1' AND epoch = '$epoch'"
 round=$(get_round)
-create unread 3
+create unread 3 ", shared_merge_tree_recovery_period_seconds = 0"
 wait_for "SELECT mzxid > $round FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
 sql "SELECT max(name) = '$merge' FROM system.zookeeper WHERE path = '$path/log'"
 sql "SYSTEM ENABLE FAILPOINT smt_disconnect_like_crash"

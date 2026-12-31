@@ -173,7 +173,8 @@ done
 insert_until_accepted lost_2
 
 echo "-- nobody is behind, but nothing is cleaned"
-create kept 1 3 "cleanup_delay_period = 100000, max_cleanup_delay_period = 100001"
+# With recovery, the object storage would be the first reason, see below.
+create kept 1 3 "cleanup_delay_period = 100000, max_cleanup_delay_period = 100001, shared_merge_tree_recovery_period_seconds = 0"
 insert_until_refused kept_1
 
 echo "-- the state in the object storage is behind"

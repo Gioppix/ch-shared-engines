@@ -61,9 +61,9 @@ function get_epoch()
 
 function create()
 {
-    # Each part is one object, because the merge gate compares the number of objects.
+    # Each part is one object, and the table has no recovery, because the merge gate compares the number of objects.
     sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '1') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
 }
 
 # The replica stays without a session until the failpoint smt_session_pause is disabled.
