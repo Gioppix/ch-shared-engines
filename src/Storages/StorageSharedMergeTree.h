@@ -79,7 +79,8 @@ public:
         std::unique_ptr<MergeTreeSettings> settings_,
         const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
         const String & create_query_without_secrets_,
-        const ZooKeeperMetadataTransactionPtr & database_transaction);
+        const ZooKeeperMetadataTransactionPtr & database_transaction,
+        bool is_filled_by_create);
 
     ~StorageSharedMergeTree() override;
 
@@ -320,6 +321,9 @@ private:
     /// For an `ALTER` that replaces the definition in the `Replicated` database by the one of this shard, which has the structure `metadata`.
     /// Throws if they differ, because the shard has missed another `ALTER`: nobody would get that one from the definition any more.
     void checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
+    /// The database refuses a definition by which the table depends on itself, for example through a dictionary. It must not get such an `ALTER`
+    /// after the commit, because then the definition on disk could never be written.
+    void checkDependencies(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
     void takeSettingsAndComments(const ASTPtr & create_query, const ContextPtr & query_context);
     /// Calls `step` with the session, again after each error that can go away, like a lost connection. Throws after `timeout_ms`, or if
     /// `check_stopped` throws. `step` gets a function that throws in these cases.
@@ -616,6 +620,15 @@ private:
     /// Throws if this replica has not read the parts of the table since it was loaded.
     void checkHasReadParts() const;
 
+    /// The settings `max_table_size_rows`, `max_table_size_bytes_compressed` and `max_table_size_bytes_uncompressed`. The check of `MergeTreeData`
+    /// at the beginning of an `INSERT` adds up the open parts, and it does not know what the statement adds. These count the records of all parts.
+    bool hasTableSizeLimits() const;
+    /// Before each part of an insert, and before a detached part is attached. As in `MergeTree`, the part that exceeds the limit is still accepted.
+    void checkTableSizeLimits(const ContextPtr & query_context) const;
+    /// Before a partition is copied into this table. All of its parts count together. It is always allowed to add no more than what is replaced.
+    void checkTableSizeLimits(
+        const DataPartsVector & added_parts, const std::optional<String> & replaced_partition_id, const ContextPtr & query_context) const;
+
     void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
@@ -728,6 +741,8 @@ private:
     void attachRestoredParts(MutableDataPartsVector && parts, const ContextPtr & query_context, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
     /// In the memory of each server alone, every replica would repeat a TTL merge.
     bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
+    /// One server makes a merge or a mutation, and the others read the same objects.
+    bool replicasCompareMergedParts() const override { return false; }
 
     const TableZnodeInfo zookeeper_info;
     /// The definition with which the table was created or loaded, for `getDefinitionWithoutSecrets`.

@@ -37,9 +37,25 @@ SETTINGS storage_policy = 's3';
 The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower.
 The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough. **Before you create such a table again at the same path, drop it with `DROP TABLE ... SYNC` on every server.** Without `SYNC`, the old table and its rows stay for 8 minutes. On the same server, `CREATE` is refused during this time, but on another server the new replica joins the old table.
 
-`CREATE TABLE ... AS SELECT`, `CREATE OR REPLACE TABLE ... AS SELECT` and `CREATE MATERIALIZED VIEW ... POPULATE` are refused with `ON CLUSTER`, and `POPULATE` also in a `Replicated` database, because each server would insert the rows into the same table. Create the table empty, for example with `EMPTY AS SELECT`, and then run `INSERT INTO ... SELECT` on one server, or on each server if each one has rows of its own. Instead of `CREATE OR REPLACE`, fill a second table and use `EXCHANGE TABLES ... ON CLUSTER`.
+`CREATE TABLE ... AS SELECT`, `CREATE OR REPLACE TABLE ... AS SELECT` and `CREATE MATERIALIZED VIEW ... POPULATE` are refused with `ON CLUSTER`, and `POPULATE` also in a `Replicated` database, because each server would insert the rows into the same table. The same is true if the rows only reach such a table through another one: a `Buffer` table, a `TimeSeries` table, or a table that has a materialized view. A `Distributed` table is not refused: with every engine behind it, each server that executes the statement inserts the rows. Create the table empty, for example with `EMPTY AS SELECT`, and then run `INSERT INTO ... SELECT` on one server, or on each server if each one has rows of its own. Instead of `CREATE OR REPLACE`, fill a second table and use `EXCHANGE TABLES ... ON CLUSTER`.
 
-If `CREATE TABLE ... AS SELECT` ends with an error, there is no table with this name afterwards. But the server keeps the unfinished one for 8 minutes, as after a `DROP TABLE` without `SYNC`. During this time, this server refuses to create a table at the same path, with the error `REPLICA_ALREADY_EXISTS`. On another server, the same statement joins the unfinished table and adds its rows to those that are there already, so some rows are there twice. To avoid both, run the statement with the setting `database_atomic_wait_for_drop_and_detach_synchronously = 1`. Then the unfinished table is gone after an error, and you can repeat the statement at once on any server.
+A refreshable materialized view with `APPEND` that is created with `ON CLUSTER` refreshes on each server, so each server adds its rows to the table. This is right for rows that each server has for itself, for example from system tables. For all other rows, create the view on one server, or in a `Replicated` database, where one server does each refresh.
+
+On one server, these statements only fill a table that they have created themselves. If there is a table at this path already, even an empty one, they are refused with the error `REPLICA_ALREADY_EXISTS`. Otherwise a statement that is repeated on another server would add its rows a second time. To add rows to such a table, create the replica with a plain `CREATE TABLE`, and then run `INSERT INTO ... SELECT`.
+
+If `CREATE TABLE ... AS SELECT` ends with an error, there is no table with this name afterwards. But the server keeps the unfinished one for 8 minutes, as after a `DROP TABLE` without `SYNC`. During this time, the statement is refused at the same path. If you run it with the setting `database_atomic_wait_for_drop_and_detach_synchronously = 1`, the unfinished table is gone after an error, and you can repeat the statement at once on any server. If the server was killed during the statement, the unfinished table is still there after the restart, with a name that begins with `_tmp_replace_`. Drop it with `DROP TABLE ... SYNC`, and then repeat the statement. In rare cases the statement is still refused although no server has the unfinished table any more, because the error came before the first server had joined it. Then remove it with a plain `CREATE TABLE` at this path and `DROP TABLE ... SYNC`.
+
+If a `TimeSeries` table could not be created, some of its inner tables can be left on the server of the statement. No server removes them, and the statement is refused at their paths. This query finds them there:
+
+```sql
+WITH toUUIDOrZero(extract(name, '[0-9a-f-]{36}$')) AS owner
+SELECT database, name FROM system.tables
+WHERE startsWith(name, '.inner_id.')
+    AND owner NOT IN (SELECT uuid FROM system.tables)
+    AND owner NOT IN (SELECT uuid FROM system.detached_tables)
+```
+
+Run it only after the statement has ended, because the inner tables are created before the table that they belong to, and as a user who can see all tables. Drop what it finds with `DROP TABLE ... SYNC`. Any other inner table belongs to a table that is in use or detached, and its rows would be lost.
 
 ## Remove a replica {#remove-a-replica}
 
@@ -319,6 +335,8 @@ Merges, `DROP PARTITION` and queries go on. The error message says what holds ba
 - The state for the [recovery](#recover-tables) is behind, for example because the object storage refuses it.
 
 Inserts are accepted again as soon as the log is short enough. Nothing has to be restarted.
+
+The settings `max_table_size_rows`, `max_table_size_bytes_compressed` and `max_table_size_bytes_uncompressed` of the table also refuse inserts, with `TABLE_SIZE_LIMIT_EXCEEDED`. An insert is checked before each part that it adds. So the parts before the error stay in the table, and the table can exceed the limit by one part, or by more if several inserts run at the same time. `ATTACH PARTITION ... FROM`, `REPLACE PARTITION` and `MOVE PARTITION ... TO TABLE` are refused as a whole before they copy anything, unless they add no more than they replace. The limits do not stop merges, mutations and `RESTORE`. In a `Replicated` database with several shards, these statements for partitions check only the shard of the server that you are connected to.
 
 ## Recover tables after ClickHouse Keeper has lost its data {#recover-tables}
 

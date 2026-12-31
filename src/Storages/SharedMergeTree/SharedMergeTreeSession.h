@@ -73,6 +73,8 @@ public:
         /// The `CREATE` statement without secrets. The recovery state contains it as a proposal for the operator.
         String create_query;
         std::optional<ReplicatedDatabaseEntry> database_entry;
+        /// The statement also fills the table, for example `CREATE TABLE ... AS SELECT`. So it must not join the table of somebody else.
+        bool must_be_new = false;
         /// Object storage has no transaction with Keeper, so this is called before the table is created there.
         std::function<void(const SharedMergeTree::TableObject &)> write_table_object;
         /// Called only if Keeper has never created a table with this object, so nothing can refer to it.
@@ -311,15 +313,21 @@ private:
         std::optional<SharedMergeTree::TableObject> object = {};
     };
 
+    /// What a `CREATE` has done so far. It lasts longer than a session, because the statement goes on in the next one.
+    struct CreationProgress
+    {
+        std::optional<UnfinishedCreation> unfinished;
+        /// The incarnation of the table that the statement has created itself, or empty.
+        String created;
+    };
+
     /// `can_be_stopped`: there is a query that waits for the result, so `check_cancelled` can end it.
     void createOrJoin(
-        const Definition & definition, std::optional<UnfinishedCreation> & unfinished, const std::function<void()> & check_cancelled,
-        bool can_be_stopped);
+        const Definition & definition, CreationProgress & progress, const std::function<void()> & check_cancelled, bool can_be_stopped);
     /// Returns also if another replica was faster.
-    void createTable(
-        zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
+    void createTable(zkutil::ZooKeeper & keeper, const Definition & definition, CreationProgress & progress) const;
     /// After this the attempt cannot take effect any more, or it already has.
-    void resolve(zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const;
+    void resolve(zkutil::ZooKeeper & keeper, const Definition & definition, CreationProgress & progress) const;
     /// Who uses the epoch that the name of this replica has. See "Is anybody alive under an epoch?" in `ARCHITECTURE.md`.
     enum class Owner
     {
