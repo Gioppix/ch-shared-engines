@@ -1,0 +1,10 @@
+-- the table of the Replicated database is a SharedMergeTree, the one of the session is not
+EMPTY AS SELECT
+EMPTY AS SELECT
+-- the other way round
+10	0	0
+-- a view that is left from the inner table of a dropped view, in a database without UUIDs
+without POPULATE
+-- it does not get the rows of a view without an inner table
+10	0
+10
