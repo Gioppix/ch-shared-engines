@@ -30,6 +30,7 @@ namespace ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
@@ -69,6 +70,8 @@ constexpr size_t min_entries_before_base = 1000;
 constexpr UInt64 default_period_seconds = 30;
 constexpr UInt64 min_retry_ms = 50;
 constexpr UInt64 max_retry_ms = 5'000;
+/// A query that has failed waits for the reason.
+constexpr UInt64 max_ms_of_explanation = 10'000;
 
 const String replaced_reason
     = "The table was recovered in another Keeper, and everything goes on there. Here it can only be read and dropped";
@@ -472,6 +475,41 @@ void SharedMergeTreeRecovery::lookBeforeDeletion(const Joined & current)
         return;
     lookForEnd(current);
     look(current);
+}
+
+std::optional<String> SharedMergeTreeRecovery::findForeignDeletion(const Joined & current, std::function<void()> check_cancelled)
+{
+    if (!current.table->hasRecovery())
+        return {};
+    /// Many parts can ask at once, and the session finds out the rest.
+    if (has_problem)
+        return "Keeper and the object storage do not say the same about the table any more, see `zookeeper_exception` in `system.replicas`";
+
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeRecovery::findForeignDeletion");
+    if (current.keeper->exists(current.table->replacedPath()))
+        return replaced_reason;
+    const auto check = [check_cancelled = std::move(check_cancelled), watch = Stopwatch()]
+    {
+        check_cancelled();
+        if (watch.elapsedMilliseconds() >= max_ms_of_explanation)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "The object storage has not answered for {} seconds", max_ms_of_explanation / 1000);
+    };
+    const ThreadGroupSwitcher switcher(
+        makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
+    try
+    {
+        lookForEnd(current);
+        if (!generation)
+            throw Exception(ErrorCodes::ABORTED, "The table was not compared with the object storage yet");
+        look(current);
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY)
+            throw;
+        return e.message();
+    }
+    return {};
 }
 
 void SharedMergeTreeRecovery::compareBeforeSweep(const Joined & current)

@@ -63,6 +63,10 @@ public:
     void lookBeforeCommit();
     /// After the last read that decides which objects can go, and before they are deleted.
     void lookBeforeDeletion(const Joined & current);
+    /// After an object of a part was not found, although the epoch that protects it is open. Returns why somebody outside of this Keeper could
+    /// delete it. Nothing means that nobody was allowed to: a recovery closes the generation before anybody there deletes. Throws if that is
+    /// not known, for example because the object storage does not answer for some seconds.
+    std::optional<String> findForeignDeletion(const Joined & current, std::function<void()> check_cancelled);
     /// After the list of the objects that belong to nobody, and before they are deleted. A delta can arrive after `check`, from a server that has
     /// read the log before Keeper has started with an older copy of its data. It names parts that this Keeper does not know. But objects that
     /// are at least one day old belong to a commit whose delta has arrived by now.

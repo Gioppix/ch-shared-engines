@@ -271,6 +271,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
                 return recovery->finishDroppedTable(keeper, *opened.table, opened.marker_czxid, check_cancelled);
             },
             .has_recovery_problem = [this] { return recovery->hasProblem(); },
+            .find_foreign_deletion = [this](const auto & joined) { return recovery->findForeignDeletion(joined, getCheckCancelled()); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
