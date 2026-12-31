@@ -534,7 +534,7 @@ void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & ta
 
 void StorageSharedMergeTree::checkLifetimeWithRecovery(const MergeTreeSettings & settings) const
 {
-    static constexpr Int64 min_seconds = 24 * 60 * 60;
+    static constexpr auto min_seconds = SharedMergeTreeRecovery::min_orphans_lifetime_seconds;
     const Int64 seconds = settings[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds();
     if (seconds < min_seconds)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,

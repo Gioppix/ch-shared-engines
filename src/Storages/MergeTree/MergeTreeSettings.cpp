@@ -2214,7 +2214,8 @@ ClickHouse Keeper was started with an older copy of its data, it is also the
 time in which the newer data can be put back without a loss of the last inserts.
 A table that can be recovered from the object storage
 (`shared_merge_tree_recovery_period_seconds`) needs at least one day, because
-the last inserts before a loss of ClickHouse Keeper look like this too.
+the last inserts before a loss of ClickHouse Keeper look like this too. If the
+configuration of the server has less, one day counts for such a table.
 )", 0, \
         {"27.1", 3 * 24 * 60 * 60, 3 * 24 * 60 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_orphaned_parts_in_sweep, 1000, R"(

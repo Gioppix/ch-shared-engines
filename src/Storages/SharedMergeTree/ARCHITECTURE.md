@@ -2,7 +2,7 @@
 
 This document is the design of the `SharedMergeTree` engine family. Implementers, reviewers, the TLA+ model, the reconciler and the tests all work from it. A change of protocol changes this file in the same pull request.
 
-**Status on 2026-12-25:** design only. No engine code exists yet, and no performance figure here is measured unless it says so. Sizes marked *estimate* are arithmetic.
+**Status on 2026-12-30:** the engine exists, but it is not finished, and neither is every part of this design built. Section 17 has the milestones, and the user page (`sharedmergetree.mdx`) lists what is not supported. No performance figure here is measured unless it says so. Sizes marked *estimate* are arithmetic.
 
 Contents: [1 Goals](#1-goals-and-non-goals) · [2 Overview](#2-overview) · [3 Class structure](#3-class-structure) · [4 Parts in object storage](#4-parts-in-object-storage) · [5 Keeper layout](#5-keeper-layout) · [6 Commit protocol](#6-commit-protocol) · [7 Operations](#7-operations) · [8 Discovery and consistency](#8-discovery-and-consistency) · [9 Merge and mutation assignment](#9-merge-and-mutation-assignment) · [10 Garbage collection](#10-garbage-collection) · [11 Read path](#11-read-path) · [12 Costs](#12-costs) · [13 SQL surface](#13-sql-surface) · [14 Operations and compatibility](#14-settings-observability-and-compatibility) · [15 Invariants](#15-invariants) · [16 Rejected alternatives](#16-rejected-alternatives) · [17 Milestones](#17-milestones) · [18 Open questions](#18-open-questions) · [19 Constraints from recovery](#19-constraints-from-recovery) · [20 Formats](#20-formats)
 
@@ -1366,7 +1366,7 @@ The head is found without listing the log, which can have 100,000 names. One mul
 
 **Lightweight updates are reserved.** The formats have the `update` entry and the patch part, but the frozen version does not support them: it would take the rows of a patch part for ordinary ones. So it refuses them with `UNKNOWN_FORMAT_VERSION` where it applies them, that is in the updater, when a replica reads the live parts, and in the state for the recovery (`checkCanApply`). The codec accepts them, because an audit and the writer of the recovery only copy them. The version that has them adds the feature `lightweight updates` to `T/format` before the first `UPDATE`, in the same multi in which it creates the nodes for them.
 
-**Loss of Keeper.** Without the live set the blobs are not a table. Recovery is a requirement with its own design (section 19). Until it is merged, a complete loss of Keeper loses the tables, and the documentation has to say so.
+**Loss of Keeper.** Without the live set the blobs are not a table. Recovery is a requirement with its own design (section 19). Only a table that was created with it survives a complete loss of Keeper. All others are lost then, and the documentation has to say so.
 
 ## 15. Invariants
 
@@ -1458,7 +1458,7 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 
 ## 19. Constraints from recovery
 
-A table must be recoverable after a complete loss of Keeper. That design is a separate document, `RECOVERY.md` in this directory, with its own review and its own invariants (I21 to I28 are reserved for it). Until it is merged, recovery is `off` for every table, and **no change may enable the deletion of blobs in a table for which it is not `off`**.
+A table must be recoverable after a complete loss of Keeper. That design is a separate document, `RECOVERY.md` in this directory, with its own review and its own invariants (I21 to I28 are reserved for it). What of it exists is said at its beginning. It is off by default until its format is frozen, and **every change that deletes blobs has to follow its rules for a table with recovery**.
 
 Recovery needs some things in the layout from the first format version on, because they cannot be added to existing tables later:
 
