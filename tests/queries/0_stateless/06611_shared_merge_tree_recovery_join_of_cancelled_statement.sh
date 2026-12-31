@@ -69,6 +69,8 @@ session=$(sql "SELECT max(ephemeralOwner) $sessions")
 sql "SYSTEM RECONNECT ZOOKEEPER"
 wait_for "SELECT countIf(ephemeralOwner != $session) = 2 $sessions"
 wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
+# The first run of the new session comes up to 5 seconds later. On a slow machine this sees less, but it cannot fail.
+sleep 6
 sql "SELECT ($missing) > 0"
 
 echo "-- after a restart, the replica joins again, and the insert is written together with the join"

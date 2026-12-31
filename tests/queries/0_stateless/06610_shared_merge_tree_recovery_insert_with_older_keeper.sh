@@ -58,6 +58,8 @@ for t in given_up refused; do
         sql "CREATE TABLE ${t}_$i (k UInt64) ENGINE = SharedMergeTree('$path/$t', '$i') ORDER BY k
             SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000,
                 shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        # Otherwise Keeper can lose the old entries of the log before the test copies them.
+        sql "SYSTEM STOP CLEANUP ${t}_$i"
     done
     incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$t' AND name LIKE 'table-%'")
     url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/')
