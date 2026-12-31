@@ -202,7 +202,8 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     std::unique_ptr<MergeTreeSettings> settings_,
     const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
     const String & create_query_without_secrets_,
-    const ZooKeeperMetadataTransactionPtr & database_transaction)
+    const ZooKeeperMetadataTransactionPtr & database_transaction,
+    bool is_filled_by_create)
     : MergeTreeData(
         table_id_,
         metadata_,
@@ -312,6 +313,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         auto definition = getDefinition();
         if (database_transaction)
             definition.database_entry = database_transaction->getEntryOfDefinition();
+        definition.must_be_new = is_filled_by_create;
         session->create(definition, create_query_zookeeper_retries_info);
     }
 }

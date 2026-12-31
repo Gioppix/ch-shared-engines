@@ -47,7 +47,8 @@ void createTimeSeriesInnerTable(
     const StorageID & time_series_storage_id,
     UInt64 version,
     ContextPtr context,
-    bool is_restore_from_backup)
+    bool is_restore_from_backup,
+    bool is_filled_by_outer_query)
 {
     auto create_context = Context::createCopy(context);
     /// The generated codecs of the samples and recent samples tables are declared for the elements
@@ -58,6 +59,7 @@ void createTimeSeriesInnerTable(
     auto manual_create_query = getInnerTableCreateQuery(
         inner_table_kind, inner_table_uuid, inner_columns,
         std::move(inner_storage_def), time_series_storage_id, version);
+    manual_create_query->is_filled_by_outer_query = is_filled_by_outer_query;
 
     InterpreterCreateQuery create_interpreter(manual_create_query, create_context);
     create_interpreter.setInternal(true);

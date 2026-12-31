@@ -1,0 +1,19 @@
+an insert into several partitions
+5	1
+an insert of several blocks
+300
+after a start, when no part is open
+300
+merges and mutations go on, and make room
+201
+copies of a partition
+17	1
+6
+a smaller partition replaces a larger one
+21
+6
+a detached partition
+21	1
+26	0
+the limits for the bytes
+38
