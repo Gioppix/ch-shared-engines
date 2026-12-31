@@ -96,6 +96,12 @@ def bring_back_after_drop():
     write(f"{lost}/after-drop", end)
     write(f"{lost}/end", f"format version: 1\ndecision: dropped\nroot id: {root_id}\n")
 
+    def put_back():
+        write(f"{lost}/end", end)
+        cluster.minio_client.remove_object(cluster.minio_bucket, f"data/recovery/{lost}/after-drop")
+
+    return put_back
+
 
 def restore():
     """The servers have stopped less than five minutes ago, and both restore the table at the same time."""
@@ -178,7 +184,7 @@ def test_keeper_is_lost_twice():
         node1.query("ALTER TABLE t DELETE WHERE k = 100", settings={"mutations_sync": 2})
         assert node1.query(ROWS) == expected
         if attempt == 0:
-            bring_back_after_drop()
+            put_back = bring_back_after_drop()
 
     unfinished.result()
     pool.shutdown()
@@ -197,6 +203,8 @@ def test_keeper_is_lost_twice():
     node1.query(alter)
     node1.query(attach(5))
     assert node1.query("SELECT count(), sum(late) FROM t WHERE p = 5") == "10\t20\n"
+    # The audit after the test knows only what this version writes.
+    put_back()
 
 
 def test_replicated_database():
