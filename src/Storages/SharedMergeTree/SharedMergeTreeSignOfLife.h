@@ -43,6 +43,8 @@ public:
     /// A table with recovery is in use.
     void begin();
 
+    /// Does not wait. The request that is under way is the last one.
+    void beginToStop() { stopped = true; }
     void stop();
 
     /// Whose turn it is. Every server looks once in a period.
@@ -77,6 +79,7 @@ private:
     std::optional<Stopwatch> since_old_marks_are_removed;
     const std::shared_ptr<SharedMergeTreeMarks> marks;
     std::atomic<bool> has_recovery = false;
+    std::atomic<bool> stopped = false;
     BackgroundSchedulePoolTaskHolder task;
 };
 

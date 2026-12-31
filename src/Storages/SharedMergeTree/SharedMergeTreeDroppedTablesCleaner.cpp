@@ -16,6 +16,8 @@
 #include <Common/FailPoint.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/Stopwatch.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
@@ -98,9 +100,12 @@ public:
 
     void wakeup() { task->schedule(); }
 
+    /// Does not wait. The request that is under way is the last one.
+    void beginToStop() { stopped = true; }
+
     void stop()
     {
-        stopped = true;
+        beginToStop();
         task->deactivate();
     }
 
@@ -195,6 +200,10 @@ private:
         waits_for_mark = false;
         try
         {
+            /// Otherwise the server could not stop for as long as the object storage does not answer.
+            const ThreadGroupSwitcher switcher(
+                SharedMergeTreeRecovery::makeStoppableGroup(context, [this] { checkStopped(); }),
+                ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
             current_keeper = context->getDefaultOrAuxiliaryZooKeeper(location.zookeeper_name);
             const auto keeper = current_keeper;
             const auto incarnations = SharedMergeTreeDroppedTable::list(*keeper, location.root);
@@ -746,6 +755,11 @@ void SharedMergeTreeDroppedTablesCleaner::shutdown()
         stopping.swap(workers);
         stopping_signs.swap(signs_of_life);
     }
+    /// Each can wait for a request that the object storage does not answer. So they all begin to stop before the first one is waited for.
+    for (const auto & [_, worker] : stopping)
+        worker->beginToStop();
+    for (const auto & [_, sign] : stopping_signs)
+        sign->beginToStop();
     for (const auto & [_, worker] : stopping)
         worker->stop();
     for (const auto & [_, sign] : stopping_signs)
