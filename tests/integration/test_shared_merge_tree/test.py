@@ -246,11 +246,7 @@ def test_replicated_database():
 def test_size_limits_in_a_database_with_shards():
     """The initiator knows only the size of its own shard, so another shard refuses to drop a big table by itself. Its database gives up
     the entry after some attempts and goes on, although the table has another size at each of them."""
-    for node, shard in ((node1, "s1"), (node2, "s2")):
-        node.query(
-            f"CREATE DATABASE shards ENGINE = Replicated('/clickhouse/databases/shards', '{shard}', '1') "
-            "SETTINGS max_retries_before_automatic_recovery = 3"
-        )
+    stop = "database_replicated_stop_entry_execution"
 
     def create(table):
         node1.query(
@@ -260,44 +256,52 @@ def test_size_limits_in_a_database_with_shards():
         node1.query(f"INSERT INTO shards.{table} VALUES (0, '')")
         node2.query(f"INSERT INTO shards.{table} SELECT number, randomString(1000) FROM numbers(1000)")
 
-    def count_attempts():
-        """Without the third equal error in a row, because the table can be gone right after it."""
-        return sum(int(node2.count_in_log(f"Unexpected error ({number} times in a row)")) for number in (1, 2))
-
     def refuse(statement, next_table):
         """node1 executes the statement and creates a table. node2 gets there without executing the statement."""
-        attempts = count_attempts()
         settings = {"distributed_ddl_task_timeout": 0}
+        node2.query(f"SYSTEM ENABLE FAILPOINT {stop}")
         node1.query(f"{statement} SETTINGS max_table_size_to_drop = 100000", settings=settings)
         node1.query(f"CREATE TABLE shards.{next_table} (k UInt64) ENGINE = MergeTree ORDER BY k", settings=settings)
-        end = time.monotonic() + 180
-        while node2.query(f"EXISTS TABLE shards.{next_table}") != "1\n":
-            assert time.monotonic() < end
-            # If the size was in the error, no two errors in a row would be equal, and the database would never give up.
-            if count_attempts() > attempts:
-                attempts += 1
+        for attempt in range(3):
+            node2.query(f"SYSTEM WAIT FAILPOINT {stop} PAUSE", timeout=180)
+            if attempt > 0:
                 node2.query("INSERT INTO shards.t SELECT number, randomString(1000) FROM numbers(100)")
-            time.sleep(0.1)
+            node2.query(f"SYSTEM NOTIFY FAILPOINT {stop}")
+        # The failpoint stays on. If the size was in the error, the three errors would differ. Then the database would not give up, and node2
+        # would stand still before the fourth attempt.
+        exists = f"EXISTS TABLE shards.{next_table}"
+        node2.query_with_retry(exists, retry_count=180, sleep_time=1, check_callback=lambda result: result == "1\n")
+        assert node2.query(exists) == "1\n"
+        node2.query(f"SYSTEM DISABLE FAILPOINT {stop}")
 
-    create("t")
-    refuse("TRUNCATE TABLE shards.t", "after_truncate")
-    assert node1.query("SELECT count() FROM shards.t") == "0\n"
-    assert node2.query("SELECT count() FROM shards.t") == "1200\n"
+    try:
+        for node, shard in ((node1, "s1"), (node2, "s2")):
+            node.query(
+                f"CREATE DATABASE shards ENGINE = Replicated('/clickhouse/databases/shards', '{shard}', '1') "
+                "SETTINGS max_retries_before_automatic_recovery = 3"
+            )
 
-    refuse("DROP TABLE shards.t SYNC", "after_drop")
-    assert node1.query("EXISTS TABLE shards.t") == "0\n"
-    assert node2.query("EXISTS TABLE shards.t") == "0\n"
-    kept = node2.query("SHOW TABLES FROM shards_broken_replicated_tables").strip()
-    assert node2.query(f"SELECT count() FROM shards_broken_replicated_tables.{kept}") == "1400\n"
-    node2.query(f"DROP TABLE shards_broken_replicated_tables.{kept} SYNC SETTINGS max_table_size_to_drop = 0")
+        create("t")
+        refuse("TRUNCATE TABLE shards.t", "after_truncate")
+        assert node1.query("SELECT count() FROM shards.t") == "0\n"
+        assert node2.query("SELECT count() FROM shards.t") == "1200\n"
 
-    create("t2")
-    node1.query("DROP TABLE shards.t2 SYNC SETTINGS max_table_size_to_drop = 0")
-    assert node2.query("EXISTS TABLE shards.t2") == "0\n"
+        refuse("DROP TABLE shards.t SYNC", "after_drop")
+        assert node1.query("EXISTS TABLE shards.t") == "0\n"
+        assert node2.query("EXISTS TABLE shards.t") == "0\n"
+        kept = node2.query("SHOW TABLES FROM shards_broken_replicated_tables").strip()
+        assert node2.query(f"SELECT count() FROM shards_broken_replicated_tables.{kept}") == "1400\n"
+        node2.query(f"DROP TABLE shards_broken_replicated_tables.{kept} SYNC SETTINGS max_table_size_to_drop = 0")
 
-    node2.query("DROP DATABASE shards_broken_replicated_tables SYNC")
-    for node in (node1, node2):
-        node.query("DROP DATABASE shards SYNC")
+        create("t2")
+        node1.query("DROP TABLE shards.t2 SYNC SETTINGS max_table_size_to_drop = 0")
+        assert node2.query("EXISTS TABLE shards.t2") == "0\n"
+    finally:
+        # Also after an error, because the audits of the next tests expect no other live table.
+        node2.query(f"SYSTEM DISABLE FAILPOINT {stop}")
+        node2.query("DROP DATABASE IF EXISTS shards_broken_replicated_tables SYNC")
+        for node in (node1, node2):
+            node.query("DROP DATABASE IF EXISTS shards SYNC")
 
 
 def test_drop_replica_of_a_database():
