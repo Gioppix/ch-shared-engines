@@ -145,7 +145,14 @@ TEST(SharedMergeTreeRecords, Identity)
     EXPECT_TRUE(with_entry.ends_with("\nx-database entry: /db\t12\t0\n"));
     EXPECT_EQ(serializeRecord(parseRecord<TableMarker>(with_entry)), with_entry);
     EXPECT_THROW(parseRecord<TableMarker>(with_entry + "x-database entry: /db\t12\t0\n"), Exception);
-    auto t = checkFixture<TableObject>(table);
+
+    /// The fixture has no checksum, as older versions have written it. Now there is always one.
+    const String without_checksum(reinterpret_cast<const char *>(table), sizeof(table));
+    const auto t = parseRecord<TableObject>(without_checksum);
+    const auto with_checksum = serializeRecord(t);
+    EXPECT_EQ(with_checksum, without_checksum + "x-checksum: " + sipHash128String(without_checksum) + "\n");
+    EXPECT_EQ(serializeRecord(parseRecord<TableObject>(with_checksum)), with_checksum);
+
     auto r = checkFixture<RegistryEntry>(registry);
     auto ref = checkFixture<Reference>(reference);
     EXPECT_EQ(m.root, t.root);

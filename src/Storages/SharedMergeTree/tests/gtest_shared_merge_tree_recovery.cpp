@@ -1,7 +1,6 @@
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <IO/SharedThreadPools.h>
 #include <IO/WriteBufferFromFileBase.h>
-#include <Storages/SharedMergeTree/RecordIO.h>
 #include <Storages/SharedMergeTree/RecoveredTree.h>
 #include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/RecoveryIndex.h>
@@ -9,6 +8,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/Exception.h>
+#include <Common/SipHash.h>
 #include <Common/filesystemHelpers.h>
 #include <Common/scope_guard_safe.h>
 
@@ -458,10 +458,9 @@ TEST_F(SharedMergeTreeRecoveryObjectsTest, ConditionalWritesAreProven)
 /// Replaces the content of an object, so that the checksum fits again. Otherwise every change has the same error.
 String changeContent(String text, const String & from, const String & to)
 {
-    using enum RecordIO::Checksum;
     const bool has_end_mark = text.ends_with("\nend\n");
     if (has_end_mark)
-        text.resize(text.size() - RecordIO::end_mark.size());
+        text.resize(text.size() - strlen("end\n"));
     const auto last_line = text.rfind('\n', text.size() - 2) + 1;
     const bool is_required = text.substr(last_line).starts_with("checksum: ");
     EXPECT_TRUE(is_required || text.substr(last_line).starts_with("x-checksum: ")) << text;
@@ -472,9 +471,10 @@ String changeContent(String text, const String & from, const String & to)
     if (position != String::npos)
         text.replace(position, from.size(), to);
 
-    RecordIO::addChecksum(text, is_required ? Required : Optional);
+    const auto hash = sipHash128String(text);
+    text += (is_required ? "checksum: " : "x-checksum: ") + hash + "\n";
     if (has_end_mark)
-        text += RecordIO::end_mark;
+        text += "end\n";
     return text;
 }
 

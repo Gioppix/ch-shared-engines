@@ -47,8 +47,7 @@ function lose()
 # In the object that $1 matches, $2 becomes $3. Sets `name` and `content`.
 function change()
 {
-    name=$(sql "SELECT _file FROM $(objects "$1" One 'x UInt8') ORDER BY _file LIMIT 1")
-    content=$(sql "SELECT base64Encode(x) FROM $(objects "$name" RawBLOB 'x String')")
+    read -r name content < <(sql "SELECT _file, base64Encode(x) FROM $(objects "$1" RawBLOB 'x String') ORDER BY _file LIMIT 1")
     sql "INSERT INTO FUNCTION $(objects "$name" RawBLOB 'x String') SETTINGS s3_truncate_on_insert = 1
         SELECT throwIf(position(base64Decode('$content'), '$2') = 0) ? '' : replaceOne(base64Decode('$content'), '$2', '$3')"
     echo "${1%-*}: '$2' is '$3'"
@@ -105,7 +104,7 @@ sql "SELECT count(), sum(v), any(s) FROM t"
 echo "-- the table was recovered, so its state has a segment"
 lose
 damage 'segment-*' 'rows: 100' 'rows: 101'
-damage 'predecessors' '\\t' ' '
+damage 'predecessors' '\t' ' '
 sql "SYSTEM RESTORE REPLICA t FORCE"
 sql "SELECT count(), sum(v), any(s) FROM t"
 sql "INSERT INTO t VALUES (100, 'b', 1)"
