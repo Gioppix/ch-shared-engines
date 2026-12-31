@@ -54,12 +54,12 @@ $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/t' 1000"
 sql "DETACH TABLE t"
 sql "ATTACH TABLE t"
 
-# $1 is replaced by $2, and the last line is the checksum of everything before it.
+# $1 is replaced by $2. The checksum of everything before it is directly before the last line.
 function change_state()
 {
     sql "INSERT INTO FUNCTION $(objects "$incarnation/$first" RawBLOB 'x String') SETTINGS s3_truncate_on_insert = 1
-        SELECT concat(content, 'checksum: ', lower(hex(reverse(sipHash128(content)))), '\n')
-        FROM (SELECT replaceOne(replaceRegexpOne(x, 'checksum: [0-9a-f]{32}\n$', ''), '$1', '$2') AS content FROM $(objects "$incarnation/$first" RawBLOB 'x String'))"
+        SELECT concat(content, 'checksum: ', lower(hex(reverse(sipHash128(content)))), '\nend\n')
+        FROM (SELECT replaceOne(replaceRegexpOne(x, 'checksum: [0-9a-f]{32}\nend\n$', ''), '$1', '$2') AS content FROM $(objects "$incarnation/$first" RawBLOB 'x String'))"
 }
 
 echo "-- a feature that this version does not know"
