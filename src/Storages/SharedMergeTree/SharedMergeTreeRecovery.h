@@ -69,7 +69,8 @@ public:
     void compareBeforeSweep(const Joined & current);
 
     /// Returns when the object storage has this entry, so that a recovery does not undo it. The entry is committed, so nothing that this
-    /// throws may make the caller do the same again. If the table cannot go on, this is `UNKNOWN_STATUS_OF_TRANSACTION`.
+    /// throws may make the caller do the same again. If the table cannot go on, or if Keeper has lost an entry before this one, this is
+    /// `UNKNOWN_STATUS_OF_TRANSACTION`.
     void waitForEntry(Int64 entry, const std::function<void()> & check_cancelled);
 
     /// After the last replica has left the table, and before anything else is removed from Keeper. Writes the rest of the log, and then that
@@ -115,6 +116,9 @@ private:
     /// Returns false if there are none. If another replica was faster, its delta counts. With `seen`, only if `T/recovery` still has this
     /// version, otherwise it returns false. `seen` gets the present one.
     bool writeDelta(const Joined & current, Int64 last_entry, std::optional<Int32> * seen = nullptr);
+    /// After `writeDelta` has written nothing, although `last_entry` was committed. Throws `LostLogEntryException` if Keeper has lost the entry that
+    /// comes next. `readRecoveryLog` finds that only if a later entry is in the same request.
+    void checkHasNextEntry(const Joined & current, Int64 last_entry) const;
     /// The position of a table only goes up. That of another incarnation at the same path means nothing here.
     void advancePosition(const String & incarnation, Int64 new_position);
     /// The last entry of a replica that has joined, if the object storage lacks it. Its statement did not wait for that until the end. If more

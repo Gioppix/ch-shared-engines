@@ -1080,8 +1080,8 @@ StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() c
         if (joined->table->hasRecovery())
         {
             const auto recovery_record = parseRecord<Recovery>(joined->keeper->get(joined->table->recoveryPath()));
-            const auto since = joined->table->findTimeOfEntryAfter(*joined->keeper, recovery_record.position);
-            res.recovery_delay = since ? SharedMergeTreeRecovery::getSecondsSince(*since) : 0;
+            const auto missing = joined->table->findEntryAfter(*joined->keeper, recovery_record.position);
+            res.recovery_delay = missing ? SharedMergeTreeRecovery::getSecondsSince(missing->time_ms) : 0;
         }
     }
     catch (const Coordination::Exception & e)
