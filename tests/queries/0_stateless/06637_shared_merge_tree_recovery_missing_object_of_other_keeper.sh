@@ -49,10 +49,11 @@ function write_object()
     sql "INSERT INTO FUNCTION s3('$1', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT $2"
 }
 
-# The part is one object.
+# The part is one object, and nothing of it is in the log.
 sql "CREATE TABLE t (k UInt64, v UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000, min_bytes_for_full_part_storage = '1T',
-        min_rows_for_full_part_storage = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        min_rows_for_full_part_storage = 0, shared_merge_tree_max_bytes_of_small_files_in_log = 0,
+        shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 sql "INSERT INTO t SELECT number, number FROM numbers(1000)"
 incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%'")
 bucket=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')

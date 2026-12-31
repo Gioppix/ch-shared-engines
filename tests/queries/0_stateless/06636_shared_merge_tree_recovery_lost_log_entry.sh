@@ -71,7 +71,7 @@ function describe()
 # $1: how many entries are lost. The numbers of the log go on after them.
 function check()
 {
-    local t="t$1" last incarnation root_id requests=""
+    local t="t$1" last incarnation root_id output requests=""
     create "$t" "k UInt64"
     incarnation=$(get_incarnation "$t")
     sql "INSERT INTO $t VALUES (1)"
@@ -99,7 +99,9 @@ function check()
     wait_for "SYSTEM RELOAD ASYNCHRONOUS METRICS; SELECT value >= 3 FROM system.asynchronous_metrics WHERE metric = 'SharedMergeTreeMaxRecoveryDelay'"
 
     echo "the statements are committed, and are not repeated"
-    describe "$(sql "ALTER TABLE $t ON CLUSTER test_shard_localhost ATTACH PARTITION tuple() FROM source")"
+    output=$(sql "ALTER TABLE $t ON CLUSTER test_shard_localhost ATTACH PARTITION tuple() FROM source")
+    describe "$output"
+    grep -oE -m1 "The statement has changed the table before this error, completely or in part, so it is not executed again" <<< "$output"
     sql "SELECT count() FROM $t"
     describe "$(sql "ALTER TABLE $t ADD COLUMN v UInt64")"
     sql "SELECT count() FROM system.columns WHERE database = currentDatabase() AND table = '$t' AND name = 'v'"

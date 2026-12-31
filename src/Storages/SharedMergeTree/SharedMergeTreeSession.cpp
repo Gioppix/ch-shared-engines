@@ -299,11 +299,11 @@ std::exception_ptr SharedMergeTreeSession::explainMissingObject(const String & p
             {
                 reason = callbacks.find_foreign_deletion(Joined{getKeeper(), protector->table, protector->epoch, /*attempts=*/ {}});
             }
-            catch (const Exception & e)
+            catch (...) // Ok: the message has the reason
             {
                 return std::make_exception_ptr(Exception(ErrorCodes::ABORTED,
                     "An object of the part {} is missing. It is not known whether data is lost, or whether the table was recovered in another "
-                    "Keeper and the object was deleted there ({}): {}", part_name, e.message(), error));
+                    "Keeper and the object was deleted there ({}): {}", part_name, getCurrentExceptionMessage(/*with_stacktrace=*/ false), error));
             }
             if (reason)
                 return std::make_exception_ptr(Exception(ErrorCodes::TABLE_IS_READ_ONLY,

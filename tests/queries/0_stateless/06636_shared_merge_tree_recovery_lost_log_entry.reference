@@ -6,7 +6,8 @@ after a restart it has everything, and only the object storage lacks something
 3
 1
 the statements are committed, and are not repeated
-(UNKNOWN_STATUS_OF_TRANSACTION)
+(ABORTED)
+The statement has changed the table before this error, completely or in part, so it is not executed again
 4
 (UNKNOWN_STATUS_OF_TRANSACTION)
 1
@@ -22,7 +23,8 @@ after a restart it has everything, and only the object storage lacks something
 3
 1
 the statements are committed, and are not repeated
-(UNKNOWN_STATUS_OF_TRANSACTION)
+(ABORTED)
+The statement has changed the table before this error, completely or in part, so it is not executed again
 4
 (UNKNOWN_STATUS_OF_TRANSACTION)
 1
