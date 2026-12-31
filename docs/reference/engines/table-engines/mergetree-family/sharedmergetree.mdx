@@ -395,14 +395,24 @@ SELECT partition_id, name, reason, modification_time, bytes_on_disk FROM system.
 - `unconfirmed-closed`: the server had stopped or was cut off before the loss. Most of these inserts have failed, and their clients have repeated them.
 - `unconfirmed-duplicate`: the table had an insert with the same data already, so most likely it has the rows. They are only missing if the same data was inserted twice on purpose, and the table had forgotten the first insert by then: after `replicated_deduplication_window_seconds` (one hour), or after `replicated_deduplication_window` newer tokens (10,000 for the whole table, which can be minutes on a busy one).
 
-Do this before the clients write again. A detached part cannot be read, so attach the parts one by one, and then look for rows that are there twice. The setting is your confirmation that you do that:
+Do this before the clients write again. Before you attach the first part, run `SYSTEM STOP MERGES events` on every server, otherwise a merge can take in the attached part. Run `SYSTEM START MERGES events` at the end. A detached part cannot be read, so attach the parts one by one, and then look for rows that are there twice. The setting is your confirmation that you do that:
 
 ```sql
 ALTER TABLE events ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 1;
+```
+
+**Never drop a part only because `ATTACH PART` was refused. Its rows can be confirmed inserts that are nowhere else.** Without this setting, every one of these parts is refused. After any other error, remove the cause and attach the part again, or leave it detached, which costs only its storage. Drop a part only in one of these two cases:
+
+- The refusal says that the table "knows all of its deduplication tokens", or the reason is `unconfirmed-duplicate`, **and the same data cannot have been inserted twice on purpose.** The table knows an insert with the same data, and this part can be a second one that was confirmed too. If that is possible, attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and compare the rows with your source.
+- You have attached it, compared its rows as described below, and taken it out again.
+
+```sql
 ALTER TABLE events DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
 
-Run `SYSTEM STOP MERGES events` on every server before that, and `SYSTEM START MERGES events` at the end. Otherwise a merge can take in the attached part. The attached part has a new name, the one with the highest block number in `system.parts`. This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
+Drop the parts one by one. `DROP DETACHED PARTITION` also takes those that you have not looked at yet.
+
+The attached part has a new name, the one with the highest block number in `system.parts`. This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
 
 ```sql
 SELECT sum(here) AS rows_of_part, sumIf(here, elsewhere >= here) AS rows_twice FROM
@@ -433,7 +443,7 @@ DROP TABLE only_here;
 
 With `SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines, the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
 
-- **A part is refused with `INSERT_WAS_DEDUPLICATED` if the table knows that it has rows of it.** If the message says that it knows *all* deduplication tokens of the part, drop the part. If it knows only some of them, do not: an asynchronous insert has rows of several clients in one part, and only some of them have repeated theirs. Attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and replace it by its missing rows as described above.
+- **A part is refused with `INSERT_WAS_DEDUPLICATED` if the table knows that it has rows of it.** If the message says that it knows *all* deduplication tokens of the part, drop the part, unless the same data can have been inserted twice on purpose, see above. If it knows only some of them, do not drop it: an asynchronous insert has rows of several clients in one part, and only some of them have repeated theirs. Attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and replace it by its missing rows as described above.
 - An insert that is repeated after its part was attached is recognized, as long as the part was not detached again and the table keeps its token (`replicated_deduplication_window` and `replicated_deduplication_window_seconds`).
 - **This needs deduplication.** If the insert was made without it, or if the client puts the rows into other blocks when it repeats them, the table cannot tell. The same holds for a repeated `INSERT ... SELECT` without `ORDER BY ALL` or an `insert_deduplication_token`.
 - An insert whose objects are missing or damaged is not offered. The server log names it ("Leaving out the insert").
