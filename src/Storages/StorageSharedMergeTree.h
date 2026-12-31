@@ -727,6 +727,8 @@ private:
     void attachRestoredParts(MutableDataPartsVector && parts, const ContextPtr & query_context, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
     /// In the memory of each server alone, every replica would repeat a TTL merge.
     bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
+    /// One server makes a merge or a mutation, and the others read the same objects.
+    bool replicasCompareMergedParts() const override { return false; }
 
     const TableZnodeInfo zookeeper_info;
     /// The definition with which the table was created or loaded, for `getDefinitionWithoutSecrets`.
