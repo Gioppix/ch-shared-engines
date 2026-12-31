@@ -167,7 +167,7 @@ void SharedMergeTreeKeeper::checkHasEntryAfter(zkutil::ZooKeeper & keeper, Int64
     chassert(position < last);
     /// One request shows one state.
     const Strings paths{markerPath(), recoveryPath(), replacedPath(), logPath(position + 1)};
-    const auto reads = keeper.tryGet(paths);
+    auto reads = keeper.tryGet(paths);
     for (size_t i = 0; i < paths.size(); ++i)
         if (reads[i].error != Error::ZNONODE)
             checkRead(reads[i], paths[i]);
