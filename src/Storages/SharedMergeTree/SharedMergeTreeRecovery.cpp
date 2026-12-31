@@ -215,7 +215,9 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::compare
                 "The object storage says that the table {} was dropped or recovered, but Keeper still has it, for example because it was "
                 "restored from an older snapshot. Whatever is written now would be lost, because the table cannot be recovered again",
                 table.getMarker().incarnation), .is_keeper_behind = true};
-        if (chain->id != *read.recovery.id)
+        /// If the object that has it is damaged, only the next delta can tell. The position is right in any case.
+        const bool is_id_known = !chain->damaged || !chain->id.empty();
+        if (is_id_known && chain->id != *read.recovery.id)
             return Problem{.reason = fmt::format(
                 "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
                 "snapshot. According to Keeper, the object storage has the log up to the entry {} with the id {}, but it does not. {}",
@@ -230,7 +232,8 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::compare
             .position = read.recovery.position,
             .base_position = chain->beginning,
             .deltas_after_base = chain->deltas,
-            .look_ns = now_ns};
+            .look_ns = now_ns,
+            .damaged = chain->damaged};
         return {};
     }
 }
@@ -260,8 +263,19 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             deltas_after_base = compared->deltas_after_base;
             {
                 std::lock_guard lock(checked_mutex);
+                if (checked_incarnation != table.getMarker().incarnation)
+                {
+                    damaged_object.clear();
+                    damaged_since_ms = 0;
+                }
                 checked_incarnation = table.getMarker().incarnation;
                 position = compared->position;
+            }
+            if (compared->damaged)
+            {
+                setDamagedObject(compared->damaged->name);
+                LOG_ERROR(log, "The table can be used, but not recovered if Keeper loses its data, because an object is damaged: {}",
+                    compared->damaged->error);
             }
             generation = compared->generation;
             was_checked = true;
@@ -524,6 +538,12 @@ void SharedMergeTreeRecovery::compareBeforeSweep(const Joined & current)
     }
     if (!compared)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The recovery of the table is not on, so the objects that seem to belong to nobody stay");
+    if (compared->damaged)
+        setDamagedObject(compared->damaged->name);
+    std::lock_guard lock(checked_mutex);
+    if (!damaged_object.empty())
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The objects that seem to belong to nobody stay, because the object {} of the recovery is damaged", damaged_object);
 }
 
 void SharedMergeTreeRecovery::advancePosition(const String & incarnation, Int64 new_position)
@@ -789,11 +809,78 @@ UInt64 SharedMergeTreeRecovery::getSecondsSince(Int64 time_ms)
 
 UInt64 SharedMergeTreeRecovery::getDelaySeconds() const
 {
-    const Int64 since_ms = missing_since_ms;
     /// Nobody writes without a session, and then the table is readonly.
-    if (!since_ms || position >= missing_entry || !storage.session->tryGetJoined())
+    if (!storage.session->tryGetJoined())
         return 0;
-    return getSecondsSince(since_ms);
+    const Int64 since_ms = missing_since_ms;
+    return std::max(since_ms && position < missing_entry ? getSecondsSince(since_ms) : 0, getDamagedSeconds());
+}
+
+UInt64 SharedMergeTreeRecovery::getDamagedSeconds() const
+{
+    const Int64 since_ms = damaged_since_ms;
+    return since_ms ? getSecondsSince(since_ms) : 0;
+}
+
+void SharedMergeTreeRecovery::setDamagedObject(const String & name)
+{
+    std::lock_guard lock(checked_mutex);
+    if (damaged_object == name)
+        return;
+    damaged_object = name;
+    /// If two objects are damaged, one server can find them in turn.
+    if (!damaged_since_ms)
+        damaged_since_ms = timeInMilliseconds(std::chrono::system_clock::now());
+}
+
+void SharedMergeTreeRecovery::lookAtDamagedObject(const Joined & current)
+{
+    if (!damaged_since_ms
+        || (since_look_at_damaged_object && since_look_at_damaged_object->elapsedMilliseconds() < periods_between_looks * getPeriodMs()))
+        return;
+    since_look_at_damaged_object.emplace();
+    String name;
+    {
+        std::lock_guard lock(checked_mutex);
+        name = damaged_object;
+    }
+    const auto & incarnation = current.table->getMarker().incarnation;
+    const auto objects = storage.getRecoveryObjects(incarnation);
+    if (isNeededAndDamaged(objects, generation, name))
+        return;
+
+    /// Often there is more than one, so read everything that a recovery needs. This happens only after a repair.
+    try
+    {
+        const auto table = objects.tryRead<TableObject>("table");
+        if (!table)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The object recovery/{}/table is missing", incarnation);
+        readRecoveryState(objects, *table, generation, [this]
+        {
+            if (stopped)
+                throw Exception(ErrorCodes::ABORTED, "The table is shut down");
+        });
+    }
+    catch (const DamagedRecoveryObjectException & e)
+    {
+        setDamagedObject(e.getObjectName());
+        LOG_ERROR(log, "The object {} of the recovery was repaired or replaced, but another one is damaged, so the table still cannot be recovered: {}",
+            name, e.message());
+        return;
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, fmt::format(
+            "The object {} of the recovery was repaired or replaced, but the rest cannot be read. Will look again", name));
+        return;
+    }
+
+    std::lock_guard lock(checked_mutex);
+    if (damaged_object != name)
+        return;
+    damaged_object.clear();
+    damaged_since_ms = 0;
+    LOG_INFO(log, "The object {} of the recovery is not damaged any more, or a newer state has replaced it", name);
 }
 
 void SharedMergeTreeRecovery::run()
@@ -889,12 +976,20 @@ void SharedMergeTreeRecovery::run()
                 writeBase(*current);
                 since_base_failed.reset();
             }
+            catch (const DamagedRecoveryObjectException & e)
+            {
+                setDamagedObject(e.getObjectName());
+                since_base_failed.emplace();
+                throw;
+            }
             catch (...)
             {
                 since_base_failed.emplace();
                 throw;
             }
         }
+        if (current && !stopped)
+            lookAtDamagedObject(*current);
     }
     catch (const LostLogEntryException & e)
     {

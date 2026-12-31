@@ -3290,9 +3290,36 @@ class AuditTest(unittest.TestCase):
             with patch.dict(self.objects):
                 self.objects.pop(deltas[1])
                 self.assertIn("is at 3, but its chain has the ends [1]", self.audit()[1])
-            # All of this is below the next base. A slow server has written the delta again, with an earlier end.
+            # The state before the next base is a second copy, with everything since then.
+            older = f"{directory}base-0000000001-{1:020d}-{'5' * 32}"
             self.put_base(3, last_id, [("part", new)])
-            self.objects.pop(f"{directory}segment-0000000001-{1:020d}-{'5' * 32}-0")
+            self.assertEqual(self.audit(), (0, ""))
+            segment = older.replace("base-", "segment-") + "-0"
+            for path, message in ((deltas[1], "there is no delta after 1"), (segment, f"missing {segment.removeprefix(directory)}")):
+                with self.subTest(message=message), patch.dict(self.objects):
+                    self.objects.pop(path)
+                    self.assertIn(message, self.audit()[1])
+            with patch.dict(self.objects):
+                self.put_delta(UID, {2: texts[2]})
+                self.assertIn("there is no delta after 2", self.audit()[1])
+            with patch.dict(self.objects):
+                self.put_delta(UID + "1", {2: texts[2], 3: texts[3]})
+                self.assertIn(f"follows {UID}1, but the second copy has {UID} there", self.audit()[1])
+            with patch.dict(self.objects):
+                self.put_base(3, last_id + "1", [("part", new)])
+                self.assertIn(f"its deltas lead to 3 with the id {last_id}", self.audit()[1])
+            # A base that arrives late counts as the second copy if it is newer. Of what is older, anything can be missing.
+            with patch.dict(self.objects):
+                middle = read_log(texts[2], 2).id
+                self.put_base(2, middle, [("part", old)], "7" * 32)
+                self.assertIn("there is no delta after 2", self.audit()[1])
+                self.put_delta(middle, {3: texts[3]})
+                self.objects.pop(segment)
+                self.objects.pop(deltas[1])
+                self.assertEqual(self.audit(), (0, ""))
+            # Without a state before it, all of this is ignored. A slow server has written the delta again, with an earlier end.
+            self.objects.pop(older)
+            self.objects.pop(segment)
             self.objects[f"{directory}segment-0000000001-{2:020d}-{'8' * 32}-7"] = b"cut"
             self.put_delta(UID, {2: texts[2]})
             self.assertEqual(self.audit(), (0, ""))
@@ -3555,7 +3582,6 @@ class AuditTest(unittest.TestCase):
         size = len(self.objects[last])
         clone += f"dep: {uid}\t{INC}\t1\t{size}\ndep: {EPOCH}-i7\t{other}\t1\t4\n"
         with patch.dict(self.objects):
-            self.objects.pop(delta)
             self.put_base(3, uid, [("detached", clone)])
             self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
             self.objects.pop(last)

@@ -1274,6 +1274,8 @@ class Audit:
             replaced = max((self.position_of(name) for name in objects if name.startswith("base-")), default=0)
             if first and first not in objects and not replaced:
                 self.errors.append(f"missing first state {first} of {inc}")
+            older = {name: path for name, path in objects.items() if self.position_of(name) < replaced}
+            all_deltas = deltas
             deltas = {start: path for start, path in deltas.items() if start >= replaced}
             objects = {name: path for name, path in objects.items() if self.position_of(name) >= replaced}
             segments = {name: objects.pop(name) for name in list(objects) if name.startswith("segment-")}
@@ -1285,6 +1287,7 @@ class Audit:
                 state, parts = bases[chosen]
                 for name in others:
                     self.compare_bases(inc, chosen, bases[chosen], name, bases[name])
+                self.check_second_copy(inc, table, first, older, all_deltas, chosen, state)
             else:
                 chosen = first
                 if inc in self.predecessors:
@@ -1606,6 +1609,35 @@ class Audit:
                 self.errors.append(f"{name} and {other_name} of {inc} have a different {key}")
         if base[1] != other[1]:
             self.errors.append(f"{name} and {other_name} of {inc} have different parts")
+
+    def check_second_copy(self, inc, table, first, older, deltas, newest, newest_state):
+        """If the newest base is damaged and somebody takes it away, the state before it counts. So that one is complete, and the deltas
+        lead from it to the newest one. What is older than that can be incomplete."""
+        states = [name for name in older if name == first or name.startswith("base-")]
+        if not states:
+            return
+        # Everybody takes the one with the smallest id.
+        name = min(states, key=lambda state: (-self.position_of(state), state))
+        segments = {other: path for other, path in older.items() if other.startswith("segment-")}
+        state, _ = self.read_base(inc, name, older[name], segments)
+        end, last_id = self.position_of(name), state["id"]
+        target = self.position_of(newest)
+        while end < target:
+            if end not in deltas:
+                self.errors.append(f"{name} of {inc} is no second copy of {newest}: there is no delta after {end}")
+                return
+            path = deltas[end]
+            from_id, texts = read_delta(self.bucket.read(path))
+            require(min(texts) == end + 1, f"{path} begins with entry {min(texts)}")
+            if from_id != last_id:
+                self.errors.append(f"{path} follows {from_id}, but the second copy has {last_id} there")
+            for seq, text in texts.items():
+                if table and text != self.log_texts[inc].get(seq, text):
+                    self.errors.append(f"entry {seq} of {path} is not the one in the log")
+            end = max(texts)
+            last_id = read_log(texts[end], end, is_recovered=inc in self.predecessors).id
+        if (end, last_id) != (target, newest_state["id"]):
+            self.errors.append(f"{name} of {inc} is no second copy of {newest}: its deltas lead to {end} with the id {last_id}")
 
     def check_chain(self, inc, table, state, parts, deltas):
         """Each delta goes on where the one before has ended, and it has the same entries as the log, byte by byte."""

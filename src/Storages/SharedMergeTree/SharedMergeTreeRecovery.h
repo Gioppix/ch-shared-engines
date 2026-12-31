@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/Logger_fwd.h>
@@ -53,8 +54,11 @@ public:
     bool isOn() const { return generation != 0; }
     /// Before that, nobody knows whether the table has recovery.
     bool wasChecked() const { return was_checked; }
-    /// For how many seconds the object storage lacks an entry of the log. `run` finds that out, so it can be some seconds old.
+    /// For how many seconds the table cannot be recovered completely: the object storage lacks an entry of the log, or an object is damaged. `run`
+    /// finds that out, so it can be some seconds old.
     UInt64 getDelaySeconds() const;
+    /// Since when this server knows that an object is damaged which a recovery would need. 0 if there is none.
+    UInt64 getDamagedSeconds() const;
     /// The same for an entry that was committed at this moment, by the clock of Keeper.
     static UInt64 getSecondsSince(Int64 time_ms);
     /// Which entry of the log Keeper has lost, as long as the object storage would need it next. Otherwise empty.
@@ -110,6 +114,8 @@ private:
         size_t deltas_after_base = 0;
         /// When the end of the generation was read.
         UInt64 look_ns = 0;
+        /// The last object that Keeper knows. The table can be used, but not recovered.
+        std::optional<SharedMergeTree::DamagedRecoveryObject> damaged;
     };
 
     /// Sets neither `compared` nor a problem if the recovery is not on.
@@ -134,8 +140,11 @@ private:
     std::optional<Int64> findMissingJoin(const Joined & current) const;
     /// Whether recovery would have to read many deltas.
     bool isBaseDue() const;
-    /// Replaces all deltas by a new state, and deletes what is older.
+    /// Replaces all deltas by a new state, and deletes what is older than the state before.
     void writeBase(const Joined & current);
+    /// Remembers it, and since when, until `lookAtDamagedObject` finds that it was repaired or replaced.
+    void setDamagedObject(const String & name);
+    void lookAtDamagedObject(const Joined & current);
     /// Throws if the generation was closed.
     void look(const Joined & current);
     /// Throws if the table was dropped or recovered. Then only an older copy of Keeper still has it.
@@ -159,6 +168,11 @@ private:
     /// at which `run` has seen it, so up to a third of the period later.
     std::atomic<Int64> missing_entry = 0;
     std::atomic<Int64> missing_since_ms = 0;
+    /// An object of the chain that is damaged, with `checked_mutex`, and when it was found. Until it is repaired, no new state can be written.
+    String damaged_object;
+    std::atomic<Int64> damaged_since_ms = 0;
+    /// Only for `run`.
+    std::optional<Stopwatch> since_look_at_damaged_object;
     mutable std::mutex lost_entry_mutex;
     /// The position from which nothing could be written any more. With another one, the message does not count.
     Int64 lost_entry_after = -1;

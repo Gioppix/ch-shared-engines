@@ -14,6 +14,21 @@
 namespace DB
 {
 
+/// An object is there, but its content is not what anybody has written. Not for the content of another version, or an error of the object storage.
+class DamagedRecoveryObjectException : public Exception
+{
+public:
+    DamagedRecoveryObjectException(const Exception & reason, const String & object_name_) : Exception(reason), object_name(object_name_) { }
+
+    const String & getObjectName() const { return object_name; }
+
+private:
+    DamagedRecoveryObjectException * clone() const override { return new DamagedRecoveryObjectException(*this); }
+    void rethrow() const override { throw *this; } /// NOLINT(cert-err60-cpp)
+
+    String object_name;
+};
+
 /// The objects of one incarnation below `recovery/<incarnation>/`, or of one root below `recovery_cross/<root id>/`, that are written once.
 ///
 /// Every question that two sides could answer differently is decided by one such object. Whoever writes it first has decided, and nobody
@@ -85,13 +100,12 @@ private:
         }
         catch (Exception & e)
         {
-            addObject(e, name);
-            throw;
+            throwWithObject(e, name);
         }
     }
 
-    /// Which object it was, and what to do if it is damaged.
-    void addObject(Exception & e, const String & name) const;
+    /// Says which object it was, and what to do if it is damaged.
+    [[noreturn]] void throwWithObject(Exception & e, const String & name) const;
     void writeContent(const String & name, const String & content) const;
     String writeContentOnce(const String & name, const String & content) const;
     std::optional<String> tryReadContent(const String & name) const;
