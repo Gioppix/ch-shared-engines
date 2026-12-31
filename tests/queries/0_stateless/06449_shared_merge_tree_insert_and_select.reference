@@ -20,8 +20,8 @@
 2_0_0_0	333	2	1	1	Packed
 r1	1003	1
 r2	1003	1
-r1	0	0	7
-r2	0	0	7
+r1	0	0	9
+r2	0	0	9
 -- a replica that joins later, and one that starts again
 1003	517500
 1003	517500

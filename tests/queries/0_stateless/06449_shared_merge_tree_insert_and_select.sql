@@ -29,6 +29,7 @@ SELECT '-- the parts of both are the same objects';
 SELECT name, rows, uniqExact(table), uniqExact(hash_of_all_files), uniqExact(bytes_on_disk), any(part_storage_type)
 FROM system.parts WHERE database = currentDatabase() AND active GROUP BY ALL ORDER BY name;
 SELECT table, total_rows, total_bytes > 0 FROM system.tables WHERE database = currentDatabase() ORDER BY name;
+-- The log has an entry for the table, for each of the two joins, because the table has recovery, and for each of the 6 parts.
 SELECT table, is_readonly, queue_size, log_pointer FROM system.replicas WHERE database = currentDatabase() ORDER BY table;
 
 SELECT '-- a replica that joins later, and one that starts again';
