@@ -545,8 +545,9 @@ void SharedMergeTreeSession::createOrJoin(
             throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
                 "The table at {} already exists, so this statement cannot fill it: its rows would be added to those of the statement that has "
                 "created the table. To add them, create the replica with a plain CREATE TABLE and then use INSERT INTO ... SELECT. If the table "
-                "is left from a statement that has failed, wait until the server of that statement has removed it, or remove it with a plain "
-                "CREATE TABLE and DROP TABLE ... SYNC. Or create the new table with another path",
+                "is left from a statement that has failed, wait until the server of that statement has removed it. If that server was killed, "
+                "use DROP TABLE ... SYNC there for the table whose name begins with `_tmp_replace_`. Only if no server has the table any more, "
+                "remove it with a plain CREATE TABLE and DROP TABLE ... SYNC. Or create the new table with another path",
                 identity.table_path);
 
         callbacks.check_table(opened, StructureCheck::Equal);

@@ -498,7 +498,7 @@ StorageMaterializedView::StorageMaterializedView(
         manual_create_query->setTable(inner_name);
         manual_create_query->uuid = to_inner_uuid;
         manual_create_query->has_uuid = to_inner_uuid != UUIDHelpers::Nil;
-        manual_create_query->is_filled_by_populate = query.isCreateQueryWithImmediateInsertSelect();
+        manual_create_query->is_filled_by_outer_query = query.isCreateQueryWithImmediateInsertSelect() && !is_restore_from_backup;
 
         auto new_columns_list = make_intrusive<ASTColumns>();
         new_columns_list->set(new_columns_list->columns, query.columns_list->columns->ptr());
