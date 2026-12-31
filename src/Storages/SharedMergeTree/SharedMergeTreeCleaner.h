@@ -114,6 +114,9 @@ private:
     /// How long an entry that can go waits at most until a round is worth it.
     UInt64 getMaxWaitMs() const;
     static double getRandomWaitPeriods();
+    /// Somebody has asked for the round now, so it does not wait for the period, which can be much longer. Also if an entry of the log has
+    /// arrived meanwhile, maybe the one of the last round, and has scheduled the next run after the period.
+    void scheduleRequestedRun(UInt64 next_ms);
     /// Runs again when the first of the entries that are too young is old enough, or when the next sweep is due.
     void scheduleDistantRun();
 
