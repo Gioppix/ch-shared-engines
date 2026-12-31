@@ -271,9 +271,11 @@ The first two are settings of the table. For dropped parts the larger one of the
 ALTER TABLE events ON CLUSTER my_cluster MODIFY SETTING shared_merge_tree_dropped_parts_lifetime = 0;
 ```
 
-`shared_merge_tree_dropped_tables_lifetime` is a server setting. Any server with a table of this family on the same disk can delete the objects of a dropped table, so the shortest time of all servers counts. It begins when the last replica is removed from ClickHouse Keeper, so when `UNDROP TABLE` does not work any more. **This time is no way back.** The list of the parts is gone from ClickHouse Keeper then, and without it nobody can tell which objects belonged to the table at the end.
+`shared_merge_tree_dropped_tables_lifetime` is a server setting. Any server with a table of this family on the same disk can delete the objects of a dropped table, so the shortest time of all servers counts. It begins when the last replica is removed from ClickHouse Keeper, so when `UNDROP TABLE` does not work any more. **This time is no way back.** The list of the parts is gone from ClickHouse Keeper then, and no statement brings back a table that was dropped.
 
 `system.shared_merge_tree_dropped` shows the dropped tables. A table stays there for some time after all its objects are deleted, because an upload can arrive late: for seven more of these periods, and for at least one day.
+
+**A dropped table with [recovery](#recover-tables) leaves a few small objects in the bucket for good,** usually three, in the directory `recovery` below the prefix of the disk. They say how the table has ended and contain no rows. Do not delete them, because a server that was stopped for a long time could need them.
 
 To find out why the objects of removed parts are still there, look at `state` and `waits_for` in `system.shared_merge_tree_garbage`:
 
@@ -332,7 +334,8 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10;
 - The object storage has to support conditional writes (`If-None-Match`). `CREATE` tests this and is refused otherwise.
 - Statements that remove or change data, such as `DROP PARTITION` or `ALTER TABLE ... UPDATE`, return only after the object storage has got them. This takes a moment longer.
 - **Inserts do not wait. After a complete loss of ClickHouse Keeper, confirmed inserts of about the last 30 seconds (the time in the setting) come back only when you attach the parts that are offered,** see step 9 below and [Unconfirmed inserts](#unconfirmed-inserts). While the object storage is slow or refuses writes, these are the inserts of a longer time. `recovery_delay` in `system.shared_merge_tree_epochs` shows how long.
-- `shared_merge_tree_orphaned_objects_lifetime` has to be at least one day for such a table. A loss that nobody notices in this time costs the inserts that Keeper has forgotten.
+- `shared_merge_tree_orphaned_objects_lifetime` has to be at least one day for such a table. Otherwise `CREATE` is refused, also if the shorter time comes from the configuration of the server. A loss that nobody notices in this time costs the inserts that Keeper has forgotten.
+- Recovery needs more requests to the object storage: about one `PUT` and one `GET` for each table in each period in which something has changed, one `PUT` more for an insert into a table with projections, and at least one `PUT` and one `GET` for each statement that has to wait. Its objects are small and are replaced all the time, so `system.blob_storage_log` also shows deletions in the directory `recovery`.
 - It does not protect from the loss of the bucket. For that, make a [backup](#back-up-a-table).
 
 ### What a recovered table contains {#what-a-recovered-table-contains}
