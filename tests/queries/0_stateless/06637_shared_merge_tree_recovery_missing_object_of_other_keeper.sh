@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest
+# Tags: zookeeper, no-fasttest, no-parallel
 # no-fasttest: needs S3
+# no-parallel: drops the caches of the server
 
 # The client also prints log messages of the server, and one of them can name another error than the statement.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -61,7 +62,8 @@ prefix=$(sql "SELECT extract(value, 'prefix: ([^\\n]*)') FROM system.zookeeper W
 url=$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket$prefix/")
 bucket=$(sed -E 's|([^:])/+|\1/|g' <<< "$bucket")
 object="$bucket$(sql "SELECT substring(_path, position(_path, '/') + 1) FROM s3('$url*/$incarnation/*/i*/0', 'clickhouse', 'clickhouse', 'One', 'x UInt8')")"
-content=$(sql "SELECT base64Encode(x) FROM s3('$object', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')")
+copy="$bucket$CLICKHOUSE_TEST_UNIQUE_NAME/copy"
+write_object "$copy" "x FROM s3('$object', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')"
 query
 
 echo "-- nobody has recovered the table"
@@ -88,6 +90,7 @@ sql "ATTACH TABLE t"
 query
 
 echo "-- the object is there again"
-write_object "$object" "base64Decode('$content')"
+write_object "$object" "x FROM s3('$copy', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')"
+delete_object "$copy"
 wait_for "SELECT uniqExact(s) = 10000 FROM t"
 query
