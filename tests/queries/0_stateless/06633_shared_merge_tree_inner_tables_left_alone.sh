@@ -46,6 +46,7 @@ create in_use in_use in_use
 create detached detached detached
 sql "CREATE TABLE source (k UInt64) ENGINE = Memory"
 sql "CREATE MATERIALIZED VIEW view ENGINE = SharedMergeTree('$path/view', '1') ORDER BY k $settings AS SELECT k FROM source"
+sql "INSERT INTO source SELECT number FROM numbers(10)"
 sql "DETACH TABLE detached"
 sql "SELECT countIf(name LIKE '.inner_id.%') FROM system.tables WHERE database = currentDatabase()"
 left_alone "count()"
@@ -64,3 +65,4 @@ sql "ATTACH TABLE detached"
 for table in in_use detached new; do
     sql "SELECT '$table', count(), uniqExact(timestamp) FROM timeSeriesSamples($table)"
 done
+sql "SELECT 'view', count(), uniqExact(k) FROM view"
