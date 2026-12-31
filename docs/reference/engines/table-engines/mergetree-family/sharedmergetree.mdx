@@ -317,6 +317,8 @@ Merges, `DROP PARTITION` and queries go on. The error message says what holds ba
 
 Inserts are accepted again as soon as the log is short enough. Nothing has to be restarted.
 
+The settings `max_table_size_rows`, `max_table_size_bytes_compressed` and `max_table_size_bytes_uncompressed` of the table also refuse inserts, with `TABLE_SIZE_LIMIT_EXCEEDED`. An insert is checked before each part that it adds. So the parts before the error stay in the table, and the table can exceed the limit by one part, or by more if several inserts run at the same time. `ATTACH PARTITION ... FROM`, `REPLACE PARTITION` and `MOVE PARTITION ... TO TABLE` are refused as a whole before they copy anything, unless they add no more than they replace. The limits do not stop merges, mutations and `RESTORE`. In a `Replicated` database with several shards, these statements for partitions check only the shard of the server that you are connected to.
+
 ## Recover tables after ClickHouse Keeper has lost its data {#recover-tables}
 
 Only ClickHouse Keeper knows which objects belong to a table. If it loses its data, because all of its disks are gone or because it was restored from an older snapshot, the objects alone are of no use. A table that was created with the setting `shared_merge_tree_recovery_period_seconds` also writes this list to the object storage, at least once in this time:

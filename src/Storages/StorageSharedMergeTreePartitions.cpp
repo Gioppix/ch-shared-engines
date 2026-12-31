@@ -75,6 +75,8 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <string_view>
+#include <tuple>
 
 
 namespace CurrentMetrics
@@ -103,6 +105,7 @@ namespace ErrorCodes
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT;
+    extern const int TABLE_SIZE_LIMIT_EXCEEDED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
@@ -139,6 +142,9 @@ namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsUInt64 index_granularity;
     extern const MergeTreeSettingsUInt64 max_bytes_to_buffer_for_packed_part;
+    extern const MergeTreeSettingsUInt64 max_table_size_bytes_compressed;
+    extern const MergeTreeSettingsUInt64 max_table_size_bytes_uncompressed;
+    extern const MergeTreeSettingsUInt64 max_table_size_rows;
 }
 
 using SharedMergeTree::LogEntry;
@@ -960,12 +966,96 @@ void StorageSharedMergeTree::checkHasReadParts() const
 }
 
 /// Unlike `getTotals`, it does not depend on whether queries can see each part already.
-static size_t getSizeOfRecords(const SharedMergeTreePartsUpdater::Snapshot & snapshot)
+static SharedMergeTreePartsUpdater::Totals getSizeOfRecords(const SharedMergeTreePartsUpdater::Snapshot & snapshot)
 {
-    size_t size = 0;
+    SharedMergeTreePartsUpdater::Totals size;
     for (const auto & part : snapshot.parts)
-        size += part.record->bytes;
+    {
+        size.rows += part.record->rows;
+        size.bytes += part.record->bytes;
+        size.uncompressed_bytes += part.record->uncompressed_bytes;
+    }
     return size;
+}
+
+/// Calls `check` for each limit that is set, with its name, its value, and what it counts.
+static void forEachTableSizeLimit(const MergeTreeSettings & settings, auto && check)
+{
+    using Totals = SharedMergeTreePartsUpdater::Totals;
+    const std::tuple<std::string_view, UInt64, size_t Totals::*> limits[] = {
+        {"max_table_size_rows", settings[MergeTreeSetting::max_table_size_rows].value, &Totals::rows},
+        {"max_table_size_bytes_compressed", settings[MergeTreeSetting::max_table_size_bytes_compressed].value, &Totals::bytes},
+        {"max_table_size_bytes_uncompressed", settings[MergeTreeSetting::max_table_size_bytes_uncompressed].value, &Totals::uncompressed_bytes},
+    };
+    for (const auto & [name, limit, field] : limits)
+        if (limit)
+            check(name, limit, field);
+}
+
+static String formatTableSize(size_t SharedMergeTreePartsUpdater::Totals::* field, UInt64 size)
+{
+    return field == &SharedMergeTreePartsUpdater::Totals::rows ? fmt::format("{} rows", size) : formatReadableSizeWithBinarySuffix(size);
+}
+
+/// In a `Replicated` database, the initiator has checked its own shard. A server of another shard would repeat a refused entry for ever, and hold
+/// up its database.
+static bool isSecondaryInDatabase(const ContextPtr & query_context)
+{
+    const auto transaction = query_context->getZooKeeperMetadataTransaction();
+    return transaction && !transaction->isInitialQuery();
+}
+
+bool StorageSharedMergeTree::hasTableSizeLimits() const
+{
+    bool has_limits = false;
+    forEachTableSizeLimit(*getSettings(), [&](std::string_view, UInt64, auto) { has_limits = true; });
+    return has_limits;
+}
+
+void StorageSharedMergeTree::checkTableSizeLimits(const ContextPtr & query_context) const
+{
+    if (!hasTableSizeLimits() || isSecondaryInDatabase(query_context))
+        return;
+
+    const auto size = getSizeOfRecords(updater->getSnapshot());
+    forEachTableSizeLimit(*getSettings(), [&](std::string_view name, UInt64 limit, auto field)
+    {
+        if (size.*field > limit)
+            throw Exception(ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED,
+                "Table size limit exceeded: the table {} has {}, and the setting `{}` allows {}. What this statement has added before stays in the table",
+                getStorageID().getNameForLogs(), formatTableSize(field, size.*field), name, formatTableSize(field, limit));
+    });
+}
+
+void StorageSharedMergeTree::checkTableSizeLimits(
+    const DataPartsVector & added_parts, const std::optional<String> & replaced_partition_id, const ContextPtr & query_context) const
+{
+    if (!hasTableSizeLimits() || isSecondaryInDatabase(query_context))
+        return;
+
+    SharedMergeTreePartsUpdater::Totals added;
+    for (const auto & part : added_parts)
+    {
+        added.rows += part->rows_count;
+        added.bytes += part->getBytesOnDisk();
+        added.uncompressed_bytes += part->getBytesUncompressedOnDisk();
+    }
+    SharedMergeTreePartsUpdater::Totals replaced;
+    if (replaced_partition_id)
+        replaced = getSizeOfRecords(updater->getSnapshot(NameSet{*replaced_partition_id}));
+    const auto size = getSizeOfRecords(updater->getSnapshot());
+
+    forEachTableSizeLimit(*getSettings(), [&](std::string_view name, UInt64 limit, auto field)
+    {
+        /// So a table that is too large already can get smaller.
+        if (added.*field <= replaced.*field)
+            return;
+        const UInt64 new_size = size.*field - std::min(size.*field, replaced.*field) + added.*field;
+        if (new_size > limit)
+            throw Exception(ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED,
+                "Table size limit exceeded: with this partition, the table {} would have {}, and the setting `{}` allows {}. The partition was not added",
+                getStorageID().getNameForLogs(), formatTableSize(field, new_size), name, formatTableSize(field, limit));
+    });
 }
 
 void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_context) const
@@ -983,7 +1073,7 @@ void StorageSharedMergeTree::checkTableSizeBelowDropLimit(ContextPtr query_conte
     try
     {
         checkHasReadParts();
-        size = getSizeOfRecords(updater->getSnapshot());
+        size = getSizeOfRecords(updater->getSnapshot()).bytes;
     }
     catch (...)
     {
@@ -1045,7 +1135,7 @@ void StorageSharedMergeTree::checkPartitionCanBeDropped(const ASTPtr & partition
     const auto snapshot = partition_ast && partition_ast->all
         ? updater->getSnapshot() : updater->getSnapshot(NameSet{getPartitionIDFromQuery(partition, query_context)});
     const auto table_id = getStorageID();
-    getContext()->checkPartitionCanBeDropped(table_id.database_name, table_id.table_name, getSizeOfRecords(snapshot), limit);
+    getContext()->checkPartitionCanBeDropped(table_id.database_name, table_id.table_name, getSizeOfRecords(snapshot).bytes, limit);
 }
 
 void StorageSharedMergeTree::checkPartCanBeDropped(const String & part_name, ContextPtr query_context)
@@ -1326,6 +1416,8 @@ bool StorageSharedMergeTree::tryAttachPart(
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
     const auto metadata_version = metadata_snapshot->getMetadataVersion();
     checkHasMutationsOfAlters(detached);
+    if (detached.rows)
+        checkTableSizeLimits(query_context);
 
     PartitionStatement::NewParts new_parts;
     auto & [attempt, part] = new_parts.emplace_back(statement.startClone(joined), nullptr);
@@ -2018,6 +2110,7 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
                 /// A part can only be committed under the epoch that has written it.
                 if (!copies.empty() && copies.front().new_part.attempt->getJoined().epoch.epoch != joined->epoch.epoch)
                     statement.discardCopies(copies);
+                checkTableSizeLimits(parts, replace ? std::optional(partition_id) : std::nullopt, query_context);
                 copyParts(joined, parts_to_copy, source, metadata_snapshot, /*keep_calculated_files=*/ is_same_engine, copies, statement, query_context);
                 return tryReplacePartition(joined, partition_id, replace, copies, statement);
             },
@@ -2093,6 +2186,7 @@ bool StorageSharedMergeTree::tryMovePartition(
         source.assertNoUnappliedMetadataMutationsForParts(data_parts, source_metadata_snapshot, command);
         checkHasSameDefaults(*metadata_snapshot, source, *source_metadata_snapshot, data_parts, command);
         checkCanCopy(data_parts, command);
+        checkTableSizeLimits(data_parts, /*replaced_partition_id=*/ {}, query_context);
 
         PartsToCopy parts_to_copy;
         for (const auto & part : parts)
