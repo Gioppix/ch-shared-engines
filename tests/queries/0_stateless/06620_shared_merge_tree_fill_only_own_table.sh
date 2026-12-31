@@ -35,7 +35,7 @@ function refused()
     fi
 }
 
-trap 'sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"' EXIT
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_send"' EXIT
 
 sql "CREATE TABLE source (k UInt64) $(engine source 1)"
 sql "INSERT INTO source SELECT number FROM numbers(1000)"
@@ -55,11 +55,12 @@ sql "CREATE TABLE failed (k UInt64) $(engine failed 2)"
 sql "SELECT count() BETWEEN 1 AND 9 FROM failed"
 
 echo "-- the first statement still runs"
-sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_commit"
+# Only the first insert stops there, so the second statement would end.
+sql "SYSTEM ENABLE FAILPOINT smt_insert_pause_before_send"
 sql "CREATE TABLE running $(engine running 1) AS SELECT k FROM source" &
-sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_commit PAUSE"
+sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_send PAUSE"
 refused "CREATE TABLE running_too $(engine running 2) AS SELECT k FROM source"
-sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit"
+sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_send"
 wait
 sql "SELECT count(), uniqExact(k) FROM running"
 
