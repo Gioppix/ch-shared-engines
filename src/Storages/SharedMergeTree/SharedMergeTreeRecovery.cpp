@@ -477,7 +477,7 @@ void SharedMergeTreeRecovery::lookBeforeDeletion(const Joined & current)
     look(current);
 }
 
-std::optional<String> SharedMergeTreeRecovery::findForeignDeletion(const Joined & current, std::function<void()> check_cancelled)
+std::optional<String> SharedMergeTreeRecovery::findForeignDeletion(const Joined & current, const std::function<void()> & check_cancelled)
 {
     if (!current.table->hasRecovery())
         return {};
@@ -488,7 +488,7 @@ std::optional<String> SharedMergeTreeRecovery::findForeignDeletion(const Joined 
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeRecovery::findForeignDeletion");
     if (current.keeper->exists(current.table->replacedPath()))
         return replaced_reason;
-    const auto check = [check_cancelled = std::move(check_cancelled), watch = Stopwatch()]
+    const auto check = [check_cancelled, watch = Stopwatch()]
     {
         check_cancelled();
         if (watch.elapsedMilliseconds() >= max_ms_of_explanation)
