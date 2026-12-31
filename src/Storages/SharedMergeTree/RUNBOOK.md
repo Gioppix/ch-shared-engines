@@ -283,8 +283,9 @@ DROP TABLE only_here;
 
       **`DETACH PART` makes the table forget this insert,** in both cases above. A client that repeats it later doubles its rows. So if a client still has the data and will repeat it, let only this client in and do that first, and only then take the part out or replace it.
       At the end, run `SYSTEM START MERGES db.table` on every server.
-    - **`INSERT_WAS_DEDUPLICATED`** has two meanings, so read the message:
+    - **`INSERT_WAS_DEDUPLICATED`** has three meanings, so read the message:
       - *It "knows all of its deduplication tokens":* the table has the rows already. Drop the part.
+      - *It says "when Keeper was lost, it knew all deduplication tokens":* this is a part with the reason `unconfirmed-duplicate`. Read its row in the table above before you drop it, because it can also be a second insert of the same data.
       - *It "knows 1 of its 2", for example:* **do not drop the part.** With asynchronous inserts, one part has rows of several clients, and only some of them have repeated theirs. The rows of the others are only here. Attach the part with `SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable'`, and replace it by its missing rows as described above.
       - Never put `deduplicate_insert = 'disable'` into a script for all parts. It also attaches those whose rows are all there.
     - **`SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines:** the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
