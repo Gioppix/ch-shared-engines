@@ -116,6 +116,8 @@ void SharedMergeTreeSignOfLife::stop()
 void SharedMergeTreeSignOfLife::run()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSignOfLife::run");
+    if (stopped)
+        return;
     /// Otherwise the server could not stop for as long as the object storage does not answer.
     const auto check = [this]
     {

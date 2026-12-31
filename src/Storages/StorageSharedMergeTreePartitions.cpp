@@ -510,9 +510,9 @@ public:
         }
         if (known == view.tokens.size() && is_deduplicated && !is_duplicate)
             throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
-                "The table has the rows of the detached part {} already, because it knows all of its deduplication tokens ({}). Probably the client "
-                "has repeated the insert. Drop the part, or attach it with SETTINGS allow_attach_unconfirmed_parts = 1, "
-                "deduplicate_insert = 'disable', which can double rows",
+                "The table has an insert with the same data as the detached part {}, because it knows all of its deduplication tokens ({}). Probably "
+                "the client has repeated the insert. Drop the part if the same data cannot have been inserted twice on purpose, or attach it with "
+                "SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable', which can double rows",
                 detached.name, known);
         /// For example an asynchronous insert of several clients, and only some of them have repeated theirs.
         if (known && known < view.tokens.size() && is_deduplicated)
