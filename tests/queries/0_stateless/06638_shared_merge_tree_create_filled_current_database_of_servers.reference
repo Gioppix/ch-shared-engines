@@ -1,0 +1,14 @@
+-- Replicated database, the statement has the setting database
+refused
+refused
+10	0
+-- ON CLUSTER, an empty name is the default database of the servers, currentDatabase is the one of the session
+refused
+0	10
+refused
+10	0
+-- a view that is left from an inner table of a dropped TimeSeries table, in a database without UUIDs
+refused
+-- the new table has no inner table for recent samples
+10	0
+10

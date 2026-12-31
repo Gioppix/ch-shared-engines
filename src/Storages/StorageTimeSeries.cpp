@@ -191,6 +191,16 @@ std::vector<StorageTimeSeries::Target> StorageTimeSeries::findTargets(const ASTC
 }
 
 
+Strings StorageTimeSeries::getInnerTableNames(const ASTCreateQuery & create_query, const StorageID & table_id)
+{
+    Strings names;
+    for (const auto & target : findTargets(create_query))
+        if (target.is_inner_table)
+            names.push_back(getTimeSeriesInnerTableName(target.kind, table_id, getTimeSeriesVersion(create_query)));
+    return names;
+}
+
+
 std::vector<StorageTimeSeries::Target> StorageTimeSeries::buildTargets(
     const ASTCreateQuery & create_query,
     const StorageID & table_id,

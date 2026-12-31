@@ -69,6 +69,9 @@ public:
         return {ViewTarget::Samples, ViewTarget::RecentSamples, ViewTarget::Tags, ViewTarget::TimeRanges, ViewTarget::MetricFamilies};
     }
 
+    /// The names of the inner tables that a normalized create query creates for the table `table_id`.
+    static Strings getInnerTableNames(const ASTCreateQuery & create_query, const StorageID & table_id);
+
     /// Return the caches used to skip the rows already written to the "tags" and "metric families" tables,
     /// or null if the cache is disabled by the settings (see `tags_deduplication_cache_size_bytes`
     /// and `metric_families_deduplication_cache_size_bytes`).
