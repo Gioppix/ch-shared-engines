@@ -1711,6 +1711,13 @@ bool SharedMergeTreePartsUpdater::tryWaitForEntry(Int64 entry, UInt64 timeout_ms
     return position >= entry;
 }
 
+bool SharedMergeTreePartsUpdater::tryWaitForEntry(Int64 entry, UInt64 timeout_ms, const CheckCancelled & check_cancelled)
+{
+    std::unique_lock lock(state_mutex);
+    wait(lock, check_cancelled, [&] { return position >= entry || !joined; }, timeout_ms);
+    return position >= entry;
+}
+
 void SharedMergeTreePartsUpdater::waitForQuery(
     bool sequential_consistency, bool needs_all_inserts, const JoinedPtr & joined_, const CheckCancelled & check_cancelled)
 {

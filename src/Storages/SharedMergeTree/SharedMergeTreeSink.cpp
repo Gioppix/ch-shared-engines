@@ -303,7 +303,11 @@ void SharedMergeTreeSink::finishDelayedParts()
         {
             /// The parts that this insert has added before count too, also those of earlier blocks.
             if (last_entry)
-                storage.updater->tryWaitForEntry(*last_entry, max_wait_before_size_check_ms);
+                storage.updater->tryWaitForEntry(*last_entry, max_wait_before_size_check_ms, [&]
+                {
+                    if (query_status)
+                        query_status->checkTimeLimit();
+                });
             storage.checkTableSizeLimits(context);
         }
 
