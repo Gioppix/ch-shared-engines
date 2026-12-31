@@ -2893,8 +2893,17 @@ bool passesRowsToSharedMergeTree(const StoragePtr & first, const ContextPtr & co
 }
 
 /// Whether the rows of `AS SELECT` or `POPULATE` go to a `SharedMergeTree`: the new table, one of its inner tables, or a table that exists.
-bool fillsSharedMergeTree(const ASTCreateQuery & create, const DatabasePtr & database, const ContextPtr & context)
+bool fillsSharedMergeTree(const ASTCreateQuery & create, const DatabasePtr & database, ContextPtr context)
 {
+    /// The servers of a `Replicated` database execute the statement with this database as the current one, whatever the current one of the
+    /// session is. The destination of a `Buffer` can depend on it.
+    if (database && database->getEngineName() == "Replicated")
+    {
+        auto database_context = Context::createCopy(context);
+        database_context->setCurrentDatabase(database->getDatabaseName());
+        context = database_context;
+    }
+
     auto fills_shared = [&](const ASTStorage & new_table)
     {
         if (new_table.engine && new_table.engine->name.starts_with("Shared") && new_table.engine->name.ends_with("MergeTree"))
@@ -2911,10 +2920,15 @@ bool fillsSharedMergeTree(const ASTCreateQuery & create, const DatabasePtr & dat
     };
 
     /// The views of a dropped table with the same name are still there. If the database has no UUIDs, they get the rows of the new table, too.
-    /// Otherwise the rows go to a table with a temporary name first.
-    if (!create.is_materialized_view && database && database->getUUID() == UUIDHelpers::Nil
-        && std::ranges::any_of(DatabaseCatalog::instance().getDependentViews({create.getDatabase(), create.getTable()}), passes_on))
-        return true;
+    /// Otherwise the rows go to a table with a temporary name first. A new view fills its inner table, and only the views of that one get the rows.
+    if (database && database->getUUID() == UUIDHelpers::Nil && !create.hasTargetTableID(ViewTarget::To))
+    {
+        StorageID filled{create.getDatabase(), create.getTable()};
+        if (create.is_materialized_view)
+            filled.table_name = StorageMaterializedView::generateInnerTableName(filled);
+        if (std::ranges::any_of(DatabaseCatalog::instance().getDependentViews(filled), passes_on))
+            return true;
+    }
 
     if (!create.targets)
         return false;

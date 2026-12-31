@@ -86,7 +86,8 @@ if [[ ${3-} == --recovery-only ]]; then
     check ByPosition 12 'Invariant SelectedBase is violated'
     check FirstHop 12 'Invariant I31 is violated'
     check EarlyDelete 12 'Invariant Frozen is violated'
-    check NoRetry 13 'Temporal property EventuallyOwned was violated'
+    # It violates both temporal properties, and TLC reports the one that it finds first, so the configuration has only one of them.
+    check NoRetry 13 'Temporal property EventuallyOwned was violated' Fault SuccessorOwned
     check MissEnd 13 'Temporal property EventuallyPublished was violated'
     check StopOnDecision 13 'Temporal property EventuallyPublished was violated'
 
