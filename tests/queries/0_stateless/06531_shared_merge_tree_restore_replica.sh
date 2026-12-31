@@ -28,7 +28,7 @@ function restore()
 function create()
 {
     sql "CREATE TABLE $1 (k UInt64 $3) ENGINE = SharedMergeTree('$path', '$2') ORDER BY k SETTINGS storage_policy = 's3_cache',
-        shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        shared_merge_tree_disable_merges_and_mutations_assignment = 1${settings:-}"
 }
 
 function wait_until_readonly()
@@ -95,6 +95,8 @@ check r2
 # The tables above stay, so that the audit after the test finds the record of each object. The ones that are dropped have no rows.
 echo "-- the table was dropped, and then another one was created with the same definition"
 path="${path}2"
+# With recovery, the object storage says that it was dropped, see `06573_shared_merge_tree_restore_other_structure`.
+settings=", shared_merge_tree_recovery_period_seconds = 0"
 create r5 1
 create r6 2
 remove_name_of_running_replica r6

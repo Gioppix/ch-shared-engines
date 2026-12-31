@@ -31,8 +31,9 @@ positions="path IN (SELECT concat('$path/epochs/', name) FROM system.zookeeper W
 # The log entries and the positions decide when the quiet period begins.
 last_change="greatest((SELECT max(mtime) FROM system.zookeeper WHERE path = '$path/log'), (SELECT max(mtime) FROM system.zookeeper WHERE $positions))"
 
+# Only a table without recovery can have a lifetime of less than a day.
 sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
         cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0,
         shared_merge_tree_disable_merges_and_mutations_assignment = 1,
         shared_merge_tree_sweep_period = 3, shared_merge_tree_orphaned_objects_lifetime = 20"

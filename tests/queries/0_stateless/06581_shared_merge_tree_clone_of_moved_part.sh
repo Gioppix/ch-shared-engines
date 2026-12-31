@@ -21,7 +21,7 @@ function sql()
 
 function create()
 {
-    sql "CREATE TABLE $1 (p UInt64, k UInt64, v UInt64, c UInt64) ENGINE = SharedMergeTree('$path/$1', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "CREATE TABLE $1 (p UInt64, k UInt64, v UInt64, c UInt64) ENGINE = SharedMergeTree('$path/$1', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0"
 }
 
 function show()

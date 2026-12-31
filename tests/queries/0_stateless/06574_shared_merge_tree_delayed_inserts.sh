@@ -30,7 +30,7 @@ function create()
 {
     for replica in 1 2; do
         echo "CREATE TABLE ${1}_$replica (p UInt8, k UInt64, s String $4) ENGINE = SharedMergeTree('$path/$1', '$replica') PARTITION BY p ORDER BY k $3
-            SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+            SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
                 shared_merge_tree_disable_merges_and_mutations_assignment = 1, shared_merge_tree_max_bytes_of_new_part_to_load = 4194304,
                 shared_merge_tree_max_loading_delay_ms = $2;"
     done

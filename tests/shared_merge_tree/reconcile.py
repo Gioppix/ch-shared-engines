@@ -398,7 +398,7 @@ class Audit:
         self.refs = {}
         self.epochs = {}
         self.root_ids = {}
-        # The tables with the feature `recovery draft`, and what their first state has to contain.
+        # The tables with the feature `recovery`, and what their first state has to contain.
         self.recovery = {}
         self.recovery_objects = defaultdict(dict)
         # The entries in the index by path, each with its hash, and the sizes of the blobs of dropped tables.
@@ -982,7 +982,7 @@ class Audit:
         layout = self.k.fields(f"{table}/format", {"layout version": 1}, repeated={"feature": 1})
         features = [name for (name,) in layout["feature"]]
         require(
-            layout["layout version"] == "1" and features in ([], ["recovery draft"]), f"unsupported table format {table}"
+            layout["layout version"] == "1" and features in ([], ["recovery"]), f"unsupported table format {table}"
         )
         cleaning = self.k.fields(f"{table}/cleaning", {}, repeated={"uid": 1})
         for (uid,) in cleaning["uid"]:
@@ -1773,7 +1773,7 @@ class Audit:
             "metadata version": "0",
             "next": "0",
             "epoch": [[creator, "closed", "0"]],
-            "feature": [["recovery draft"]],
+            "feature": [["recovery"]],
         }
         expected |= {key: [] for key in ("mutation", "partition", "part", "detached", "token", "committed")}
         fields = {
@@ -2207,9 +2207,9 @@ class Audit:
             keys = [path for path in keys if not (path in self.signs_of_life and objects.get(path, [1])[0] == 0)]
             keys = [path for path in keys if not self.is_mark(path) and not self.is_sign_elsewhere(path)]
             keys += [path for (path, _), _ in self.inventory[1].items() ^ uploads.items()]
-            for path in keys:
+            for path in sorted(keys):
                 owner = self.owner_of_key(path.removeprefix(self.prefix))
-                self.changed.setdefault(owner, "object inventory changed during audit")
+                self.changed.setdefault(owner, f"object inventory changed during audit: {path}")
         owners = defaultdict(list)
         for inc, table in self.tables.items():
             owners[table].append(inc)

@@ -80,6 +80,14 @@ SharedMergeTreeRecoveryObjects::SharedMergeTreeRecoveryObjects(
     chassert(directory.ends_with('/'));
 }
 
+void SharedMergeTreeRecoveryObjects::addObject(Exception & e, const String & name) const
+{
+    e.addMessage("while reading the object {}{}", directory, name);
+    if (e.code() == ErrorCodes::CORRUPTED_DATA)
+        e.addMessage("If the bucket keeps versions, bring back the last good one of this object. Otherwise change and delete nothing, "
+            "and see \"An object of the recovery is damaged\" in `RUNBOOK.md`");
+}
+
 void SharedMergeTreeRecoveryObjects::writeIfAbsent(const String & name, const String & content) const
 {
     auto settings = write_settings;

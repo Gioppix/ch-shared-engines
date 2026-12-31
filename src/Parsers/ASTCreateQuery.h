@@ -155,6 +155,9 @@ public:
     /// former, and for `CREATE` the clause carries no meaning.
     bool has_uuid_clause : 1 = false;
     bool has_inner_uuid_clause : 1 = false; /// Parser saw an explicit `TO INNER UUID '...'` clause
+    /// The inner table of a view with `POPULATE`, or of a `TimeSeries` table with `AS SELECT`. Its definition does not say that the same
+    /// statement also fills it. Outside the tree hash and not formatted, because no query text can contain it.
+    bool is_filled_by_outer_query : 1 = false;
     bool is_dictionary : 1 = false;        /// CREATE DICTIONARY
     bool attach_short_syntax : 1 = false;
     bool replace_table : 1 = false;
@@ -198,6 +201,8 @@ public:
     bool is_materialized_view_with_inner_table() const { return is_materialized_view && !hasTargetTableID(ViewTarget::To); }
 
     bool isCreateQueryWithImmediateInsertSelect() const;
+    /// Whether the statement also inserts rows into the table that it creates, or attaches parts to it. `RESTORE` does neither.
+    bool fillsNewTable() const;
 
 protected:
     void updateTreeHashImpl(SipHash & hash_state, bool ignore_aliases) const override;

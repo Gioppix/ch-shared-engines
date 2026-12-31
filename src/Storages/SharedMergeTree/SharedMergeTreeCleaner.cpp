@@ -80,8 +80,8 @@ constexpr UInt64 max_look_delay_periods = 10;
 /// A table that waits for something gets a round at least that often, in case a look overlooks what it waits for.
 constexpr UInt64 max_periods_without_round = 120;
 constexpr std::string_view lost_writes_message = "Keeper has lost writes of this table, so nothing of it is deleted";
-/// The servers write the next mark after so much time.
-constexpr UInt64 wait_for_mark_ms = 30 * 1000;
+/// What somebody has asked for is tried again after so much time at most. The servers write the next mark after the same time.
+constexpr UInt64 max_wait_of_request_ms = 30 * 1000;
 
 /// If so many entries wait, the replica looks in each period.
 bool isMany(size_t entries)
@@ -312,6 +312,13 @@ void SharedMergeTreeCleaner::scheduleRun(UInt64 next_ms, NextRun kind)
         next_run = kind;
 }
 
+void SharedMergeTreeCleaner::scheduleRequestedRun(UInt64 next_ms)
+{
+    std::lock_guard lock(schedule_mutex);
+    if (task->scheduleAfter(std::min(next_ms, max_wait_of_request_ms), /*overwrite=*/ true))
+        next_run = NextRun::Soon;
+}
+
 void SharedMergeTreeCleaner::scheduleDistantRun()
 {
     std::optional<Int64> delay_ms;
@@ -506,11 +513,19 @@ void SharedMergeTreeCleaner::run()
         return;
 
     const auto current = storage.session->tryGetJoined();
-    if (!current)
+    if (!current || current->keeper->expired())
     {
         /// Before anything is reset: what the last round has left still has to be done when there is a session again.
         look_delay_ms = getPeriodMs();
-        scheduleRun(look_delay_ms, NextRun::Soon);
+        const bool is_requested = [&]
+        {
+            std::lock_guard lock(mutex);
+            return is_full_round_requested;
+        }();
+        if (is_requested)
+            scheduleRequestedRun(look_delay_ms);
+        else
+            scheduleRun(look_delay_ms, NextRun::Soon);
         return;
     }
     /// Otherwise `stop`, and with it a `DROP TABLE`, would wait for as long as the object storage does not answer.
@@ -611,6 +626,8 @@ void SharedMergeTreeCleaner::run()
     was_round_finished = is_done;
     if (was_requested)
         FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_after_requested_round);
+    /// There is no mark of this session yet, or the session has ended during the round.
+    const bool can_go_on_soon = isWaitingForMark() || current->keeper->expired();
     if (is_done || has_removed_something || has_many_entries || current_sweep)
         look_delay_ms = period_ms;
     else
@@ -619,20 +636,16 @@ void SharedMergeTreeCleaner::run()
     {
         scheduleDistantRun();
     }
-    else if (isWaitingForMark() && (was_requested || is_sweep_requested_now))
+    else if (can_go_on_soon && (was_requested || is_sweep_requested_now))
     {
-        /// Somebody has asked for it now, so it does not wait for the period, which can be much longer. Also if an entry of the log has
-        /// arrived during this round, maybe its own one, and has scheduled the next round after the period.
-        std::lock_guard lock(schedule_mutex);
-        if (task->scheduleAfter(wait_for_mark_ms, /*overwrite=*/ period_ms > wait_for_mark_ms))
-            next_run = NextRun::Soon;
+        scheduleRequestedRun(look_delay_ms);
     }
     else
     {
         scheduleRun(look_delay_ms, NextRun::AfterLookInVain);
     }
     std::lock_guard lock(mutex);
-    if (!is_done && (!had_lease || isWaitingForMark()))
+    if (!is_done && (!had_lease || can_go_on_soon))
         is_full_round_requested |= was_requested;
     if (!had_lease && !round_sweep)
         return;

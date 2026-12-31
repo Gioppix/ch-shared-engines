@@ -121,7 +121,8 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
     const IncarnationEnd own_end{.decision = "successor", .root_id = record.root_id, .successor = record.incarnation, .extensions = {}};
     auto check_end = [&](const std::optional<IncarnationEnd> & end)
     {
-        if (end && *end != own_end)
+        /// Without the keys that this version does not know. A worker of a later version can have written them, and the attempt is still the same.
+        if (end && (end->decision != own_end.decision || end->root_id != own_end.root_id || end->successor != own_end.successor))
             giveUp(keeper, *reservation, ErrorCodes::TABLE_IS_READ_ONLY, describeEnd(*end, record.source) + ", so it cannot be recovered here");
         return end.has_value();
     };
@@ -309,12 +310,12 @@ void SharedMergeTreeRestore::checkCanRead(const TableObject & source)
         return;
     const auto objects = callbacks.get_recovery_objects(source.incarnation);
     const auto generation = findRecoverableGeneration(objects);
-    auto chain = generation ? readRecoveryChain(objects, *generation) : std::nullopt;
     /// The table has just turned its recovery off, and `closeGeneration` finds that, too.
-    if (!chain)
+    if (!generation)
         return;
-    const auto token_window = chain->state.token_window;
-    std::move(*chain).fold(token_window);
+    /// Also the segments with the records of all parts. If one of them is damaged and the table was closed already, it could not go on under
+    /// its old Keeper either, if that came back. They are read again later, because the table can still change until it is closed.
+    readRecoveryState(objects, source, *generation, callbacks.check_cancelled);
     readable_source = source.incarnation;
 }
 
@@ -343,7 +344,7 @@ void SharedMergeTreeRestore::announce(const Reservation & reservation, const Tab
     const auto objects = callbacks.get_recovery_objects(record.incarnation);
 
     /// First of all, so whoever cleans the source finds everything that the attempt writes.
-    source_objects.write(getRecoveryAttemptName(record.incarnation), RootID{record.root_id, {}});
+    source_objects.write(getRecoveryAttemptName(record.incarnation), RecoveryAttempt{record.root_id, {}});
 
     auto predecessors = source_objects.tryRead<Predecessors>("predecessors").value_or(Predecessors{});
     predecessors.extensions.clear();

@@ -276,7 +276,7 @@ def test_shard_is_down_for_too_many_statements():
     """The shard skips what it has missed. It must not take the changes away from the others then, and its log has to say what is lost."""
     path = "/clickhouse/databases/missed"
     for shard, node in enumerate((node1, node2), start=1):
-        node.query(f"CREATE DATABASE missed ENGINE = Replicated('{path}', 's{shard}', '{{replica}}') SETTINGS logs_to_keep = 1")
+        node.query(f"CREATE DATABASE missed ENGINE = Replicated('{path}', 's{shard}', '{{replica}}')")
     node1.query(
         "CREATE TABLE missed.t (k UInt64, v UInt64) ENGINE = SharedMergeTree ORDER BY k "
         "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000"
@@ -297,8 +297,9 @@ def test_shard_is_down_for_too_many_statements():
     ):
         node1.query(f"ALTER TABLE missed.t {change}", settings={"distributed_ddl_task_timeout": 0, "mutations_sync": 1})
         entries.append(node1.query(f"SELECT max(name) FROM system.zookeeper WHERE path = '{path}/log'").strip())
-    # As the cleaner of the database does it after a while.
+    # As the cleaner of the database does it after a while. The first server has read the old value, so its own cleaner does not remove more.
     keeper = cluster.get_kazoo_client("zoo1")
+    keeper.set(f"{path}/logs_to_keep", b"1")
     for entry in keeper.get_children(f"{path}/log"):
         if entry <= entries[0]:
             keeper.delete(f"{path}/log/{entry}", recursive=True)
@@ -306,8 +307,9 @@ def test_shard_is_down_for_too_many_statements():
     node2.start_clickhouse()
     sync_database(node2, "missed")
 
+    # The cleaner of the database runs once in a minute. If the statements took longer than that, it has removed more entries.
     number = int(entries[0].removeprefix("query-"))
-    assert node2.contains_in_log(f"The entries {number} to {number} were removed from the log of the database before any replica of the shard s2")
+    assert node2.contains_in_log(f"The entries {number} to [0-9]* were removed from the log of the database before any replica of the shard s2")
     for entry in entries[4:]:
         assert node2.contains_in_log(f"This replica skips the entry {entry}, but no replica of the shard s2 has executed this query")
     assert node2.contains_in_log("The table missed.t .* has another structure in the shard s2 than in the definition of the database")
@@ -560,6 +562,33 @@ def test_drop_does_not_wait_for_the_object_storage():
         for drop in drops:
             drop.result(timeout=180)
     assert node1.query("SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name LIKE 'away%'") == "0\n"
+
+
+def test_server_stops_without_the_object_storage():
+    """The cleaner of dropped tables asks the object storage before it deletes, and the server waits for it when it stops."""
+    node1.query(
+        "CREATE TABLE cleaned (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/cleaned', 'r1') ORDER BY k "
+        "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10000;"
+        "INSERT INTO cleaned VALUES (1);"
+        "DROP TABLE cleaned SYNC"
+    )
+    for replica, node in ((1, node1), (2, node2)):
+        node.query(
+            f"CREATE TABLE stays (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/stays', 'r{replica}') ORDER BY k "
+            "SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 0"
+        )
+    node2.query("INSERT INTO stays VALUES (1)")
+    with cluster.pause_container("minio1"):
+        # Now it has to ask again. A drop that ends wakes it.
+        node1.query("SYSTEM RECONNECT ZOOKEEPER")
+        node1.query("SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime")
+        node1.query("DROP TABLE stays SYNC")
+        # Only new lines, because another test has left some.
+        node1.wait_for_log_line("Failed to make request to: .*recovery_cross", timeout=120, look_behind_lines=0)
+        # The tasks wait for one request each at most, which takes up to 30 seconds. Without that, it would be 500 requests.
+        assert node1.stop_clickhouse(stop_wait_sec=180), "The server did not stop by itself"
+    node1.start_clickhouse()
+    node2.query("DROP TABLE stays SYNC")
 
 
 def test_statement_after_the_database_was_restored():

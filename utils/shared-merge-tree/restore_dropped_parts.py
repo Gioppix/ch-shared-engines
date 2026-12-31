@@ -122,14 +122,14 @@ class Part:
         return [self.uid] + [owner[0] for owner in self.owners]
 
     def get_sources(self, incarnation, shards):
-        """Where the files of the part are: the keys and their size in total. A part that was attached with `ATTACH` has no objects of
-        its own if it is packed. Its archive is one of the objects of the part that was detached."""
+        """Where the files of the part are: the uid of the objects, their keys and their size in total. A part that was attached with
+        `ATTACH` has no objects of its own if it is packed. Its archive is one of the objects of the part that was detached."""
         if self.own_blobs or len(self.owners) != 1:
-            return get_keys(self.uid, incarnation, shards, self.own_blobs), self.own_bytes
+            return self.uid, get_keys(self.uid, incarnation, shards, self.own_blobs), self.own_bytes
         uid, owner_incarnation, blobs, size = self.owners[0]
         if owner_incarnation != incarnation:
             raise Failure(f"The part {self.name} uses objects of another table")
-        return get_keys(uid, incarnation, shards, blobs), size
+        return uid, get_keys(uid, incarnation, shards, blobs), size
 
 
 def get_keys(uid, incarnation, shards, count):
@@ -276,7 +276,7 @@ class Restorer:
         unfinished.rename(output)
         return [part.name for part in parts], patches
 
-    def restore_part(self, part, keys, expected_size, target, pool):
+    def restore_part(self, part, uid, keys, expected_size, target, pool):
         if not keys:
             raise Failure(f"The part {part.name} has no own objects. Its files belong to several other parts")
         source = target.with_name(target.name + ".objects")
@@ -291,7 +291,7 @@ class Restorer:
         with open(objects[-1], "rb") as file:
             is_full = file.read(16) == b"format version: "
         if is_full:
-            self.unpack_manifest(part, dict(zip(keys, objects)), objects[-1].read_bytes(), target, pool)
+            self.unpack_manifest(part, uid, dict(zip(keys, objects)), objects[-1].read_bytes(), target, pool)
         else:
             archives = [Archive(file) for file in objects]
             # The archive of a projection looks like the one of a part, but it cannot have projections.
@@ -301,10 +301,10 @@ class Restorer:
             candidates[0].path.rename(target / "data.packed")
         shutil.rmtree(source)
 
-    def unpack_manifest(self, part, own_objects, data, target, pool):
+    def unpack_manifest(self, part, uid, own_objects, data, target, pool):
         header, separator, content = data.partition(b"\n\n")
         manifest = parse_record(header + b"\n", {"uid", "blob", "file"}, f"The manifest of {part.name}")
-        if not separator or get_one(manifest, "uid", "The manifest") != part.uid:
+        if not separator or get_one(manifest, "uid", "The manifest") != uid:
             raise Failure(f"The manifest of the part {part.name} is damaged")
 
         def get_path(name):

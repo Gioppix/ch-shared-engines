@@ -2,7 +2,7 @@
 
 For the person who operates servers with `SharedMergeTree` tables. Each part says what you see, what it means, and what to do. The statements themselves are explained on the page for users, `docs/reference/engines/table-engines/mergetree-family/sharedmergetree.mdx`. The reasons are in `ARCHITECTURE.md`.
 
-**State on 2026-12-29.** The engine is not finished. The formats are frozen, except for tables that were created with recovery (`shared_merge_tree_recovery_period_seconds` above 0, it is 0 by default): later versions refuse them. If ClickHouse Keeper has lost its data, only a table that was created with recovery can be restored, and all others need a backup. `BACKUP` and `RESTORE` are explained on the page for users. Numbers without a source are defaults of settings. Measured ones say when and how.
+**State on 2026-12-30.** The engine is not finished. The formats are frozen. If ClickHouse Keeper has lost its data, a table can be restored if it was created with recovery, which is the default (`shared_merge_tree_recovery_period_seconds` = 30). All others need a backup: those that were created with 0, or before this was the default. `BACKUP` and `RESTORE` are explained on the page for users. Numbers without a source are defaults of settings. Measured ones say when and how.
 
 ## Never do this
 
@@ -41,6 +41,7 @@ SELECT metric, toFloat64(value) FROM system.metrics WHERE metric = 'ReadonlyRepl
 | `SharedMergeTreeMaxUnopenedParts` above 0 | 15 minutes | parts cannot be read from the object storage | "Object storage is away or slow" |
 | `SharedMergeTreeMaxLogEntries` above 10,000 | 15 minutes | something holds back the cleaning. Inserts are delayed at 100,000 and refused at 200,000 | "The log grows" |
 | `SharedMergeTreeMaxRecoveryDelay` above 300 | 5 minutes | the object storage does not get the state of a table. If Keeper is lost now, everything since then is lost or uncertain | "Object storage is away or slow" |
+| a row with the state `unknown` in `system.shared_merge_tree_recoverable`. Look once a day, on one server, because the query reads the state of every table | at once | an object of the recovery is missing or damaged. The table works, and no metric shows this. While Keeper has the table, everything can still be saved | "An object of the recovery is damaged" |
 | `SharedMergeTreeMaxTimeSinceCleaning` above 86,400 | at once | nothing was deleted for a day, the bucket grows | "The bucket grows" |
 | `SharedMergeTreeMaxObjectsDeletedInHour` far above the usual | at once | a large partition was dropped, or something deletes too much | "Too much is deleted" |
 | `SharedMergeTreeMaxUnresolvedAttempts` above 0 | 30 minutes | it is not known whether some inserts were committed | "Keeper is away" |
@@ -69,7 +70,7 @@ SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly
 
 - **Several servers:** one after the other. Go on with the next one when the last one is ready.
 - **A server that is away for more than 10 minutes** (`shared_merge_tree_inactive_replica_cutoff_seconds`) does not hold up the others any more. When it comes back, it reads the whole list of parts again. Nothing is lost.
-- **Update and downgrade:** servers with an older and a newer version can use the same tables, so update one after the other. **You can go back** as long as nobody has used a new feature of the engine that needs another format. The first use adds it to `T/format`, and it needs a setting. After that an older server refuses the table with `UNKNOWN_FORMAT_VERSION` and the name of the feature, and changes nothing. So update all servers and wait some days before you use such a feature. **The files of the parts are not covered by that.** All replicas share them, and for them the rules of ClickHouse for an update and a downgrade apply, as for `MergeTree`. A newer version can write them in a way that the older one cannot read, only because the default of a setting has changed, for example of `serialization_info_version` or `string_serialization_version`, and nothing warns you before. So look for such changes in the release notes before the update, and keep the old values in the section `replicated_merge_tree` of the server configuration, which counts for this engine, until you do not need the way back any more. **Tables that were created with recovery** have to be dropped before the update, with the version that has made them. `SELECT value FROM system.zookeeper WHERE path = '<path of the table>' AND name = 'format'` shows `feature: recovery draft` for them.
+- **Update and downgrade:** servers with an older and a newer version can use the same tables, so update one after the other. **You can go back** as long as nobody has used a new feature of the engine that needs another format. The first use adds it to `T/format`, and except for recovery it needs a setting. After that an older server refuses the table with `UNKNOWN_FORMAT_VERSION` and the name of the feature, and changes nothing. So update all servers and wait some days before you use such a feature. **Recovery is such a feature, and it is on by default:** versions that do not know it refuse every table that the new version creates. So create no tables until all servers are updated and you do not need the way back any more. **In a `Replicated` database one such table stops the older servers:** they execute no further statement of this database, also not for tables of other engines, and the clients get `TIMEOUT_EXCEEDED`. After their update they go on by themselves (measured on 2026-12-31). Some tables of such a database are created without a `CREATE`: each refresh of a refreshable materialized view without `APPEND` makes a new one. If you have such views or cannot wait, set `shared_merge_tree_recovery_period_seconds` to 0 in the section `replicated_merge_tree` of the configuration of the new servers before their first start. Remove it after the last update, and start the servers again. Tables from the time between stay without recovery for ever. **The files of the parts are not covered by that.** All replicas share them, and for them the rules of ClickHouse for an update and a downgrade apply, as for `MergeTree`. A newer version can write them in a way that the older one cannot read, only because the default of a setting has changed, for example of `serialization_info_version` or `string_serialization_version`, and nothing warns you before. So look for such changes in the release notes before the update, and keep the old values in the section `replicated_merge_tree` of the server configuration, which counts for this engine, until you do not need the way back any more. **Tables from a test version with the feature `recovery draft`** are refused. `SELECT value FROM system.zookeeper WHERE path = '<path of the table>' AND name = 'format'` shows it. Drop them with the version that has made them, before the update. The new version deletes the objects of dropped ones, so the update need not wait for that. **While some servers have a version with the draft, create no tables with the new one:** the older servers refuse them.
 
 ## Add, remove and replace a server
 
@@ -179,7 +180,7 @@ SELECT path, state, last_write_time, parts, rows, detached_parts, last_error, at
 | You see | It means | What to do |
 |---|---|---|
 | `recoverable` | the table can be recovered, up to about `last_write_time` | go on |
-| `unknown` | an object is missing or damaged. `last_error` names it | bring back its last version, if the bucket keeps versions. Do not write it by hand and delete nothing. Ask somebody who knows the engine |
+| `unknown` | an object is missing or damaged. `last_error` names it | see [An object of the recovery is damaged](#an-object-of-the-recovery-is-damaged) |
 | `attempt` | somebody has begun to recover the table and has lost against another attempt | nothing |
 | the table is not there | it was created without recovery (step 4), or its disk was defined only in its statement, and no server has this statement any more | in the second case, define a disk with the same endpoint and prefix in the config of the server |
 
@@ -200,7 +201,7 @@ SELECT 'SYSTEM RESTORE REPLICA `' || database || '`.`' || table || '`;'
 FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly AND NOT endsWith(database, '_broken_replicated_tables');
 ```
 
-   - **If no server has the table any more,** run the statement in `attach_query` first, after you have looked at it. Secrets are hidden there and have to be filled in. *This was not tried yet.*
+   - **If no server has the table any more,** run the statement in `attach_query` first, after you have looked at it. Secrets are hidden there and have to be filled in.
    - **If it says that the table seems to be in use,** five minutes have not passed yet, or this server has the wrong Keeper in its configuration. Find out which. **Do not add `FORCE` to save time:** wherever the table is in use, it is readonly for good afterwards.
    - **Tables without recovery fail** with "Neither Keeper nor the object storage has a table with the path ... that can be restored". That is expected for all tables that step 6 did not show. `clickhouse-client` stops at the first error and leaves out the tables after it, so run the statements one by one or with `--ignore-error`.
    - **If it says that the definition is not the one of the lost table** (`METADATA_MISMATCH`, "Nothing was recovered yet"), the table was attached here with other keys. This is the only case in which you may drop a table now: `DROP TABLE db.table SYNC` removes only the definition on this server, as long as the table is not recovered. Without it, the statement in `attach_query` is refused, because the UUID is still in use. Run that statement then, and repeat this step. **Never do this in a `Replicated` database:** there the `DROP` goes to all servers. The definition comes from the database there, so this should not happen. If it does, ask somebody who knows the engine.
@@ -216,7 +217,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly AND NOT endsWit
 SYSTEM RESTORE REPLICA db_broken_replicated_tables.events_1_205;
 ```
 
-     **Then decide about its last inserts, as in step 11, while it is still in this database.** They are detached parts there, the copy below does not take them along, and the `DROP` at the end deletes them. Go on only when `system.detached_parts` has none of this table any more. Then bring it back like this (tried on 2026-12-29, without such parts). If the path has no `{uuid}`, write another path into the `CREATE`. Compare the rows before the `DROP`:
+ **Then decide about its last inserts, as in step 11, while it is still in this database.** They are detached parts there, the copy below does not take them along, and the `DROP` at the end deletes them. Go on only when `system.detached_parts` has none of this table any more. Then bring it back like this (tried on 2026-12-29, without such parts). If the path has no `{uuid}`, write another path into the `CREATE`. Compare the rows before the `DROP`:
 
 ```sql
 CREATE TABLE db.events AS db_broken_replicated_tables.events_1_205;
@@ -233,7 +234,8 @@ DROP TABLE db_broken_replicated_tables.events_1_205;
 SELECT database, table, count() AS parts, sum(rows) AS rows FROM system.parts WHERE active AND engine LIKE 'Shared%' GROUP BY ALL;
 ```
 
-    `rows` can be smaller if a merge or a mutation has removed rows since. `count()` can be smaller too, because it leaves out rows of a lightweight `DELETE`. **This shows only that the list of the parts is complete, not that the objects are there:** `CHECK TABLE db.table` reads all of them, which takes as long as reading the whole table. Mutations that were running go on by themselves.
+`rows` can be smaller if a merge or a mutation has removed rows since. `count()` can be smaller too, because it leaves out rows of a lightweight `DELETE`. **This shows only that the list of the parts is complete, not that the objects are there:** `CHECK TABLE db.table` reads all of them, which takes as long as reading the whole table. Mutations that were running go on by themselves.
+
 11. **Decide about the last inserts, before the clients write again.** **Inserts of about the last 30 seconds before the loss are not in the table, also if they were confirmed. They come back only if you attach their parts in this step.** Nobody knows whether their clients got an answer, so they are offered as detached parts. If an `ALTER` was lost (step 8), repeat it first, **exactly as it was**. Parts that were written after a lost `ALTER` are attached without their indexes, projections and statistics. If the table has projections, run `MATERIALIZE PROJECTION` afterwards, otherwise these parts are never merged with others. A part whose rows are not in the order of the present sorting key is refused and stays detached.
 
 ```sql
@@ -247,12 +249,23 @@ FROM system.detached_parts WHERE reason LIKE 'unconfirmed%' ORDER BY modificatio
 | `unconfirmed-closed` | the server of the insert had stopped or was cut off before the loss. Most of these inserts have failed, and their clients have repeated them | the same, but expect that many rows are there twice |
 | `unconfirmed-duplicate` | the table had an insert with the same data already | most likely the rows are there, so drop the part. They are only missing if the same data was inserted twice on purpose, and the table had forgotten the first insert by then: after one hour, or after 10,000 newer tokens, which can be minutes on a busy table. If that is possible, attach it with `deduplicate_insert = 'disable'` in addition to the setting below, and look for double rows |
 
+**Before you attach the first part, run `SYSTEM STOP MERGES db.table` on every server.** Otherwise a merge can take in the attached part, and you cannot take it out again.
+
 ```sql
 ALTER TABLE db.table ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 1;
+```
+
+- **Never drop a part only because `ATTACH PART` was refused. Its rows can be confirmed inserts that are nowhere else.** Without the setting above, every part of this list is refused. After any other error, remove the cause and attach the part again, or leave it detached: that costs only its storage, but a dropped part does not come back. In a drill, a script that dropped what it could not attach lost 310 confirmed inserts of one table. Drop a part only in one of these two cases:
+  - The refusal says that the table "knows all of its deduplication tokens", or the `reason` is `unconfirmed-duplicate`, **and the same data cannot have been inserted twice on purpose.** The table knows an insert with the same data, and this part can be a second one that was confirmed too. If that is possible, attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and compare the rows with your source.
+  - You have attached it, compared its rows as described below, and taken it out again.
+
+```sql
 ALTER TABLE db.table DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
 
-    - **The setting is your confirmation that you look for double rows yourself.** The table forgets after a time which inserts were repeated. A detached part cannot be read, so attach first and look then. Before that, run `SYSTEM STOP MERGES db.table` on every server, otherwise a merge can take in the attached part, and you cannot take it out again. The attached part gets a new name, look for the newest one in `system.parts` (the highest block number, the second number in the name). This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
+  Drop them one by one. `DROP DETACHED PARTITION` also takes the parts that you have not looked at yet.
+
+- **The setting is your confirmation that you look for double rows yourself.** The table forgets after a time which inserts were repeated. A detached part cannot be read, so attach first and look then. The attached part gets a new name, look for the newest one in `system.parts` (the highest block number, the second number in the name). This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
 
 ```sql
 SELECT sum(here) AS rows_of_part, sumIf(here, elsewhere >= here) AS rows_twice FROM
@@ -262,9 +275,9 @@ SELECT sum(here) AS rows_of_part, sumIf(here, elsewhere >= here) AS rows_twice F
 );
 ```
 
-      **Only if both numbers are the same,** take the part out with `ALTER TABLE db.table DETACH PART 'its new name'` and drop it. Then run the query again before you take out the next one: if two attached parts have the same rows, each of them looks like the double of the other, and one has to stay. Rows that your source has twice are counted too.
+  **Only if both numbers are the same,** take the part out with `ALTER TABLE db.table DETACH PART 'its new name'` and drop it. Then run the query again before you take out the next one: if two attached parts have the same rows, each of them looks like the double of the other, and one has to stay. Rows that your source has twice are counted too.
 
-      **If only some rows are there twice,** replace the part by the rows that are missing without it. Do this while the merges are stopped, because a merge changes the name of the part. It works on one server and does not reach materialized views again:
+  **If only some rows are there twice,** replace the part by the rows that are missing without it. Do this while the merges are stopped, because a merge changes the name of the part. It works on one server and does not reach materialized views again:
 
 ```sql
 CREATE TABLE only_here AS db.table ENGINE = MergeTree PARTITION BY ... ORDER BY ...;  -- the same keys and TTL as the table
@@ -279,19 +292,20 @@ ALTER TABLE db.table ATTACH PARTITION ALL FROM only_here;
 DROP TABLE only_here;
 ```
 
-      Compare the number of rows, and only then drop the detached part.
+  Compare the number of rows, and only then drop the detached part.
 
-      **`DETACH PART` makes the table forget this insert,** in both cases above. A client that repeats it later doubles its rows. So if a client still has the data and will repeat it, let only this client in and do that first, and only then take the part out or replace it.
-      At the end, run `SYSTEM START MERGES db.table` on every server.
-    - **`INSERT_WAS_DEDUPLICATED`** has two meanings, so read the message:
-      - *It "knows all of its deduplication tokens":* the table has the rows already. Drop the part.
-      - *It "knows 1 of its 2", for example:* **do not drop the part.** With asynchronous inserts, one part has rows of several clients, and only some of them have repeated theirs. The rows of the others are only here. Attach the part with `SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable'`, and replace it by its missing rows as described above.
-      - Never put `deduplicate_insert = 'disable'` into a script for all parts. It also attaches those whose rows are all there.
-    - **`SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines:** the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
-    - **If a client repeats its insert after the part was attached,** the table recognizes it, as long as the part was not detached again and the table keeps the tokens: the last 10,000 of the whole table (`replicated_deduplication_window`), and one hour at most (`replicated_deduplication_window_seconds`). An insert has one token for each block and partition, and an asynchronous one has one for each client, so on a busy table this can be minutes. If clients have written already, the other order works as well, for the same time.
-    - **Never recognized:** a repeated `INSERT ... SELECT` without `ORDER BY ALL` or a token of its own (`insert_deduplication_token`), an insert without deduplication, and a client that puts the rows into other blocks when it repeats them. There, only comparing the rows helps.
-    - **Inserts whose objects are missing or damaged** are not offered. The log of the server that has run `SYSTEM RESTORE REPLICA` names them: look for "Leaving out the insert". What is left of them stays in the bucket.
-    - Nothing here can name an insert that never reached the bucket. So compare the newest rows with their source.
+  **`DETACH PART` makes the table forget this insert,** in both cases above. A client that repeats it later doubles its rows. So if a client still has the data and will repeat it, let only this client in and do that first, and only then take the part out or replace it.
+  At the end, run `SYSTEM START MERGES db.table` on every server.
+- **`INSERT_WAS_DEDUPLICATED`** has three meanings, so read the message:
+  - *It "knows all of its deduplication tokens":* the table has an insert with the same data. Drop the part if the same data cannot have been inserted twice on purpose, see above.
+  - *It says "when Keeper was lost, it knew all deduplication tokens":* this is a part with the reason `unconfirmed-duplicate`. Read its row in the table above before you drop it, because it can also be a second insert of the same data.
+  - *It "knows 1 of its 2", for example:* **do not drop the part.** With asynchronous inserts, one part has rows of several clients, and only some of them have repeated theirs. The rows of the others are only here. Attach the part with `SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable'`, and replace it by its missing rows as described above.
+  - Never put `deduplicate_insert = 'disable'` into a script for all parts. It also attaches those whose rows are all there.
+- **`SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines:** the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
+- **If a client repeats its insert after the part was attached,** the table recognizes it, as long as the part was not detached again and the table keeps the tokens: the last 10,000 of the whole table (`replicated_deduplication_window`), and one hour at most (`replicated_deduplication_window_seconds`). An insert has one token for each block and partition, and an asynchronous one has one for each client, so on a busy table this can be minutes. If clients have written already, the other order works as well, for the same time.
+- **Never recognized:** a repeated `INSERT ... SELECT` without `ORDER BY ALL` or a token of its own (`insert_deduplication_token`), an insert without deduplication, and a client that puts the rows into other blocks when it repeats them. There, only comparing the rows helps.
+- **Inserts whose objects are missing or damaged** are not offered. The log of the server that has run `SYSTEM RESTORE REPLICA` names them: look for "Leaving out the insert". What is left of them stays in the bucket.
+- Nothing here can name an insert that never reached the bucket. So compare the newest rows with their source.
 
 ### Finish
 
@@ -306,6 +320,21 @@ For example because somebody has removed them, and the other tables work. **Do n
 1. Deny `DeleteObject` as above. Make sure that this is the Keeper that the tables have always used, and not a copy of it.
 2. On each server that has such a table: `DETACH TABLE db.table` and `ATTACH TABLE db.table`, or restart the server. In a `Replicated` database only a restart is possible. If the nodes of the database are gone as well, go on with step 7 above after that.
 3. On one server: `SYSTEM RESTORE REPLICA db.table FORCE`. Here `FORCE` is right: without it, the statement refuses as long as any server uses another table of this Keeper. Repeat it on the other servers, and go on with step 10.
+
+### An object of the recovery is damaged
+
+`SYSTEM RESTORE REPLICA` reads everything that it needs before it changes anything. If one byte of an object is wrong, or if an object is missing, it stops with `CORRUPTED_DATA` and names the object, below `recovery/<incarnation>/`. Nothing was recovered or closed then, and you can repeat the statement when the object is repaired. **No object is left out by itself,** because nobody would know which rows are missing. **Copy the whole directory `recovery/<incarnation>` before you change anything in it, and delete nothing.**
+
+1. **Always first:** if the bucket keeps versions, bring back the last good version of this object, and repeat the statement.
+2. If it does not, it depends on the object:
+
+| Object | What you can do |
+|---|---|
+| `start-`, `generation-`, `end`, `after-drop`, `attempt-`, `table` | they contain a few known values and can be written by hand, without the line `x-checksum`. "Formats of recovery" in `RECOVERY.md` describes them. Let somebody do that who knows the engine |
+| `first-`, `base-`, `segment-`, `delta-` | there is no second copy in this version. The next steps say what is possible |
+
+3. **If Keeper still has the table,** nothing is lost, because Keeper knows all parts. Do this before you restart a server, because a table with a damaged delta is not loaded any more: stop the inserts, create a new table, copy everything with `ALTER TABLE new ATTACH PARTITION ALL FROM old`, compare the number of rows, and exchange the names with `EXCHANGE TABLES`. The damaged table still accepts inserts, and what arrives after the copy stays there. The copy does not contain detached parts, and after a recovery these can be unconfirmed inserts. So look at `system.detached_parts` of the old table, and decide about them before you drop it.
+4. **If Keeper has lost the table, this version cannot recover it.** Change and delete nothing: all its data is still in the bucket, and nothing deletes it. A later version could bring back what is still known. Until then load the rows from their source or from a backup, into a table with another path.
 
 ### Practise it
 
@@ -368,7 +397,7 @@ FROM system.shared_merge_tree_epochs WHERE database = 'db' AND table = 'events';
 |---|---|---|
 | `last_cleaning_error` is not empty | the cleaner cannot delete | remove the cause it names. If it is the brake (`shared_merge_tree_delete_objects`), switch the deletion on again |
 | `last_cleaning_error` has "Nothing is deleted before it is proven that Keeper has not started with an older copy of its data" | the servers write a mark into the bucket every 30 seconds, and none of this session with Keeper is there yet | nothing in the first two minutes after a start or a lost session. If it stays, look in the log of the servers for `SharedMergeTreeSignOfLife`: usually the bucket refuses the writes |
-| `last_cleaning_error` has "Keeper has started with an older copy of its data" | the bucket has a mark that Keeper does not know. Tables can still be used, but nothing is deleted any more | do not drop any table, and see "Keeper has lost data" |
+| `last_cleaning_error` has "Keeper has started with an older copy of its data" | the bucket has a mark that Keeper does not know. Tables can still be used, but nothing is deleted any more | do not drop any table, and see "Keeper has lost data". If you find the newest data of Keeper after all, keep the clients away, and first copy what was inserted under the older copy into tables without recovery, for example with `BACKUP TABLE`: the newest data does not know these rows. Then start Keeper with it. Tables with recovery that were in use under the older copy stay readonly, because they have written entries to the bucket that this Keeper does not know. Only an empty Keeper can recover them, and that loses the tables without recovery. So copy these to another place as well, and then begin with step 1 of "Keeper has lost data" |
 | `last_cleaning_time` is old although the log grows, and there is no error | the cleaning was stopped with `SYSTEM STOP CLEANUP`, which leaves no error | `SYSTEM START CLEANUP` on all servers |
 | the same replica has `holds_cleaning = 1` and the same `applied` for more than three minutes | it does not follow | "A replica is behind", on that server |
 | an old entry in `oldest_entry_in_use` | a long query or a backup uses old parts | wait, or end the query (`system.processes` on that server) |

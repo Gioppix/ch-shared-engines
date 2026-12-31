@@ -97,6 +97,7 @@ namespace DB
     ONCE(smt_detach_part_replica_set_change_before_commit) \
     ONCE(smt_add_part_sleep_after_add_before_commit) \
     ONCE(smt_sleep_in_constructor) \
+    ONCE(smt_create_table_lose_reply) \
     ONCE(smt_create_table_throw_after_join) \
     ONCE(smt_create_table_throw_before_recovery_is_on) \
     ONCE(smt_create_table_throw_before_recovery_starts) \
@@ -584,6 +585,7 @@ namespace DB
     ONCE(rest_catalog_lose_request_response) \
     REGULAR(rest_catalog_update_schema_http_error) \
     REGULAR(restart_replica_fail_after_detach) \
+    PAUSEABLE(restart_replica_pause_after_detach) \
     REGULAR(database_replicated_force_metadata_digest_check) \
     ONCE(oom_canary_force_oom_evidence) \
     PAUSEABLE(truncate_database_tables_pause) \

@@ -51,6 +51,8 @@ public:
     bool hasProblem() const { return has_problem; }
     /// Of the table that was checked last.
     bool isOn() const { return generation != 0; }
+    /// Before that, nobody knows whether the table has recovery.
+    bool wasChecked() const { return was_checked; }
     /// For how many seconds the object storage lacks an entry of the log. `run` finds that out, so it can be some seconds old.
     UInt64 getDelaySeconds() const;
     /// The same for an entry that was committed at this moment, by the clock of Keeper.
@@ -109,11 +111,15 @@ private:
     void run();
     UInt64 getPeriodMs() const;
 
-    /// With `write_mutex`. Writes the next entries of the log, and moves the position. Returns false if there are none. If another
-    /// replica was faster, its delta counts.
-    bool writeDelta(const Joined & current);
-    /// Whether the object storage lacks a replica that has joined. Its statement did not wait for that until the end.
-    bool lacksJoin(const Joined & current) const;
+    /// With `write_mutex`. Writes the next entries of the log up to `last_entry`, or as many as fit into one delta, and moves the position.
+    /// Returns false if there are none. If another replica was faster, its delta counts. With `seen`, only if `T/recovery` still has this
+    /// version, otherwise it returns false. `seen` gets the present one.
+    bool writeDelta(const Joined & current, Int64 last_entry, std::optional<Int32> * seen = nullptr);
+    /// The position of a table only goes up. That of another incarnation at the same path means nothing here.
+    void advancePosition(const String & incarnation, Int64 new_position);
+    /// The last entry of a replica that has joined, if the object storage lacks it. Its statement did not wait for that until the end. If more
+    /// than one delta is missing, the newest entry, because nobody looks whether it has one.
+    std::optional<Int64> findMissingJoin(const Joined & current) const;
     /// Whether recovery would have to read many deltas.
     bool isBaseDue() const;
     /// Replaces all deltas by a new state, and deletes what is older.
@@ -131,9 +137,14 @@ private:
 
     /// Of the table that was checked last. The generation is 0 before that, and for a table without recovery.
     std::atomic<UInt64> generation = 0;
+    std::atomic<bool> was_checked = false;
     /// The object storage has all entries up to this one, and Keeper knows that.
     std::atomic<Int64> position = -1;
-    /// The first entry that the object storage lacks, and when it was committed.
+    /// Of the table that was checked last, together with its position.
+    std::mutex checked_mutex;
+    String checked_incarnation;
+    /// The first entry that the object storage lacks, and when it was committed. After a start this is the time of Keeper, and later the one
+    /// at which `run` has seen it, so up to a third of the period later.
     std::atomic<Int64> missing_entry = 0;
     std::atomic<Int64> missing_since_ms = 0;
     /// The start of the last look that has found nothing, by the monotonic clock.
@@ -145,10 +156,11 @@ private:
     /// One delta of this process at a time. A statement that waits here often finds its entry in the delta of another one.
     std::timed_mutex write_mutex;
 
-    /// Only for `run`: which version of `T/recovery` was seen last, and since when.
+    /// Only for `run`: which version of `T/recovery` was seen last, in which epoch, and since when.
     std::optional<Int32> seen_version;
+    String seen_epoch;
     Stopwatch since_seen;
-    /// `run` has to call `lacksJoin`: the session is new, or a statement has given up.
+    /// `run` has to call `findMissingJoin`: the session is new, or a statement has given up.
     std::atomic<bool> may_lack_join = false;
     /// The time since the last attempt to write a base has failed. It is not repeated at once, because it reads all deltas.
     std::optional<Stopwatch> since_base_failed;

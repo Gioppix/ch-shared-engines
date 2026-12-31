@@ -260,7 +260,7 @@ TEST_F(SharedMergeTreeDroppedTableTest, RegisterOthers)
 
     zk->remove("/smt/dropped_tables/" + other.incarnation);
     zk->create("/smt/tables/" + other.incarnation, "", zkutil::CreateMode::Persistent);
-    EXPECT_NE(errorOf([&] { table.registerOthers(*zk, {other}); }), 0);
+    EXPECT_EQ(errorOf([&] { table.registerOthers(*zk, {other}); }), ErrorCodes::METADATA_MISMATCH);
     zk->remove("/smt/tables/" + other.incarnation);
     zk->remove(node());
     EXPECT_NE(errorOf([&] { table.registerOthers(*zk, {other}); }), 0);

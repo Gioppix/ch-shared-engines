@@ -263,6 +263,30 @@ constexpr std::string_view end_mark = "end\n";
 template <typename Visitor>
 concept HasEndMark = requires { std::remove_cvref_t<Visitor>::has_end_mark; };
 
+/// For the objects of the recovery. After a loss of Keeper they are the only copy, and nothing else shows that a byte of them has changed.
+/// The last line, before the end mark, is a hash of everything before it. The codec asks for it with `checksum`.
+enum class Checksum : uint8_t
+{
+    None,
+    /// `x-checksum`: tables without recovery and older versions have such objects without it. Older versions ignore the key.
+    Optional,
+    /// `checksum`
+    Required,
+};
+
+template <typename Visitor>
+consteval Checksum getChecksum()
+{
+    if constexpr (requires { std::remove_cvref_t<Visitor>::checksum; })
+        return std::remove_cvref_t<Visitor>::checksum;
+    else
+        return Checksum::None;
+}
+
+void addChecksum(String & text, Checksum checksum);
+/// Compares and removes the line, before anything else is read.
+void checkChecksum(std::string_view & text, Checksum checksum);
+
 template <typename T>
 T read(std::string_view text, auto visit, Reader::Kind kind = Reader::Kind::Record)
 {
@@ -273,6 +297,7 @@ T read(std::string_view text, auto visit, Reader::Kind kind = Reader::Kind::Reco
         if (is_complete)
             text.remove_suffix(end_mark.size());
     }
+    checkChecksum(text, getChecksum<decltype(visit)>());
 
     T result;
     /// It checks the version first, because another version can end in another way.
@@ -286,13 +311,17 @@ T read(std::string_view text, auto visit, Reader::Kind kind = Reader::Kind::Reco
 /// Invalid user-supplied names and paths have their own error code.
 /// A writer producing an unreadable record has violated an invariant.
 template <typename T>
-String serialize(auto write)
+String serialize(auto write, Checksum checksum = Checksum::None, bool with_end_mark = false)
 {
     try
     {
         WriteBufferFromOwnString out;
         write(out);
-        return std::move(out.str());
+        auto text = std::move(out.str());
+        addChecksum(text, checksum);
+        if (with_end_mark)
+            text += end_mark;
+        return text;
     }
     catch (const Exception & e)
     {
@@ -308,8 +337,6 @@ inline void write(WriteBuffer & out, const auto & record, auto visit)
     Writer writer(out);
     visit(writer, record);
     writer.finish(record.extensions);
-    if constexpr (HasEndMark<decltype(visit)>)
-        out << end_mark;
 }
 
 }
@@ -327,7 +354,8 @@ template <typename T> T parseRecord(std::string_view text)
 
 template <typename T> String serializeRecord(const T & record)
 {
-    return RecordIO::serialize<T>([&](WriteBuffer & out) { RecordIO::write(out, record, Codec<T>{}); });
+    return RecordIO::serialize<T>(
+        [&](WriteBuffer & out) { RecordIO::write(out, record, Codec<T>{}); }, RecordIO::getChecksum<Codec<T>>(), RecordIO::HasEndMark<Codec<T>>);
 }
 
 }

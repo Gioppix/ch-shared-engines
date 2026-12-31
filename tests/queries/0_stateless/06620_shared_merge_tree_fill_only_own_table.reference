@@ -1,0 +1,25 @@
+-- the first statement fails after it has written some rows
+(FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)
+refused
+refused
+refused
+0
+-- a plain CREATE joins it
+1
+-- the first statement still runs
+refused
+1000	1000
+-- POPULATE
+refused
+1000	1000
+-- a table without rows
+refused
+1000
+-- the answer of Keeper to the creation is lost
+1000	1000
+1
+-- the first statement has only created the table
+(FAULT_INJECTED)
+refused
+-- the way in the message
+1000	1000

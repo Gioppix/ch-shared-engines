@@ -14,6 +14,24 @@ class SharedMergeTreeRecoveryObjects;
 namespace DB::SharedMergeTree
 {
 
+/// What was decided about an incarnation, by `end` and, if that says `dropped`, by `after-drop`. Both are never deleted.
+struct IncarnationDecision
+{
+    /// The side that has decided last.
+    String root_id;
+    std::optional<String> successor;
+    /// The side that has dropped the table, also if it came back as the successor after that.
+    std::optional<String> dropped_by;
+    /// The table was dropped, and nobody can bring it back.
+    bool is_deleted = false;
+
+    /// Otherwise it was dropped, and somebody can still bring it back as another incarnation.
+    bool isFinal() const { return successor || is_deleted; }
+};
+
+/// Nothing if the incarnation is a table, or can become one.
+std::optional<IncarnationDecision> readDecision(const String & incarnation, const SharedMergeTreeRecoveryObjects & objects);
+
 /// Who may delete the objects of an incarnation and release the references to them, see "Who may delete" in `RECOVERY.md`. At any time this
 /// is one root at most. Only objects that are never deleted decide, so the answer does not depend on what was cleaned up already.
 struct RecoveryRight

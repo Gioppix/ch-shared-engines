@@ -79,6 +79,9 @@ struct LogEntry
 };
 
 template <> LogEntry parseRecord<LogEntry>(std::string_view text);
+/// For an entry in the object storage. The features of the table are only in the last state there, so an entry of a later version can come
+/// before anybody has seen its feature. Throws `UNKNOWN_FORMAT_VERSION` for a type that this version does not know, and not that it is damaged.
+LogEntry parseEntryOfDelta(std::string_view text);
 
 /// Whether a statement has dropped or replaced the parts that this entry removes, and nothing has taken over their rows. A person can
 /// have made a mistake then, so these parts are kept longer.

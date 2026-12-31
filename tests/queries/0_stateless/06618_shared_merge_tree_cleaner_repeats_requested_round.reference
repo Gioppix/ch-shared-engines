@@ -1,1 +1,7 @@
+-- a new session waits for the next mark, and an entry of the log arrives before the round ends
 4	10
+-- the table has no session
+6	21
+-- the session ends during the round
+1
+9	45

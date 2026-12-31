@@ -31,7 +31,7 @@ cluster = ClickHouseCluster(__file__)
 for replica in (1, 2):
     cluster.add_instance(
         f"node{replica}",
-        main_configs=["configs/storage.xml", "configs/cluster.xml"],
+        main_configs=["configs/storage.xml", "configs/cluster.xml", "configs/without_recovery.xml"],
         macros={"replica": str(replica)},
         with_minio=True,
         with_zookeeper=True,
@@ -583,22 +583,19 @@ def execute_while_table_restarts(table, statement, content, expected, insert):
     """node2 executes the statement while `SYSTEM RESTART REPLICA` has taken the table out of the catalog of node1. It inserts rows after the
     statement, when the content is as expected. Then the table is back on node1."""
 
-    def wait_for(node, query, expected):
-        end = time.monotonic() + 60
-        while node.http_query(query) != expected:
-            assert time.monotonic() < end
-            time.sleep(0.05)
-
-    # The restart gives up after ten seconds, so there is no start of a client until its end.
-    failpoint = "FAILPOINT restart_replica_fail_after_detach"
+    failpoint = "FAILPOINT restart_replica_pause_after_detach"
     node1.query(f"SYSTEM ENABLE {failpoint}")
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        restart = pool.submit(node1.http_query, f"SYSTEM RESTART REPLICA `{table}`", method="POST")
-        wait_for(node1, f"SELECT count() FROM system.tables WHERE database = 'default' AND name = '{table}'", "0\n")
-        running = pool.submit(node2.http_query, statement, method="POST")
-        wait_for(node2, content, expected)
-        node2.http_query(insert, method="POST")
-        node1.http_query(f"SYSTEM DISABLE {failpoint}", method="POST")
+        try:
+            restart = pool.submit(node1.query, f"SYSTEM RESTART REPLICA `{table}`")
+            node1.query(f"SYSTEM WAIT {failpoint} PAUSE")
+            assert node1.query(f"SELECT count() FROM system.tables WHERE database = 'default' AND name = '{table}'") == "0\n"
+            running = pool.submit(node2.query, statement)
+            assert node2.query_with_retry(content, retry_count=300, sleep_time=0.2, check_callback=lambda rows: rows == expected) == expected
+            node2.query(insert)
+        finally:
+            # Otherwise the pool would wait for the restart for ever.
+            node1.query(f"SYSTEM DISABLE {failpoint}")
         restart.result()
         running.result()
 
@@ -606,22 +603,24 @@ def execute_while_table_restarts(table, statement, content, expected, insert):
 def test_truncate_of_a_view_while_its_inner_table_restarts():
     """One of the two servers executes a TRUNCATE with ON CLUSTER. `SYSTEM RESTART REPLICA` has taken the inner table out of the catalog of the
     other one, which must not truncate it once more when the table is back."""
-    node1.query("CREATE TABLE source ON CLUSTER both (k UInt64) ENGINE = MergeTree ORDER BY k")
-    node1.query(
-        "CREATE MATERIALIZED VIEW v ON CLUSTER both ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') ORDER BY k "
-        "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
-        "shared_merge_tree_disable_merges_and_mutations_assignment = 1 AS SELECT k FROM source"
-    )
-    inner = ".inner_id." + node1.query("SELECT uuid FROM system.tables WHERE database = 'default' AND name = 'v'").strip()
-    node2.query("INSERT INTO source VALUES (1)")
-    execute_while_table_restarts(
-        inner, "TRUNCATE TABLE v ON CLUSTER both", "SELECT count() FROM v", "0\n", "INSERT INTO source VALUES (2), (3)"
-    )
-    for node in (node1, node2):
-        node.query(f"SYSTEM SYNC REPLICA `{inner}`")
-        assert node.query("SELECT k FROM v ORDER BY k") == "2\n3\n"
-    for table in ("v", "source"):
-        node1.query(f"DROP TABLE {table} ON CLUSTER both SYNC")
+    try:
+        node1.query("CREATE TABLE source ON CLUSTER both (k UInt64) ENGINE = MergeTree ORDER BY k")
+        node1.query(
+            "CREATE MATERIALIZED VIEW v ON CLUSTER both ENGINE = SharedMergeTree('/clickhouse/tables/{uuid}/s1', '{replica}') ORDER BY k "
+            "SETTINGS storage_policy = 's3', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, "
+            "shared_merge_tree_disable_merges_and_mutations_assignment = 1 AS SELECT k FROM source"
+        )
+        inner = ".inner_id." + node1.query("SELECT uuid FROM system.tables WHERE database = 'default' AND name = 'v'").strip()
+        node2.query("INSERT INTO source VALUES (1)")
+        execute_while_table_restarts(
+            inner, "TRUNCATE TABLE v ON CLUSTER both", "SELECT count() FROM v", "0\n", "INSERT INTO source VALUES (2), (3)"
+        )
+        for node in (node1, node2):
+            node.query(f"SYSTEM SYNC REPLICA `{inner}`")
+            assert node.query("SELECT k FROM v ORDER BY k") == "2\n3\n"
+    finally:
+        for table in ("v", "source"):
+            node1.query(f"DROP TABLE IF EXISTS {table} ON CLUSTER both SYNC")
 
 
 def test_partition_commands_of_a_view():

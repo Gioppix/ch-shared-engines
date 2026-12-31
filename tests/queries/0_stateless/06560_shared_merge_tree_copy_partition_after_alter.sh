@@ -24,7 +24,7 @@ trap 'sql "SYSTEM DISABLE FAILPOINT smt_replace_partition_pause_before_commit; S
 
 function create()
 {
-    sql "CREATE TABLE $1 (p UInt8, k UInt64, $2) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$1', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache'"
+    sql "CREATE TABLE $1 (p UInt8, k UInt64, $2) ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$1', '1') PARTITION BY p ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0"
 }
 
 # The three statements, each in a partition of its own.

@@ -55,7 +55,9 @@ check no_copies "$packed, min_bytes_for_wide_part = 0, shared_merge_tree_max_byt
 check full "min_bytes_for_full_part_storage = 0, min_bytes_for_wide_part = 0"
 
 echo "-- a damaged copy in a log entry stops nobody"
-for replica in 1 2; do create copy $replica "$packed, min_bytes_for_wide_part = '1T'"; done
+# With recovery, a join writes the log to the object storage as it is then, and the merge gate compares both.
+copy="$packed, min_bytes_for_wide_part = '1T', shared_merge_tree_recovery_period_seconds = 0"
+for replica in 1 2; do create copy $replica "$copy"; done
 sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
 sql "INSERT INTO copy1 SELECT number, toString(number % 10) FROM numbers(1000)"
 entry=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/copy/log'")
@@ -66,7 +68,7 @@ $CLICKHOUSE_KEEPER_CLIENT -q "set '$path/copy/log/$entry' '$changed'"
 sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
 sql "SYSTEM SYNC REPLICA copy2"
 sql "SELECT count(), sum(k), uniqExact(s) FROM copy2"
-create copy 3 "$packed, min_bytes_for_wide_part = '1T'"
+create copy 3 "$copy"
 sql "SELECT count(), sum(k), uniqExact(s) FROM copy3"
 # The merge gate compares this entry too.
 $CLICKHOUSE_KEEPER_CLIENT -q "set '$path/copy/log/$entry' '$record'"
