@@ -42,7 +42,7 @@ The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` d
 Two rare cases are not refused yet. Each server inserts the rows there, so the table contains them several times:
 
 - In a `Replicated` database, a statement creates and fills a `Buffer` table with `''` or `currentDatabase()` as the database of the destination, and also contains `SETTINGS database = '...'`. Write the name of the database into the arguments of `Buffer` instead.
-- In a database without UUIDs, for example with the engine `Memory`, a `TimeSeries` table or a materialized view with `ENGINE = TimeSeries` was dropped, but another materialized view that reads from one of its inner tables is still there. If you create and fill the dropped one again with `ON CLUSTER`, that view gets the rows from each server. Drop that view first.
+- In a database without UUIDs, for example with the engine `Memory`, a `TimeSeries` table or a materialized view with `ENGINE = TimeSeries` was dropped, but another materialized view that reads from one of its inner tables is still there. If you create and fill the dropped one again with `ON CLUSTER`, that view gets the rows from each server and adds them all to its table. Create the dropped one empty instead, a view without `POPULATE`, and then run `INSERT INTO ... SELECT` on one server.
 
 A refreshable materialized view with `APPEND` that is created with `ON CLUSTER` refreshes on each server, so each server adds its rows to the table. This is right for rows that each server has for itself, for example from system tables. For all other rows, create the view on one server, or in a `Replicated` database, where one server does each refresh.
 
