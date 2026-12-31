@@ -12,7 +12,7 @@ recoverable	12
 (TABLE_IS_READ_ONLY)
 0	14
 recoverable	14
--- the table is dropped although the newest delta is damaged
+14
+-- a table is dropped although its newest delta is damaged
 0
 1
-12
