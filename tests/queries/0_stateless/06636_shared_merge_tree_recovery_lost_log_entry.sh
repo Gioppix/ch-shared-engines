@@ -79,14 +79,16 @@ function check()
         FROM system.zookeeper WHERE path = '$path/$t' AND name = 'recovery'"
     last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$path/$t/log'")
     lost="$path/$t/log/log-$(printf %010d $((last + 1)))"
+    # Keeper counts every node that was created there. The replica has a watch only on the next one, so nothing wakes it up.
     for ((i = 1; i <= $1; ++i)); do
-        requests+="create '$path/$t/log/log-$(printf %010d $((last + i)))' 'x'; rm '$path/$t/log/log-$(printf %010d $((last + i)))'; "
+        requests+="create '$path/$t/log/log-$(printf %010d $((last + 2)))' 'x'; rm '$path/$t/log/log-$(printf %010d $((last + 2)))'; "
     done
     $CLICKHOUSE_KEEPER_CLIENT -q "$requests"
 
     echo "a replica that runs"
     sql "INSERT INTO $t VALUES (2)"
     describe "$(sql "SELECT count() FROM $t")"
+    wait_for "SELECT absolute_delay > 0 FROM system.replicas WHERE database = currentDatabase() AND table = '$t'"
     wait_for "SYSTEM RELOAD ASYNCHRONOUS METRICS; SELECT value >= 3 FROM system.asynchronous_metrics WHERE metric = 'SharedMergeTreeMaxRecoveryDelay'"
 
     echo "after a restart it has everything, and only the object storage lacks something"

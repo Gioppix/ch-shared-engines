@@ -942,8 +942,14 @@ void SharedMergeTreePartsUpdater::applyLog()
                 /// This is not the end of the log. This node of Keeper lags behind, or so many entries are lost that no later one was in the
                 /// request. Without an error, a query after an own insert would wait for ever.
                 if (position < visible_entry)
+                {
+                    /// The replica does not follow since then.
+                    if (!oldest_unapplied_time)
+                        if (const auto found = current->table->findEntryAfter(*current->keeper, position))
+                            oldest_unapplied_time = found->time_ms;
                     throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing, although the entry {} was committed",
                         current->table->logPath(position + 1), visible_entry);
+                }
                 visible_entry = committed;
                 current->keeper->sync(current->table->logPath());
                 continue;

@@ -121,6 +121,9 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
         {
             if (reads[i].error == Error::ZNONODE)
             {
+                /// What comes before a lost entry can still be written. The next read begins with the lost one.
+                if (!last_entry && !result->entries.empty())
+                    return std::move(*result);
                 for (size_t j = i + 1; j < paths.size(); ++j)
                     if (reads[j].error == Error::ZOK)
                         throw LostLogEntryException(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing, but {} exists", paths[i], paths[j]);
@@ -154,7 +157,10 @@ std::optional<SharedMergeTreeKeeper::FoundEntry> SharedMergeTreeKeeper::findEntr
 
     /// The log ends there, or entries are lost.
     std::optional<Int64> next;
-    for (const auto & name : keeper.getChildren(logPath()))
+    Strings names;
+    /// If this node is missing, somebody is removing the table.
+    keeper.tryGetChildren(logPath(), names);
+    for (const auto & name : names)
         if (const auto number = parseLogName(name); number > position && (!next || number < *next))
             next = number;
     if (!next || !keeper.exists(logPath(*next), &stat))

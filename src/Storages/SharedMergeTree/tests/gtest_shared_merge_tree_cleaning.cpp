@@ -1378,8 +1378,10 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, RecoveryLog)
     ASSERT_EQ(next.entries.size(), 1);
     EXPECT_EQ(next.entries[0].number, 4);
 
+    /// What comes before a lost entry is still there, unless somebody needs a later one.
     zk->remove(table.logPath(5));
-    EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid, 1 << 20); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1 << 20).entries.size(), 1);
+    EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid, 1 << 20, /*last_entry=*/ 6); }), ErrorCodes::CORRUPTED_DATA);
 }
 
 TEST_F(SharedMergeTreeRecoverableCleaningTest, LostLogEntry)
@@ -1418,6 +1420,9 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, LostLogEntry)
     /// The table has stopped.
     table.setReplaced(*zk, czxid, 1);
     EXPECT_NO_THROW(table.checkHasEntryAfter(*zk, czxid, 3, last));
+    /// Somebody is removing the table.
+    zk->removeRecursive(table.logPath());
+    EXPECT_FALSE(table.findEntryAfter(*zk, 3));
 }
 
 TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsWrittenAfterReplacement)

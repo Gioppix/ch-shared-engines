@@ -379,9 +379,11 @@ std::optional<String> SharedMergeTreeRecovery::writeEndOfDroppedTable(
                 const Int64 next = read.recovery.position + 1;
                 if (const auto found = table.findEntryAfter(keeper, read.recovery.position); found && found->number != next)
                 {
-                    /// Somebody else can have finished this meanwhile, and then the log is being removed.
-                    if (const auto end = objects.tryRead<IncarnationEnd>(incarnation_end_name))
-                        return decide(*end);
+                    /// These were several requests. Somebody else can have gone on with this meanwhile.
+                    const auto again
+                        = table.readRecoveryLog(keeper, dropping_czxid, /*max_bytes=*/ 0, /*last_entry=*/ 0, LogOf::DroppedTable);
+                    if (again.is_removed || again.version != read.version)
+                        continue;
                     throw LostLogEntryException(ErrorCodes::CORRUPTED_DATA,
                         "The log entry {} is missing, but {} exists", table.logPath(next), table.logPath(found->number));
                 }
@@ -778,6 +780,11 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
                 is_lost = true;
                 throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION, "{}", rememberLostEntry(e));
             }
+            catch (const DamagedRecoveryObjectException & e)
+            {
+                /// Somebody has to act first.
+                throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION, "{}", e.message());
+            }
             catch (...)
             {
                 last_error = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
@@ -925,6 +932,9 @@ void SharedMergeTreeRecovery::run()
                 advancePosition(current->table->getMarker().incarnation, parseRecord<Recovery>(seen->record).position);
             }
         }
+        /// Before the log is written, because nothing after that happens if an entry is lost.
+        if (current)
+            lookAtDamagedObject(*current);
         if (lacks_entry())
         {
             const Int64 next_entry = position + 1;
@@ -988,8 +998,6 @@ void SharedMergeTreeRecovery::run()
                 throw;
             }
         }
-        if (current && !stopped)
-            lookAtDamagedObject(*current);
     }
     catch (const LostLogEntryException & e)
     {
