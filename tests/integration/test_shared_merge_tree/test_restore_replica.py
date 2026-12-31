@@ -1,6 +1,8 @@
 """Keeper loses everything, and `SYSTEM RESTORE REPLICA` brings the table back from the object storage."""
 
 import concurrent.futures
+import io
+import re
 import time
 
 import pytest
@@ -78,10 +80,29 @@ def lose_nodes():
         node.query("ATTACH TABLE t")
 
 
+def bring_back_after_drop():
+    """As if the lost table had been dropped, and as if a later version had brought it back as the present one."""
+    present = node1.query("SELECT substring(name, 7) FROM system.zookeeper WHERE path = '/clickhouse/tables/t' AND name LIKE 'table-%'").strip()
+
+    def read(name):
+        return cluster.minio_client.get_object(cluster.minio_bucket, f"data/recovery/{name}").read().decode()
+
+    def write(name, text):
+        cluster.minio_client.put_object(cluster.minio_bucket, f"data/recovery/{name}", io.BytesIO(text.encode()), len(text))
+
+    lost, root_id = re.search(r"^predecessor: ([0-9a-f]{32})\t([0-9a-f]{32})\t", read(f"{present}/predecessors"), re.M).groups()
+    end = read(f"{lost}/end")
+    assert f"successor: {present}\n" in end
+    write(f"{lost}/after-drop", end)
+    write(f"{lost}/end", f"format version: 1\ndecision: dropped\nroot id: {root_id}\n")
+
+
 def restore():
     """The servers have stopped less than five minutes ago, and both restore the table at the same time."""
     for node in (node1, node2):
         assert "TABLE_IS_READ_ONLY" in node.query_and_get_error("INSERT INTO t VALUES (9, 9, '', 0)")
+        empty = "CREATE TABLE empty (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/t', 'empty{replica}') ORDER BY k SETTINGS storage_policy = 's3'"
+        assert "still has the data of the table" in node.query_and_get_error(empty)
     assert "It seems to be there under another Keeper" in node1.query_and_get_error("SYSTEM RESTORE REPLICA t")
     assert node1.query("SELECT count() FROM system.zookeeper WHERE path = '/clickhouse/tables' AND name = 't'", ignore_error=True) in ("", "0\n")
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -156,6 +177,8 @@ def test_keeper_is_lost_twice():
         assert node1.query("SELECT v FROM t WHERE k = 100") == "g\n"
         node1.query("ALTER TABLE t DELETE WHERE k = 100", settings={"mutations_sync": 2})
         assert node1.query(ROWS) == expected
+        if attempt == 0:
+            bring_back_after_drop()
 
     unfinished.result()
     pool.shutdown()
