@@ -556,15 +556,16 @@ bool isNeededAndDamaged(const SharedMergeTreeRecoveryObjects & objects, UInt64 g
     if (!first)
         return true;
 
-    /// After the kind, all of these names go on with the generation and the position, both with a fixed length.
-    const auto beginning = getDeltaName(generation, findBeginning(objects.list(), *first).position);
-    const auto place = std::string_view(beginning).substr(beginning.find('-'));
-    if (std::string_view(name).substr(name.find('-'), place.size()) < place)
-        return false;
-
     std::optional<DamagedRecoveryObject> damaged;
+    const auto beginning = findBeginning(objects.list(), *first);
     if (name.starts_with("delta-"))
-        return !tryReadUnlessDamaged<Delta>(objects, name, damaged);
+        return name >= getDeltaName(generation, beginning.position) && !tryReadUnlessDamaged<Delta>(objects, name, damaged);
+
+    /// Only one state counts, with its segments. If somebody has taken a damaged one away, that is the state before it. The name of a segment
+    /// contains the one of its state, except for the kind.
+    const auto state = beginning.toString();
+    if (!name.substr(name.find('-')).starts_with(state.substr(state.find('-'))))
+        return false;
     if (name.starts_with("segment-"))
         return !tryReadUnlessDamaged<Segment>(objects, name, damaged);
     return !tryReadUnlessDamaged<TableState>(objects, name, damaged);

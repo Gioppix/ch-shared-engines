@@ -1,5 +1,8 @@
 1
 102	4952	205
+-- the state is damaged while Keeper has the table
+unknown
+recoverable	102
 -- a segment of the newest state is damaged
 (CORRUPTED_DATA)
 The checksum of the record does not fit

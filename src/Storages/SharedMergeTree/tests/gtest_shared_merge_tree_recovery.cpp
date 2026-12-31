@@ -1621,7 +1621,15 @@ TEST_F(SharedMergeTreeRecoveryBase, Write)
     /// If the newest one is damaged, somebody can take it away, and the one before it gives the same table.
     damage(base->toString());
     EXPECT_THROW(readState(), Exception);
+    EXPECT_TRUE(isNeededAndDamaged(makeObjects(), 1, base->toString()));
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, older->toString()));
     remove(base->toString());
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, base->toString()));
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, getSegmentName(*base, 0)));
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, older->toString()));
+    damage(getSegmentName(*older, 0));
+    EXPECT_TRUE(isNeededAndDamaged(makeObjects(), 1, getSegmentName(*older, 0)));
+    damage(getSegmentName(*older, 0));
     EXPECT_EQ(read().beginning, older->toString());
     expectEverything(10);
     ASSERT_TRUE(writeBase(10));

@@ -94,6 +94,20 @@ sql "ALTER TABLE t DROP COLUMN s"
 sql "SELECT uniqExact(splitByChar('-', _file)[3]) >= 2 FROM $(objects 'base-*' One 'x UInt8')"
 sql "SELECT count(), sum(v), sum(w) FROM t"
 
+echo "-- the state is damaged while Keeper has the table"
+delay="SELECT max(recovery_delay) FROM system.shared_merge_tree_epochs WHERE database = currentDatabase() AND table = 't'"
+damage 'base-*'
+# Whoever writes the next state reads this one.
+sql "SYSTEM ENABLE FAILPOINT smt_recovery_write_base_always"
+wait_for "SELECT ($delay) >= 1"
+sql "SYSTEM DISABLE FAILPOINT smt_recovery_write_base_always"
+sql "SELECT state FROM system.shared_merge_tree_recoverable WHERE path = '$path/t'"
+# Without it, the table can be recovered again, and the servers notice that.
+delete
+wait_for "SELECT ($delay) = 0"
+sql "SELECT state, rows FROM system.shared_merge_tree_recoverable WHERE path = '$path/t'"
+repair
+
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/t' 1000"
 sql "DETACH TABLE t"
 sql "ATTACH TABLE t"
