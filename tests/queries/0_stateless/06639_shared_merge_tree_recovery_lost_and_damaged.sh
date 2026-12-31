@@ -68,7 +68,7 @@ function delete()
     curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$1"
 }
 
-# The error of a statement, and whether it has the text $1.
+# The error of a statement, and whether it has the text $1. Not the path, because the server hides everything that looks like the secret key.
 function describe()
 {
     if [[ "$2" == *"$1"* ]]; then
@@ -109,11 +109,11 @@ $CLICKHOUSE_KEEPER_CLIENT -q "create '$lost' 'x'; rm '$lost'"
 sql "INSERT INTO t (k) VALUES (4)"
 sql "SYSTEM RESTART REPLICA t"
 sql "SELECT count() FROM t"
-describe "$lost is missing" "$(sql "ALTER TABLE t ADD COLUMN c UInt64")"
+describe "${lost##*/} is missing" "$(sql "ALTER TABLE t ADD COLUMN c UInt64")"
 echo $((last - before)) $((last - $(get_position)))
 
 echo "-- a new replica"
-describe "$lost is missing" "$(create t_2 2 "k UInt64, a UInt64, b UInt64, c UInt64")"
+describe "${lost##*/} is missing" "$(create t_2 2 "k UInt64, a UInt64, b UInt64, c UInt64")"
 sql "EXISTS TABLE t_2"
 sql "SELECT groupArray(name) FROM (SELECT name FROM system.zookeeper WHERE path = '$path/t/members' ORDER BY name)"
 sql "SYSTEM DROP REPLICA '2' FROM TABLE t"
@@ -123,12 +123,12 @@ write "$(printf 'delta-%010d-%020d' 1 "$before")" "nobody has written this"
 sql "SYSTEM RESTART REPLICA t"
 sql "INSERT INTO t (k) VALUES (5)"
 sql "SELECT count(), sum(k) FROM t"
-describe "$lost is missing" "$(sql "ALTER TABLE t ADD COLUMN d UInt64")"
+describe "${lost##*/} is missing" "$(sql "ALTER TABLE t ADD COLUMN d UInt64")"
 sql "SELECT is_readonly, position(zookeeper_exception, '$lost is missing') > 0 FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 
 echo "-- the end of the table"
 sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
-describe "$lost is missing" "$(sql "DROP TABLE t SYNC")"
+describe "${lost##*/} is missing" "$(sql "DROP TABLE t SYNC")"
 root_id=$(sql "SELECT extract(value, 'root id: ([0-9a-f]{32})') FROM system.zookeeper WHERE path = '$root/dropped_tables' AND name = '$incarnation'")
 write end "format version: 1\ndecision: dropped\nroot id: $root_id\n"
 wait_for "SELECT count() = 0 FROM system.zookeeper WHERE path = '$path' AND name = 't'"
