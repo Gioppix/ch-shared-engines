@@ -99,8 +99,9 @@ function sweep()
     sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
 }
 
-# The cleaner must not remove entries of the log that the test looks at.
-sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+# The cleaner must not remove entries of the log that the test looks at. With recovery, the object storage would get the log as it is at any
+# moment, and the test changes it by hand.
+sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 epoch=$(get_epoch)
 sql "INSERT INTO t VALUES (1)"
 
