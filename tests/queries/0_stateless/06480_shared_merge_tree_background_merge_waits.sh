@@ -21,7 +21,8 @@ function sql()
 function disable_failpoints()
 {
     for name in smt_merge_pause_before_commit smt_merge_resolve_fail smt_commit_merge_mutate_zk_fail_before_op \
-        smt_commit_merge_mutate_zk_fail_after_op smt_join_out_of_memory merge_mutate_task_pause_after_part_handoff; do
+        smt_commit_merge_mutate_zk_fail_after_op smt_join_out_of_memory merge_mutate_task_pause_after_part_handoff \
+        smt_orphans_have_no_lifetime; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
     sql "SYSTEM START MERGES"
@@ -58,6 +59,23 @@ function show()
     for i in 1 2; do
         sql "SELECT 'r$i', count(), sum(k) FROM r$i WHERE p = $1 SETTINGS select_sequential_consistency = 1"
     done
+}
+
+# An attempt whose reply was lost together with the session leaves its objects to a sweep. It takes them only when the position of the replica
+# says that the attempt has failed, and that is written with a delay.
+function sweep()
+{
+    local start end=$((SECONDS + 120))
+    start=$(sql "SELECT now64(6)")
+    sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
+    while ((SECONDS < end)); do
+        sql "SYSTEM START CLEANUP $1; SYSTEM FLUSH LOGS text_log"
+        [[ $(sql "SELECT count() > 0 FROM system.text_log WHERE event_date >= yesterday() AND event_time_microseconds >= '$start'
+            AND position(logger_name, '$CLICKHOUSE_DATABASE.$1 ') > 0 AND message LIKE 'The sweep has deleted the objects of 1 parts%'") == 1 ]] && break
+        sleep 0.5
+    done
+    ((SECONDS < end)) || echo "timeout: no sweep has deleted the objects"
+    sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
 }
 
 # Only the first replica merges.
@@ -148,3 +166,6 @@ done
 
 # The tables stay. A merge in the background would stop at the failpoint of a later test, and that one would wait for its own merge.
 for table in r1 r2; do sql "SYSTEM STOP MERGES $table"; done
+
+# The merge of the partition 2, whose request was lost.
+sweep r1

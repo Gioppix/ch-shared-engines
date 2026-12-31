@@ -10,6 +10,7 @@
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/threadPoolCallbackRunner.h>
 
+#include <algorithm>
 #include <utility>
 
 
@@ -269,6 +270,15 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
                     last.empty() ? beginning.toString() : last);
             continue;
         }
+        if (*end < position)
+        {
+            /// Keeper gets the position after the delta was written, so this says nothing about Keeper. A base can have replaced the delta meanwhile.
+            names = objects.list();
+            if (findBeginning(names, *first) == beginning)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The object storage has the log of the generation {} only up to the entry {}, although "
+                    "Keeper says that it has everything up to {}", generation, *end, position);
+            continue;
+        }
         if (*end != position)
             return RecoveryChainEnd{};
 
@@ -290,7 +300,10 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
             step = findNextStep(objects, *first, beginning, last_position, names);
         }
         if (step == Step::End)
+        {
+            result.has_end = std::ranges::contains(names, incarnation_end_name);
             return result;
+        }
     }
 }
 

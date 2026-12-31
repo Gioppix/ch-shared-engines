@@ -25,6 +25,7 @@ namespace DB
 {
 
 class SharedMergeTreeDroppedTable;
+class SharedMergeTreeMarks;
 class SharedMergeTreeSignOfLife;
 
 /** Deletes the objects of `SharedMergeTree` tables that all replicas have dropped, after `shared_merge_tree_dropped_tables_lifetime`.
@@ -51,10 +52,12 @@ public:
     static SharedMergeTreeDroppedTablesCleaner & instance();
     ~SharedMergeTreeDroppedTablesCleaner();
 
-    /// Called for each table that starts.
+    /// Called for each table that starts. What it starts goes on until the server stops.
     void add(const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage);
-    /// The same for each table with recovery, as soon as it is in use. It goes on until the server stops.
+    /// The same for each table with recovery, as soon as it is in use.
     void addSignOfLife(const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage);
+    /// Each deletion needs them, whether they are in use there or not.
+    std::shared_ptr<SharedMergeTreeMarks> getMarks(Location location);
     /// After a table was dropped.
     void wakeup();
     void shutdown();
@@ -75,6 +78,11 @@ private:
     bool is_shut_down = false;
     MapWithMemoryTracking<Location, std::shared_ptr<Worker>> workers;
     MapWithMemoryTracking<Location, std::shared_ptr<SharedMergeTreeSignOfLife>> signs_of_life;
+    MapWithMemoryTracking<Location, std::shared_ptr<SharedMergeTreeMarks>> marks;
+
+    std::shared_ptr<SharedMergeTreeMarks> getMarksLocked(Location location);
+    std::shared_ptr<SharedMergeTreeSignOfLife> getSignOfLifeLocked(
+        const ContextPtr & context, const Location & location, const ObjectStoragePtr & object_storage);
 };
 
 }

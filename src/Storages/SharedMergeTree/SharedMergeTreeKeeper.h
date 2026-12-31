@@ -327,6 +327,8 @@ public:
         Retry,
         Left,
         Dropping,
+        /// This is the last replica that Keeper knows, and nobody has compared Keeper with the object storage yet. Nothing has changed.
+        NotCompared,
     };
 
     enum class DropAuthor
@@ -344,10 +346,13 @@ public:
 
     /// Only the epoch in `owner` leaves. If the name has another one, the result is `NotOwner`.
     /// On `Retry` the caller must check cancellation and start again from the reads.
+    /// The last replica may only leave if `is_compared`: in this session, Keeper had everything that the object storage has. Otherwise Keeper can
+    /// have lost the other replicas, and the table would be dropped for them too.
     DropResult dropReplica(
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
         const SharedMergeTree::LogEntry & close, DropAuthor author = DropAuthor::OwnEpoch,
-        std::optional<Observation> observation = {}, const std::optional<String> & local_data_directory = {}) const;
+        std::optional<Observation> observation = {}, const std::optional<String> & local_data_directory = {},
+        bool is_compared = false) const;
 
     /// Complete a drop already committed by the last replica. A cancellation
     /// can interrupt any batch. The next caller starts from the remaining nodes.
@@ -552,8 +557,8 @@ public:
         bool has_error = false;
         /// When somebody has written to the table or discarded something for the last time. Both by the clock of Keeper, in seconds.
         Int64 last_change = 0;
-        /// Then `findOrphans` refuses the table.
-        bool has_features = false;
+        /// Then `findOrphans` refuses the table, see `findFeatureWithoutSweep`.
+        std::optional<String> feature_without_sweep;
     };
     SweepTimes readSweepTimes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
@@ -741,6 +746,10 @@ public:
 
     using UIDs = UnorderedSetWithMemoryTracking<String>;
 
+    /// With a feature, places that `findOrphans` does not read can name an object. Returns a feature for which nobody has written down
+    /// which ones these are, and what looks there.
+    static std::optional<String> findFeatureWithoutSweep(const SharedMergeTree::Format & format);
+
     struct Orphans
     {
         /// No record names them, and none ever will. Only the session that has found them may delete their objects.
@@ -891,6 +900,8 @@ public:
         /// and throws while the outcome is unknown. A retry needs a new fence.
         /// Keep a uid, but never reuse a fence id as the next entry's id.
         std::optional<Int64> resolve(zkutil::ZooKeeper & live_session);
+        /// Otherwise `resolve` asks a Keeper that can have started with an older copy of its data since, see `SharedMergeTreePartAttempt`.
+        bool wasSentIn(const zkutil::ZooKeeper & live_session) const { return session.get() == &live_session; }
         /// After `resolve`, like the one of `Committed`. Not set if the entry is gone.
         std::optional<Int64> getSourceSequence() const { return source_sequence; }
         bool mayBeCommitted() const
@@ -1005,6 +1016,7 @@ public:
     public:
         using Commit::send;
         using Commit::resolve;
+        using Commit::wasSentIn;
         using Commit::mayBeCommitted;
         using Commit::fencePath;
         using Commit::blockNumber;
@@ -1206,7 +1218,8 @@ private:
         zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
         bool dropping, const String & replica, OpenResult * result);
     TableState readTable(zkutil::ZooKeeper & keeper, bool dropping = false) const;
-    /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join.
+    /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join, although that can append an
+    /// `empty` entry.
     void checkNotReplaced(Coordination::Requests & ops) const;
     void checkCreation(const Creation & creation) const;
     /// The beginning of the multi that takes the path, for `CREATE` and for a recovery.
@@ -1217,13 +1230,16 @@ private:
     {
         RemoveResult status;
         bool dropping = false;
+        /// See `DropResult::NotCompared`.
+        bool is_not_compared = false;
     };
 
     LeaveResult leave(
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author,
         DropAuthor drop_author = DropAuthor::FreshEpoch, std::optional<Observation> observation = {},
-        const std::optional<String> & local_data_directory = {}, const std::optional<String> & must_not_exist = {}) const;
+        const std::optional<String> & local_data_directory = {}, const std::optional<String> & must_not_exist = {},
+        bool is_compared = false) const;
 
     std::unique_ptr<Commit> allocateNewParts(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,

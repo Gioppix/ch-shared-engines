@@ -2153,6 +2153,9 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
                 {
                     throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure to ask Keeper about a commit");
                 });
+                if (!std::visit([&](auto & sent) { return sent->wasSentIn(*current->keeper); }, commit.commit))
+                    for (const auto & attempt : commit.attempts)
+                        attempt->setReplyLost();
                 if (const auto sequence = std::visit([&](auto & sent) { return sent->resolve(*current->keeper); }, commit.commit))
                 {
                     LOG_INFO(log, "The commit of {} had succeeded with the log entry {}, although its reply was lost", what, *sequence);
@@ -2161,7 +2164,7 @@ void SharedMergeTreePartsUpdater::resolveCommits(std::optional<UInt64> max_ms)
                 }
                 else
                 {
-                    LOG_INFO(log, "The commit of {} has failed, and this is final. Deleting the objects", what);
+                    LOG_INFO(log, "The commit of {} has failed, and this is final", what);
                     for (const auto & attempt : commit.attempts)
                     {
                         auto part = takeLocalPart(attempt->uid());

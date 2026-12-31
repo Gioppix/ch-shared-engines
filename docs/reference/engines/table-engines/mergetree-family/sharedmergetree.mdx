@@ -32,7 +32,7 @@ SETTINGS storage_policy = 's3';
 - The table needs a disk that is backed by object storage. All replicas have to use the same bucket and prefix. Never let servers with a copy of this ClickHouse Keeper write there, for example in a test environment. They would delete objects that these tables still need.
 - The server setting `shared_merge_tree_root_path` has to be the same on all servers that share tables, and must not change while there are any.
 - The database has to be `Atomic` or `Replicated`.
-- If the rows cannot be loaded again, create the table with `shared_merge_tree_recovery_period_seconds = 30`. Only such a table can be recovered if ClickHouse Keeper loses its data, and this cannot be turned on later. See [Recover tables after ClickHouse Keeper has lost its data](#recover-tables).
+- If the rows cannot be loaded again, create the table with `shared_merge_tree_recovery_period_seconds = 30`. Only such a table can be recovered if ClickHouse Keeper loses its data, and this cannot be turned on later. **For now, such a table has to be dropped before you update the servers,** see [Recover tables after ClickHouse Keeper has lost its data](#recover-tables).
 
 The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower.
 
@@ -135,7 +135,7 @@ ALTER TABLE events DROP COLUMN IF EXISTS message;
 
 ### With ON CLUSTER {#changes-with-on-cluster}
 
-One replica of each shard executes the statement, and never twice, even if its server stops before it can report that. If the replicas of a table are in several shards of the cluster, the statement is executed once for all of them. If the server stops while the statement waits for its mutation (`mutations_sync`, `alter_sync`), the statement ends without waiting any more, so look at `system.mutations` then. The replicas of a shard share the data, so with one shard you do not need `ON CLUSTER` for `TRUNCATE`, `DELETE`, `UPDATE` and an `ALTER` of the structure or of partitions. Settings and comments belong to each server, so an `ALTER` for these needs it.
+One replica of each shard executes the statement, and never twice, even if its server stops before it can report that. If the replicas of a table are in several shards of the cluster, the statement is executed once for all of them. If the server stops while the statement waits for its mutation (`mutations_sync`, `alter_sync`), the statement ends without waiting any more, so look at `system.mutations` then. After an error, the statement can have changed the table nevertheless, or it can still do that. Then the text of the error says that the table was changed, that this is not known, or how many servers have no error. The code is `ABORTED` if the server with the error knows about the change or about attempts of other replicas, and otherwise the one of the error itself. After `distributed_ddl_task_timeout`, the client gets `TIMEOUT_EXCEEDED`, but the servers go on. In all these cases, look at the table before you repeat the statement. The replicas of a shard share the data, so with one shard you do not need `ON CLUSTER` for `TRUNCATE`, `DELETE`, `UPDATE` and an `ALTER` of the structure or of partitions. Settings and comments belong to each server, so an `ALTER` for these needs it.
 
 These statements are refused with `ON CLUSTER` (`SUPPORT_IS_DISABLED`). Run them on one server of each shard instead:
 
@@ -333,8 +333,10 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 30;
 ```
 
 - **Create every table with it that you cannot load again. It cannot be turned on later.** For a table that exists already, create a new one and [copy the partitions](#copy-partitions-from-another-table).
+- **For now, such a table does not survive an update of ClickHouse.** The format of the recovery is not final, so another version can refuse the table. Drop it before the update, with the version that has made it, and make a [backup](#back-up-a-table) before that if you cannot load the rows again.
 - The object storage has to support conditional writes (`If-None-Match`). `CREATE` tests this and is refused otherwise.
-- Statements that remove or change data, such as `DROP PARTITION`, `ALTER` or `UPDATE`, return only after the object storage has got them. This takes a moment longer. Inserts do not wait.
+- Statements that remove or change data, such as `DROP PARTITION` or `ALTER TABLE ... UPDATE`, return only after the object storage has got them. This takes a moment longer.
+- **Inserts do not wait. After a complete loss of ClickHouse Keeper, confirmed inserts of about the last 30 seconds (the time in the setting) come back only when you attach the parts that are offered,** see step 9 below and [Unconfirmed inserts](#unconfirmed-inserts). While the object storage is slow or refuses writes, these are the inserts of a longer time. `recovery_delay` in `system.shared_merge_tree_epochs` shows how long.
 - `shared_merge_tree_orphaned_objects_lifetime` has to be at least one day for such a table. A loss that nobody notices in this time costs the inserts that Keeper has forgotten.
 - It does not protect from the loss of the bucket. For that, make a [backup](#back-up-a-table).
 
@@ -343,7 +345,7 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 30;
 | Before the loss | After the recovery |
 |---|---|
 | Rows that were inserted earlier than about the last period | They are in the table |
-| Inserts of about the last period, also if the client got no error | They are [detached parts](#unconfirmed-inserts), and you decide about each of them |
+| Inserts of about the last period, also if the client got no error | They are [detached parts](#unconfirmed-inserts), and come back only when you attach them |
 | Other statements that have returned without an error | They stay done |
 | A statement that was still running | It is done or not. A lost `ALTER` has to be repeated |
 | Mutations that were not done | They go on |
@@ -397,14 +399,24 @@ SELECT partition_id, name, reason, modification_time, bytes_on_disk FROM system.
 - `unconfirmed-closed`: the server had stopped or was cut off before the loss. Most of these inserts have failed, and their clients have repeated them.
 - `unconfirmed-duplicate`: the table had an insert with the same data already, so most likely it has the rows. They are only missing if the same data was inserted twice on purpose, and the table had forgotten the first insert by then: after `replicated_deduplication_window_seconds` (one hour), or after `replicated_deduplication_window` newer tokens (10,000 for the whole table, which can be minutes on a busy one).
 
-Do this before the clients write again. A detached part cannot be read, so attach the parts one by one, and then look for rows that are there twice. The setting is your confirmation that you do that:
+Do this before the clients write again. Before you attach the first part, run `SYSTEM STOP MERGES events` on every server, otherwise a merge can take in the attached part. Run `SYSTEM START MERGES events` at the end. A detached part cannot be read, so attach the parts one by one, and then look for rows that are there twice. The setting is your confirmation that you do that:
 
 ```sql
 ALTER TABLE events ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 1;
+```
+
+**Never drop a part only because `ATTACH PART` was refused. Its rows can be confirmed inserts that are nowhere else.** Without this setting, every one of these parts is refused. After any other error, remove the cause and attach the part again, or leave it detached, which costs only its storage. Drop a part only in one of these two cases:
+
+- The refusal says that the table "knows all of its deduplication tokens", or the reason is `unconfirmed-duplicate`, **and the same data cannot have been inserted twice on purpose.** The table knows an insert with the same data, and this part can be a second one that was confirmed too. If that is possible, attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and compare the rows with your source.
+- You have attached it, compared its rows as described below, and taken it out again.
+
+```sql
 ALTER TABLE events DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
 
-Run `SYSTEM STOP MERGES events` on every server before that, and `SYSTEM START MERGES events` at the end. Otherwise a merge can take in the attached part. The attached part has a new name, the one with the highest block number in `system.parts`. This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
+Drop the parts one by one. `DROP DETACHED PARTITION` also takes those that you have not looked at yet.
+
+The attached part has a new name, the one with the highest block number in `system.parts`. This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
 
 ```sql
 SELECT sum(here) AS rows_of_part, sumIf(here, elsewhere >= here) AS rows_twice FROM
@@ -435,7 +447,7 @@ DROP TABLE only_here;
 
 With `SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines, the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
 
-- **A part is refused with `INSERT_WAS_DEDUPLICATED` if the table knows that it has rows of it.** If the message says that it knows *all* deduplication tokens of the part, drop the part. If it knows only some of them, do not: an asynchronous insert has rows of several clients in one part, and only some of them have repeated theirs. Attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and replace it by its missing rows as described above.
+- **A part is refused with `INSERT_WAS_DEDUPLICATED` if the table knows that it has rows of it.** If the message says that it knows *all* deduplication tokens of the part, drop the part, unless the same data can have been inserted twice on purpose, see above. If it knows only some of them, do not drop it: an asynchronous insert has rows of several clients in one part, and only some of them have repeated theirs. Attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and replace it by its missing rows as described above.
 - An insert that is repeated after its part was attached is recognized, as long as the part was not detached again and the table keeps its token (`replicated_deduplication_window` and `replicated_deduplication_window_seconds`).
 - **This needs deduplication.** If the insert was made without it, or if the client puts the rows into other blocks when it repeats them, the table cannot tell. The same holds for a repeated `INSERT ... SELECT` without `ORDER BY ALL` or an `insert_deduplication_token`.
 - An insert whose objects are missing or damaged is not offered. The server log names it ("Leaving out the insert").
@@ -449,7 +461,7 @@ The script `utils/shared-merge-tree/restore_dropped_parts.py` can rebuild the pa
 - The entry of the statement is still in the log of the table. `restore_dropped_parts.py --path <path of the table> --list` shows the entries.
 - The deletion of none of its parts has begun. A replica marks parts in ClickHouse Keeper before it deletes their first object, and the script refuses marked parts, even if all their objects are still there. To stop the deletion later does not remove the mark.
 
-So be quick, and do all three steps of the previous section. The first one alone keeps the objects, but a replica can still mark the parts. The second and the third one prevent that.
+So be quick, and do all three steps of [Stop the deletion of objects](#stop-the-deletion-of-objects). The first one alone keeps the objects, but a replica can still mark the parts. The second and the third one prevent that.
 
 1. Stop the deletion, as described above.
 2. Run the script. Its header describes the arguments.

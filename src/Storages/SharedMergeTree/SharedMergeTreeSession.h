@@ -97,6 +97,8 @@ public:
         String reason;
         /// The table was recovered in another Keeper. Then it can still be joined and read here.
         bool is_replaced = false;
+        /// The object storage has entries of the log that Keeper does not have.
+        bool is_keeper_behind = false;
         bool ends_by_itself = false;
     };
 
@@ -124,15 +126,23 @@ public:
     {
         /// Throws if the disk of this server does not fit the table, or its definition.
         std::function<void(const SharedMergeTreeKeeper::OpenResult &, StructureCheck)> check_table;
+        /// Only the part of it about the disk.
+        std::function<void(const SharedMergeTreeKeeper &)> check_object_storage;
         /// For a table with the feature `Format::recovery`.
         std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
         /// Even a CREATE with recovery off must look for a previous table that can be recovered.
         std::function<SharedMergeTreeRecoveryObjects(const String & table_path)> get_recovery_index;
         /// In each new session, before anything is committed in it.
         std::function<std::optional<RecoveryProblem>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &, Int64 marker_czxid)> check_recovery;
-        /// After the last replica has left a table, and before its nodes are removed. Returns false if they have to stay.
-        std::function<bool(zkutil::ZooKeeper &, const SharedMergeTreeKeeper::OpenResult &, const std::function<void()> & check_cancelled)>
-            finish_recovery;
+        /// Before the last replica drops a table, also one without recovery. Returns a problem unless Keeper has not started with an older copy of
+        /// its data for certain.
+        std::function<std::optional<RecoveryProblem>(
+            const zkutil::ZooKeeperPtr &, const SharedMergeTreeKeeper &, const std::function<void()> & check_cancelled)> prove_keeper;
+        /// After `CREATE` has joined. Returns when the object storage has the entry of the join, and Keeper knows that.
+        std::function<void(const std::function<void()> & check_cancelled)> wait_for_recovery;
+        /// After the last replica has left a table, and before its nodes are removed. Returns why they have to stay, if that is so.
+        std::function<std::optional<String>(
+            const zkutil::ZooKeeperPtr &, const SharedMergeTreeKeeper::OpenResult &, const std::function<void()> & check_cancelled)> finish_recovery;
         /// Whether `check_recovery` has to look again.
         std::function<bool()> has_recovery_problem;
         /// Reads the parts in the new epoch. Returns the number of the last entry of the log that they contain.
@@ -309,7 +319,9 @@ private:
         String created;
     };
 
-    void createOrJoin(const Definition & definition, CreationProgress & progress, const std::function<void()> & check_cancelled);
+    /// `can_be_stopped`: there is a query that waits for the result, so `check_cancelled` can end it.
+    void createOrJoin(
+        const Definition & definition, CreationProgress & progress, const std::function<void()> & check_cancelled, bool can_be_stopped);
     /// Returns also if another replica was faster.
     void createTable(zkutil::ZooKeeper & keeper, const Definition & definition, CreationProgress & progress) const;
     /// After this the attempt cannot take effect any more, or it already has.
@@ -475,7 +487,8 @@ private:
     /// Set once the first attempt to join has ended.
     std::condition_variable first_attempt;
     bool attempted = false;
-    bool stopped = false;
+    /// Set under `mutex`. A request to the object storage looks at it without the lock.
+    std::atomic<bool> stopped = false;
 
     /// These are used by `create`, by the task, which starts later, and by `leave`, after the task has ended.
     ///

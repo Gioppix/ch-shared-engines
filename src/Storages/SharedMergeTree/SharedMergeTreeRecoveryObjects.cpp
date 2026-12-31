@@ -3,6 +3,7 @@
 #include <Core/Defines.h>
 #include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
+#include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
 #include <IO/WriteBufferFromFileBase.h>
 #include <IO/WriteHelpers.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
@@ -100,6 +101,35 @@ void SharedMergeTreeRecoveryObjects::writeContent(const String & name, const Str
     auto out = storage->writeObject(StoredObject(directory + name), WriteMode::Rewrite, /*attributes=*/ {}, DBMS_DEFAULT_BUFFER_SIZE, settings);
     writeString(content, *out);
     out->finalize();
+}
+
+VectorWithMemoryTracking<SharedMergeTreeRecoveryObjects::ListedObject> SharedMergeTreeRecoveryObjects::listWithTimes(
+    const String & name_prefix, const std::optional<String> & start_after) const
+{
+    /// Behind all caches, because a cache lists nothing.
+    auto object_storage = storage;
+    while (auto underlying = object_storage->getUnderlying())
+        object_storage = std::move(underlying);
+    /// Others can list only a whole directory, for example a local disk. Then the names are compared below.
+    const bool can_list_range = object_storage->supportsStartAfterListing();
+    std::optional<String> start_key;
+    if (start_after && can_list_range)
+        start_key = directory + *start_after;
+    const auto prefix = can_list_range ? directory + name_prefix : directory;
+
+    VectorWithMemoryTracking<ListedObject> objects;
+    for (auto it = object_storage->iterate(prefix, /*max_keys=*/ 0, /*with_tags=*/ false, start_key); it->isValid(); it->next())
+    {
+        const auto object = it->current();
+        if (!object->relative_path.starts_with(directory))
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "The listing of {} contains {}", directory, object->relative_path);
+        auto name = object->relative_path.substr(directory.size());
+        if (!name.starts_with(name_prefix) || (start_after && name <= *start_after))
+            continue;
+        const bool has_time = object->metadata && object->metadata->is_last_modified_known;
+        objects.emplace_back(std::move(name), has_time ? object->metadata->last_modified.epochTime() : 0);
+    }
+    return objects;
 }
 
 VectorWithMemoryTracking<String> SharedMergeTreeRecoveryObjects::list() const

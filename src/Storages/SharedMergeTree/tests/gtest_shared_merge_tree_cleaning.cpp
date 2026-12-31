@@ -1148,13 +1148,22 @@ TEST_F(SharedMergeTreeCleaningTest, FeatureStopsSweep)
 
     const auto format = zk->get("/t/format");
     zk->set("/t/format", format + "feature: recovery draft\n");
-    EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
-    EXPECT_TRUE(table.readSweepTimes(*zk, first.joined).has_features);
+    EXPECT_EQ(find_orphans().size(), 1);
+    EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).feature_without_sweep);
+
+    /// The parts of the recovered table use the objects of this one.
+    zk->create("/t/replaced", "format version: 1\ngeneration: 1\n", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(errorOf([&] { find_orphans(); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    zk->remove("/t/replaced");
+    EXPECT_EQ(find_orphans().size(), 1);
 
     /// A newer server can keep objects for reasons that this one does not know.
     zk->set("/t/format", format + "feature: future\n");
     EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
     EXPECT_NE(errorOf([&] { table.readSweepTimes(*zk, first.joined); }), 0);
+    Format future;
+    future.features = {String(Format::recovery), "future"};
+    EXPECT_EQ(SharedMergeTreeKeeper::findFeatureWithoutSweep(future), "future");
 }
 
 TEST_F(SharedMergeTreeCleaningTest, TimesOfSweep)
@@ -1232,6 +1241,7 @@ TEST_F(SharedMergeTreeCleaningTest, NothingNewWhileListIsLong)
 class SharedMergeTreeRecoverableCleaningTest : public SharedMergeTreeCleaningTest
 {
 protected:
+    /// The joins of both replicas are entries, too, so the first insert has the number 3.
     SharedMergeTreeRecoverableCleaningTest() : SharedMergeTreeCleaningTest(/*has_recovery=*/ true) { }
 
     void setRecovery(Int64 position) const
@@ -1247,12 +1257,12 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingAboveTheRecoveryPosition)
     const auto b = insert(2);
     merge({a, b}, "all_1_2_1");
     insert(3);
-    setPositions(4);
+    setPositions(6);
     EXPECT_TRUE(find().garbage.empty());
-    setRecovery(2);
+    setRecovery(4);
     EXPECT_TRUE(find().garbage.empty());
-    setRecovery(3);
-    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{3}));
+    setRecovery(5);
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{5}));
 }
 
 TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsDeletedAfterReplacement)
@@ -1264,11 +1274,11 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsDeletedAfterReplacement)
     const auto d = insert(4);
     merge({c, d}, "all_3_4_1");
     insert(5);
-    setPositions(7);
-    setRecovery(7);
+    setPositions(9);
+    setRecovery(9);
 
     const auto found = find();
-    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{3, 6}));
+    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{5, 8}));
     const auto begun = begin(found.garbage[0]);
     ASSERT_TRUE(begun);
     const auto list = getList();
@@ -1377,8 +1387,8 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, ReplacementBeforeAnnouncement)
     const auto b = insert(2);
     merge({a, b}, "all_1_2_1");
     insert(3);
-    setPositions(4);
-    setRecovery(4);
+    setPositions(6);
+    setRecovery(6);
 
     const auto found = find();
     ASSERT_EQ(found.garbage.size(), 1);

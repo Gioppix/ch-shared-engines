@@ -2209,18 +2209,22 @@ tables if the object storage is under load.
         {"27.1", 24 * 60 * 60, 24 * 60 * 60, "New setting"}) \
     DECLARE(Seconds, shared_merge_tree_orphaned_objects_lifetime, 3 * 24 * 60 * 60, R"(
 For `SharedMergeTree` only. A sweep leaves objects that belong to no part alone
-until they are that old, in seconds. What may be deleted does not depend on it.
-It only gives time to notice a mistake. A table that can be recovered from the
-object storage (`shared_merge_tree_recovery_period_seconds`) needs at least one
-day, because the last inserts before a loss of ClickHouse Keeper look like this
-too.
+until they are that old, in seconds. It gives time to notice a mistake. If
+ClickHouse Keeper was started with an older copy of its data, it is also the
+time in which the newer data can be put back without a loss of the last inserts.
+A table that can be recovered from the object storage
+(`shared_merge_tree_recovery_period_seconds`) needs at least one day, because
+the last inserts before a loss of ClickHouse Keeper look like this too. If the
+configuration of the server has less, one day counts for such a table.
 )", 0, \
         {"27.1", 3 * 24 * 60 * 60, 3 * 24 * 60 * 60, "New setting"}) \
     DECLARE(UInt64, shared_merge_tree_max_orphaned_parts_in_sweep, 1000, R"(
 For `SharedMergeTree` only. A sweep that finds the objects of more parts than
 that which belong to nobody deletes none of them and reports an error, because
 there should be only a few. There can be more after the deletion of objects was
-switched off for a long time. Raise the setting after you have looked at them.
+switched off for a long time, or if many inserts have lost their session in
+ClickHouse Keeper while they were committed. Raise the setting after you have
+looked at them.
 `0` means no limit.
 )", 0, \
         {"27.1", 1000, 1000, "New setting"}) \

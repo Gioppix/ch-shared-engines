@@ -17,12 +17,18 @@
 namespace DB
 {
 
+namespace ErrorCodes
+{
+    extern const int CORRUPTED_DATA;
+}
+
 namespace
 {
 
 /// A recovery waits for ten of them, so another server has enough time to take over.
 constexpr UInt64 period_ms = 30'000;
 constexpr size_t looks_to_skip_after_error = 2;
+constexpr UInt64 period_of_old_marks_ms = 5 * 60 * 1000;
 
 }
 
@@ -75,7 +81,8 @@ void SharedMergeTreeSignOfLife::Turn::look(zkutil::ZooKeeper & keeper, const std
 }
 
 SharedMergeTreeSignOfLife::SharedMergeTreeSignOfLife(
-    const ContextPtr & context_, String zookeeper_name_, String root_, const String & place, ObjectStoragePtr storage_, String prefix_)
+    const ContextPtr & context_, String zookeeper_name_, String root_, const String & place, std::shared_ptr<SharedMergeTreeMarks> marks_,
+    ObjectStoragePtr storage_, String prefix_)
     : context(context_->getGlobalContext())
     , zookeeper_name(std::move(zookeeper_name_))
     , root(std::move(root_))
@@ -83,9 +90,17 @@ SharedMergeTreeSignOfLife::SharedMergeTreeSignOfLife(
     , prefix(std::move(prefix_))
     , log(getLogger("SharedMergeTreeSignOfLife"))
     , turn(root, sipHash128String(place))
+    , marks(std::move(marks_))
 {
     task = context->getSchedulePool()->createTask(StorageID::createEmpty(), "SharedMergeTreeSignOfLife", [this] { run(); });
     task->activateAndSchedule();
+}
+
+void SharedMergeTreeSignOfLife::begin()
+{
+    /// A recovery of these tables must not wait a period for the first sign.
+    if (!has_recovery.exchange(true))
+        task->schedule();
 }
 
 void SharedMergeTreeSignOfLife::stop()
@@ -99,13 +114,25 @@ void SharedMergeTreeSignOfLife::run()
     try
     {
         const auto keeper = context->getDefaultOrAuxiliaryZooKeeper(zookeeper_name);
-        turn.look(*keeper, [&]
+        const auto write = [&]
         {
             const auto root_id = SharedMergeTree::parseRecord<SharedMergeTree::RootID>(keeper->get(root + "/id")).root_id;
             const SharedMergeTreeRecoveryObjects objects(
                 storage, fmt::format("{}recovery_cross/{}/", prefix, root_id), context->getReadSettings(), context->getWriteSettings());
             objects.touch("alive");
-        });
+            if (const auto evidence = marks->write(keeper, objects))
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "{}", *evidence);
+            if (since_old_marks_are_removed && since_old_marks_are_removed->elapsedMilliseconds() < period_of_old_marks_ms)
+                return;
+            if (marks->compare(keeper, objects).age == SharedMergeTreeMarks::Age::Current)
+            {
+                marks->removeOld(objects);
+                since_old_marks_are_removed.emplace();
+            }
+        };
+        /// Without recovery, the object storage need not support conditional writes. If there are marks, it does.
+        if (has_recovery || marks->areAnnounced(*keeper))
+            turn.look(*keeper, write);
     }
     catch (...)
     {

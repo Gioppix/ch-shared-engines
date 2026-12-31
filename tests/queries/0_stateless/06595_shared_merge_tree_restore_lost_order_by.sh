@@ -43,12 +43,13 @@ function check()
     sql "SYSTEM SYNC REPLICA ${name}2"
     show_keys "$name"
     sql "INSERT INTO ${name}1 SELECT $rows FROM numbers(10)"
-    # The `ALTER` has returned when the object storage had the log up to it. Without that object, it is lost like one that has not returned yet.
+    # The `ALTER` has returned when the object storage had the log up to it. Without the newest object, it is lost like one that has not returned
+    # yet. The join of the second replica is in an older one.
     incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$name' AND name LIKE 'table-%'")
     directory=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/recovery/', name)
         FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$incarnation' FORMAT TSV" | sed -E 's|([^:])/+|\1/|g')
-    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" \
-        "$directory/delta-0000000001-00000000000000000000"
+    delta=$(sql "SELECT max(_file) FROM s3('$directory/delta-*', 'clickhouse', 'clickhouse', 'One')")
+    curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$directory/$delta"
 
     $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/$name' 1000"
     attach_again "$name"

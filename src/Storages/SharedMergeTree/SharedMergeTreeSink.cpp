@@ -647,7 +647,11 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
             /// was closed since, Keeper can often tell all the same. But it has to be a session in which the replica has joined: if
             /// Keeper was restored from an older snapshot, the entry can be missing there, and this proves nothing.
             if (insert && insert->mayBeCommitted())
+            {
+                if (!insert->wasSentIn(*joined->keeper))
+                    attempt.setReplyLost();
                 sequence = resolve(*insert, *joined->keeper);
+            }
             if (sequence)
                 return;
 
