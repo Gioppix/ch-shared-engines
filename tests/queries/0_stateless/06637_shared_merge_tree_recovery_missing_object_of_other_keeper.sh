@@ -34,7 +34,7 @@ function query()
 {
     local output
     sql "SYSTEM DROP MARK CACHE; SYSTEM DROP PRIMARY INDEX CACHE"
-    output=$(sql "SELECT sum(v) FROM t SETTINGS enable_filesystem_cache = 0, use_query_condition_cache = 0")
+    output=$(sql "SELECT uniqExact(s) FROM t SETTINGS enable_filesystem_cache = 0, use_query_condition_cache = 0")
     grep -oE "Data is lost|It is not known whether data is lost|The table was recovered in another Keeper|^[0-9]+$" <<< "$output" | head -n 1
     grep -oE "\([A-Z_]{4,}\)" <<< "$output" | tail -n 1
 }
@@ -49,12 +49,11 @@ function write_object()
     sql "INSERT INTO FUNCTION s3('$1', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT $2"
 }
 
-# The part is one object, and nothing of it is in the log.
-sql "CREATE TABLE t (k UInt64, v UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
+# The part is one object, and it is too large to be read as a whole when it is opened.
+sql "CREATE TABLE t (k UInt64, s String) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
     SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 10000, min_bytes_for_full_part_storage = '1T',
-        min_rows_for_full_part_storage = 0, shared_merge_tree_max_bytes_of_small_files_in_log = 0,
-        shared_merge_tree_disable_merges_and_mutations_assignment = 1"
-sql "INSERT INTO t SELECT number, number FROM numbers(1000)"
+        min_rows_for_full_part_storage = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+sql "INSERT INTO t SELECT number, randomPrintableASCII(100) FROM numbers(10000)"
 incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%'")
 bucket=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/')
     FROM system.zookeeper WHERE path = '$root/tables' AND name = '$incarnation'")
@@ -90,5 +89,5 @@ query
 
 echo "-- the object is there again"
 write_object "$object" "base64Decode('$content')"
-wait_for "SELECT count() = 1000 FROM t"
+wait_for "SELECT uniqExact(s) = 10000 FROM t"
 query

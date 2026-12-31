@@ -1,4 +1,4 @@
-499500
+10000
 -- nobody has recovered the table
 Data is lost
 (CORRUPTED_DATA)
@@ -14,4 +14,4 @@ The table was recovered in another Keeper
 The table was recovered in another Keeper
 (TABLE_IS_READ_ONLY)
 -- the object is there again
-499500
+10000
