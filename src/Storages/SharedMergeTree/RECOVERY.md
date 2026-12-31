@@ -2,7 +2,7 @@
 
 This document extends `ARCHITECTURE.md` in the same directory. "Section" followed by a number means a section there. The layout constraints C1 to C13 in section 19 are what this design needs from the first format version.
 
-**Status on 2026-12-30:** built for tables that are created with it, R1 to R6b in "Order of the work". It is off by default, and its format is still a draft. This document also describes what does not exist:
+**Status on 2026-12-31:** built for tables that are created with it, R1 to R6b and R9 in "Order of the work". New tables have it by default, and its format is frozen. This document also describes what does not exist:
 
 - turning recovery on or off for a table that exists, and a move of parts between two tables if one of them has recovery. Both are refused and not planned, see "Interaction with garbage collection"
 - lightweight updates, which the first table below names. They are refused
@@ -44,7 +44,7 @@ Objects under `<disk prefix>/recovery/<incarnation>/`. None is ever rewritten, e
 | Object | Content | Written |
 |---|---|---|
 | `table` | `T`, `<root>`, `root id`, shards, creation time. This is the marker of section 4 | at `CREATE`, or by a recovery |
-| `delta-<generation>-<from>` | the log entries after `from`, as they are in Keeper, up to the head at that time, or fewer if they have more than 8 MB. **Written once** | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 0 by default, which means no recovery, and 30 is recommended), and by each statement of the third row above before it returns. The code waits after every commit, except where it says that this is an insert, a merge or a mutation of a part |
+| `delta-<generation>-<from>` | the log entries after `from`, as they are in Keeper, up to the head at that time, or fewer if they have more than 8 MB. **Written once** | every period if there are new entries (`shared_merge_tree_recovery_period_seconds`, 30 by default, and 0 means no recovery), and by each statement of the third row above before it returns. The code waits after every commit, except where it says that this is an insert, a merge or a mutation of a part |
 | `base-<generation>-<position>-<id>` | a later state, always at the last position of a delta: the `id` of the entry there, schema, names of live parts, detached parts, unfinished mutations, `next` and `altered` of `T/mutations`, tokens, epochs with their marks | after as many entries as a tenth of the live parts, but at least 1,000, or after 1,000 deltas. By the replica that has written the last delta |
 | `segment-<generation>-<position>-<id>-<number>` | records of up to 1,000 parts. The name begins with the one of its base | before its base. Never used by another one |
 | `predecessors` | all incarnations before this one. **Permanent** | by a recovery, before it copies anything |

@@ -1458,7 +1458,7 @@ Each item is one or a few pull requests, leaves `master` working, and brings its
 
 ## 19. Constraints from recovery
 
-A table must be recoverable after a complete loss of Keeper. That design is a separate document, `RECOVERY.md` in this directory, with its own review and its own invariants (I21 to I28 are reserved for it). What of it exists is said at its beginning. It is off by default until its format is frozen, and **every change that deletes blobs has to follow its rules for a table with recovery**.
+A table must be recoverable after a complete loss of Keeper. That design is a separate document, `RECOVERY.md` in this directory, with its own review and its own invariants (I21 to I28 are reserved for it). What of it exists is said at its beginning. New tables have it by default, and **every change that deletes blobs has to follow its rules for a table with recovery**.
 
 Recovery needs some things in the layout from the first format version on, because they cannot be added to existing tables later:
 
