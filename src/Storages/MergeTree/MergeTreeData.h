@@ -1650,6 +1650,9 @@ public:
     /// Whether the parts store the times of the last TTL merges, see the setting `persist_ttl_merge_times`.
     virtual bool persistsTTLMergeTimes(const MergeTreeSettings & settings) const;
 
+    /// Whether each replica makes the merges and mutations itself and compares the checksums of the new part with those of the others.
+    virtual bool replicasCompareMergedParts() const { return supportsReplication(); }
+
     /// Whether the bounds at which rows, or values of columns, of the part expire were calculated with the TTLs in `metadata`. Otherwise nothing
     /// may be deleted by them, and whoever applies a TTL calculates them again.
     virtual bool hasBoundsOfCurrentTTL(

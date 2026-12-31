@@ -259,9 +259,9 @@ struct MergeTreeWriterSettings
 /// a replica, like its memory limit: otherwise replicas with different memory limits produce different parts, and
 /// one of them rejects its own result with `CHECKSUM_DOESNT_MATCH` and fetches the part. Inserted parts are not
 /// compared - other replicas fetch them.
-inline WriteSettings getWriteSettingsForMergeOrMutation(WriteSettings settings, bool is_replicated)
+inline WriteSettings getWriteSettingsForMergeOrMutation(WriteSettings settings, bool replicas_compare_parts)
 {
-    if (is_replicated)
+    if (replicas_compare_parts)
         settings.allow_adaptive_write_buffer_by_memory_ratio = false;
     return settings;
 }

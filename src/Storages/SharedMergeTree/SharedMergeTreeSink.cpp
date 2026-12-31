@@ -99,6 +99,8 @@ namespace
 /// An insert is successful as soon as its entry is in the log. It waits a moment, so that statements that do not wait for the
 /// log, such as reads from `system.parts`, see its part.
 constexpr UInt64 max_wait_for_own_entry_ms = 1000;
+/// The same before the next part, if the size of the table is limited. Without the wait, a large insert could exceed the limit by many parts.
+constexpr UInt64 max_wait_before_size_check_ms = 10000;
 
 /// For work that comes after the commit and that the insert does not depend on. With an exception, the client would insert the
 /// rows again.
@@ -297,6 +299,14 @@ void SharedMergeTreeSink::finishDelayedParts()
     std::optional<Int64> last_entry;
     for (auto & new_part : new_parts)
     {
+        if (storage.hasTableSizeLimits())
+        {
+            /// The parts that this insert has added before count too.
+            if (last_entry)
+                storage.updater->tryWaitForEntry(*last_entry, max_wait_before_size_check_ms);
+            storage.checkTableSizeLimits(context);
+        }
+
         bool is_committed = false;
         Stopwatch watch;
         {
