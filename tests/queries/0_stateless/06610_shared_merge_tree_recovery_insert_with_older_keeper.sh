@@ -87,8 +87,9 @@ for t in given_up refused; do
         sql "SYSTEM WAIT FAILPOINT smt_insert_pause_before_resolve PAUSE"
     fi
     # What another server would write that has read the entry.
-    content=$(sql "SELECT base64Encode(concat('format version: 1\nfrom id: $id\nto: $((last + 1))\nentry: $((last + 1))\t', toString(length(value)), '\n\n', value))
-        FROM system.zookeeper WHERE path = '$path/$t/log' AND name = '$(printf 'log-%010d' $((last + 1)))'")
+    content=$(sql "SELECT base64Encode(concat(content, 'checksum: ', lower(hex(reverse(sipHash128(content)))), '\n'))
+        FROM (SELECT concat('format version: 1\nfrom id: $id\nto: $((last + 1))\nentry: $((last + 1))\t', toString(length(value)), '\n\n', value) AS content
+            FROM system.zookeeper WHERE path = '$path/$t/log' AND name = '$(printf 'log-%010d' $((last + 1)))')")
 
     sql "SYSTEM ENABLE FAILPOINT smt_session_pause"
     sql "SYSTEM RECONNECT ZOOKEEPER"
