@@ -320,6 +320,9 @@ private:
     /// For an `ALTER` that replaces the definition in the `Replicated` database by the one of this shard, which has the structure `metadata`.
     /// Throws if they differ, because the shard has missed another `ALTER`: nobody would get that one from the definition any more.
     void checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
+    /// The database refuses a definition by which the table depends on itself, for example through a dictionary. It must not get such an `ALTER`
+    /// after the commit, because then the definition on disk could never be written.
+    void checkDependencies(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
     void takeSettingsAndComments(const ASTPtr & create_query, const ContextPtr & query_context);
     /// Calls `step` with the session, again after each error that can go away, like a lost connection. Throws after `timeout_ms`, or if
     /// `check_stopped` throws. `step` gets a function that throws in these cases.
