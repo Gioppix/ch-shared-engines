@@ -85,6 +85,9 @@ namespace DB
     REGULAR(ddl_worker_short_wait_for_durability) \
     REGULAR(ddl_worker_does_not_ask_the_table) \
     ONCE(ddl_worker_forgets_on_cluster_query) \
+    PAUSEABLE(ddl_worker_pause_before_attempt) \
+    ONCE(ddl_worker_loses_reply_of_enqueue) \
+    ONCE(ddl_on_cluster_status_loses_session) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_open) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_close) \
     PAUSEABLE_ONCE(smt_get_status_pause_before_keeper_read) \

@@ -60,8 +60,19 @@ void SharedMergeTreeOnClusterStatement::setNotCommitted(const String & id)
         state.sent_id.clear();
 }
 
-void SharedMergeTreeOnClusterStatement::run(const ContextPtr & query_context, const std::function<void()> & execute)
+String SharedMergeTreeOnClusterStatement::describeError(bool has_changed, const String & error)
 {
+    return fmt::format("{}: {}",
+        has_changed
+            ? "The statement has changed the table before this error, completely or in part, so it is not executed again. Look at the table before you repeat it"
+            : "It is not known whether the statement has changed the table before this error, so it is not executed again. Look at the table first",
+        error);
+}
+
+void SharedMergeTreeOnClusterStatement::run(
+    const ContextPtr & query_context, const std::function<void()> & execute, bool & error_names_outcome)
+{
+    error_names_outcome = false;
     const bool is_on_cluster = query_context->isDDLOrOnClusterInternal() && !query_context->getZooKeeperMetadataTransaction();
     if (!is_on_cluster)
     {
@@ -85,11 +96,9 @@ void SharedMergeTreeOnClusterStatement::run(const ContextPtr & query_context, co
             throw;
         /// Without memory for the message, the error would be one that is repeated.
         LockMemoryExceptionInThread lock_memory_tracker(VariableContext::Global);
-        throw Exception(ErrorCodes::ABORTED, "{}: {}",
-            state.has_committed
-                ? "The statement has changed the table before this error, completely or in part, so it is not executed again. Look at the table before you repeat it"
-                : "It is not known whether the statement has changed the table before this error, so it is not executed again. Look at the table first",
-            getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        error_names_outcome = true;
+        throw Exception(ErrorCodes::ABORTED, "{}",
+            describeError(state.has_committed, getCurrentExceptionMessage(/*with_stacktrace=*/ false)));
     }
 }
 

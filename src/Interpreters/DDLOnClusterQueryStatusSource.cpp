@@ -8,6 +8,8 @@
 #include <Interpreters/DDLOnClusterQueryStatusSource.h>
 #include <Interpreters/Context.h>
 #include <Common/DNSResolver.h>
+#include <Common/FailPoint.h>
+#include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
 #include <Common/isLocalAddress.h>
 
@@ -20,11 +22,21 @@ extern const SettingsDistributedDDLOutputMode distributed_ddl_output_mode;
 
 namespace ErrorCodes
 {
+extern const int ABORTED;
 extern const int TIMEOUT_EXCEEDED;
 }
 
+namespace FailPoints
+{
+extern const char ddl_on_cluster_status_loses_session[];
+}
+
 DDLOnClusterQueryStatusSource::DDLOnClusterQueryStatusSource(
-    const String & zk_node_path, const String & zk_replicas_path, ContextPtr context_, const Strings & hosts_to_wait)
+    const String & zk_node_path,
+    const String & zk_replicas_path,
+    ContextPtr context_,
+    const Strings & hosts_to_wait,
+    bool is_executed_for_other_hosts_)
     : DistributedQueryStatusSource(
           "default",
           zk_node_path,
@@ -34,7 +46,42 @@ DDLOnClusterQueryStatusSource::DDLOnClusterQueryStatusSource(
           hosts_to_wait,
           "DDLOnClusterQueryStatusSource")
     , output_mode(context_->getSettingsRef()[Setting::distributed_ddl_output_mode])
+    , is_executed_for_other_hosts(is_executed_for_other_hosts_)
 {
+}
+
+Chunk DDLOnClusterQueryStatusSource::generate()
+{
+    Chunk chunk;
+    try
+    {
+        fiu_do_on(FailPoints::ddl_on_cluster_status_loses_session, { throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED); });
+        chunk = DistributedQueryStatusSource::generate();
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("The query is in the queue as {}, and the servers of the cluster execute it nevertheless", node_path);
+        throw;
+    }
+    if (!chunk && has_error_of_host)
+        addStatusOfOtherHosts();
+    return chunk;
+}
+
+void DDLOnClusterQueryStatusSource::addStatusOfOtherHosts()
+{
+    if (!is_executed_for_other_hosts)
+        return;
+    if (!other_error_with_outcome.empty())
+        first_exception->addMessage(other_error_with_outcome);
+
+    const size_t num_hosts_not_finished = waiting_hosts.size() - num_hosts_finished;
+    if (!num_hosts_succeeded && !num_hosts_not_finished)
+        return;
+    first_exception->addMessage(
+        "Of the {} servers of the cluster, {} have no error: each has executed the query or has only waited until another one had ended it. "
+        "{} have not finished it yet. So look at the table before you repeat the query",
+        waiting_hosts.size(), num_hosts_succeeded, num_hosts_not_finished);
 }
 
 ExecutionStatus DDLOnClusterQueryStatusSource::checkStatus(const String & host_id)
@@ -119,15 +166,24 @@ void DDLOnClusterQueryStatusSource::handleNonZeroStatusCode(const ExecutionStatu
 {
     chassert(status.code != 0);
 
-    if (!first_exception && context->getSettingsRef()[Setting::distributed_ddl_output_mode] != DistributedDDLOutputMode::NEVER_THROW)
+    if (context->getSettingsRef()[Setting::distributed_ddl_output_mode] == DistributedDDLOutputMode::NEVER_THROW)
+        return;
+
+    auto [host, port] = parseHostAndPort(host_id);
+    if (!first_exception)
     {
-        auto [host, port] = parseHostAndPort(host_id);
         first_exception
             = std::make_unique<Exception>(Exception(status.code, "There was an error on [{}:{}]: {}", host, port, status.message));
+        has_error_of_host = true;
     }
+    else if (status.code == ErrorCodes::ABORTED && other_error_with_outcome.empty())
+        other_error_with_outcome = fmt::format("There was also an error on [{}:{}]: {}", host, port, status.message);
 }
 void DDLOnClusterQueryStatusSource::fillHostStatus(const String & host_id, const ExecutionStatus & status, MutableColumns & columns)
 {
+    if (status.code == 0)
+        ++num_hosts_succeeded;
+
     size_t num = 0;
     auto [host, port] = parseHostAndPort(host_id);
     columns[num++]->insert(host);
