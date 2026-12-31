@@ -234,6 +234,7 @@ SELECT database, table, count() AS parts, sum(rows) AS rows FROM system.parts WH
 ```
 
 `rows` can be smaller if a merge or a mutation has removed rows since. `count()` can be smaller too, because it leaves out rows of a lightweight `DELETE`. **This shows only that the list of the parts is complete, not that the objects are there:** `CHECK TABLE db.table` reads all of them, which takes as long as reading the whole table. Mutations that were running go on by themselves.
+
 11. **Decide about the last inserts, before the clients write again.** **Inserts of about the last 30 seconds before the loss are not in the table, also if they were confirmed. They come back only if you attach their parts in this step.** Nobody knows whether their clients got an answer, so they are offered as detached parts. If an `ALTER` was lost (step 8), repeat it first, **exactly as it was**. Parts that were written after a lost `ALTER` are attached without their indexes, projections and statistics. If the table has projections, run `MATERIALIZE PROJECTION` afterwards, otherwise these parts are never merged with others. A part whose rows are not in the order of the present sorting key is refused and stays detached.
 
 ```sql
@@ -246,6 +247,8 @@ FROM system.detached_parts WHERE reason LIKE 'unconfirmed%' ORDER BY modificatio
 | `unconfirmed` | the server of the insert was still working when Keeper was lost. Most of these inserts were confirmed | attach the part, then look whether its rows are there twice |
 | `unconfirmed-closed` | the server of the insert had stopped or was cut off before the loss. Most of these inserts have failed, and their clients have repeated them | the same, but expect that many rows are there twice |
 | `unconfirmed-duplicate` | the table had an insert with the same data already | most likely the rows are there, so drop the part. They are only missing if the same data was inserted twice on purpose, and the table had forgotten the first insert by then: after one hour, or after 10,000 newer tokens, which can be minutes on a busy table. If that is possible, attach it with `deduplicate_insert = 'disable'` in addition to the setting below, and look for double rows |
+
+**Before you attach the first part, run `SYSTEM STOP MERGES db.table` on every server.** Otherwise a merge can take in the attached part, and you cannot take it out again.
 
 ```sql
 ALTER TABLE db.table ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 1;
@@ -261,7 +264,7 @@ ALTER TABLE db.table DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 
   Drop them one by one. `DROP DETACHED PARTITION` also takes the parts that you have not looked at yet.
 
-- **The setting is your confirmation that you look for double rows yourself.** The table forgets after a time which inserts were repeated. A detached part cannot be read, so attach first and look then. Before you attach the first part, run `SYSTEM STOP MERGES db.table` on every server, otherwise a merge can take in the attached part, and you cannot take it out again. The attached part gets a new name, look for the newest one in `system.parts` (the highest block number, the second number in the name). This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
+- **The setting is your confirmation that you look for double rows yourself.** The table forgets after a time which inserts were repeated. A detached part cannot be read, so attach first and look then. The attached part gets a new name, look for the newest one in `system.parts` (the highest block number, the second number in the name). This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
 
 ```sql
 SELECT sum(here) AS rows_of_part, sumIf(here, elsewhere >= here) AS rows_twice FROM
