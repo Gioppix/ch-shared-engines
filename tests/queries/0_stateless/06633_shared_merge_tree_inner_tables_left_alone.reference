@@ -1,0 +1,14 @@
+-- tables with inner tables that are needed: one in use, one that is detached, and a view
+9
+0
+-- the second inner table is refused, so the first one is left
+(REPLICA_ALREADY_EXISTS)
+.inner_id.samples
+-- it stands in the way of the repeated statement, until it is dropped
+(REPLICA_ALREADY_EXISTS)
+0
+-- all rows are there
+in_use	100	100
+detached	100	100
+new	100	100
+view	10	10
