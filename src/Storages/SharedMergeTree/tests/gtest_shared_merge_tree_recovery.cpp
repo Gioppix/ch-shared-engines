@@ -1642,9 +1642,9 @@ TEST_F(SharedMergeTreeRecoveryBase, LateObjects)
     writeDelta(2, 4);
     expectEverything(7);
     removeReplaced();
-    EXPECT_EQ(list("base-"), Names{base->toString()});
-    EXPECT_EQ(list("segment-"), Names{getSegmentName(*base, 0)});
-    EXPECT_TRUE(list("delta-").empty());
+    EXPECT_EQ(list("base-"), (Names{older->toString(), base->toString()}));
+    EXPECT_EQ(list("segment-"), (Names{getSegmentName(*older, 0), getSegmentName(*base, 0)}));
+    EXPECT_EQ(list("delta-"), Names{getDeltaName(1, 5)});
 
     /// Two bases at one position: neither is deleted, because the one that comes later can be the one that counts.
     writeState(false, 7, '0');
@@ -1903,6 +1903,73 @@ TEST_F(SharedMergeTreeRecoveryChain, End)
     EXPECT_THROW(readRecoveryChainEnd(makeObjects(), 1, 6), Exception);
     remove(getDeltaName(1, 6));
     EXPECT_THROW(readRecoveryChainEnd(makeObjects(), 1, 6), Exception);
+}
+
+/// The object that ends at the position of Keeper is damaged. Its name still proves that the chain goes that far, so a healthy table can go on.
+TEST_F(SharedMergeTreeRecoveryChain, DamagedEnd)
+{
+    start(writeState(true, 0, 'd'));
+    writeDelta(0, 2);
+    writeDelta(2, 5);
+    const auto delta = getDeltaName(1, 2);
+    damage(delta);
+    auto read_end = [&](Int64 position)
+    {
+        auto end = readRecoveryChainEnd(makeObjects(), 1, position);
+        EXPECT_TRUE(end);
+        return std::move(*end);
+    };
+    auto expect_damaged_end = [&](const String & name, const String & id, size_t entries)
+    {
+        const auto end = read_end(5);
+        ASSERT_TRUE(end.damaged);
+        EXPECT_EQ(end.damaged->name, name);
+        EXPECT_TRUE(end.damaged->error.contains(name));
+        EXPECT_EQ(end.id, id);
+        EXPECT_EQ(end.entries.size(), entries);
+    };
+
+    expect_damaged_end(delta, "", 0);
+    EXPECT_TRUE(isNeededAndDamaged(makeObjects(), 1, delta));
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, getDeltaName(1, 0)));
+
+    /// The next delta says with which entry it ends. The caller compares that with Keeper.
+    writeDelta(5, 7);
+    expect_damaged_end(delta, log.entries[5].id, 2);
+    EXPECT_FALSE(read_end(7).damaged);
+    remove(getDeltaName(1, 5));
+    const auto other = String(32, '7') + "-f0";
+    writeDelta(5, 7, other);
+    expect_damaged_end(delta, other, 2);
+    remove(getDeltaName(1, 5));
+
+    /// If Keeper only knows that the chain goes to its beginning, it can have lost what is in it.
+    try
+    {
+        readRecoveryChainEnd(makeObjects(), 1, 2);
+        ADD_FAILURE() << "Accepted a damaged delta that Keeper does not know";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::CORRUPTED_DATA);
+        EXPECT_TRUE(e.message().contains("only up to the entry 2")) << e.message();
+    }
+
+    /// The same with a state.
+    const auto base = writeState(false, 5, 'b');
+    EXPECT_FALSE(read_end(5).damaged);
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, delta));
+    damage(base);
+    expect_damaged_end(base, "", 0);
+    EXPECT_TRUE(isNeededAndDamaged(makeObjects(), 1, base));
+    /// There is nothing up to this position, whatever is in the state.
+    EXPECT_THROW(read_end(6), Exception);
+    remove(base);
+
+    /// It can also be another bucket if an object is missing.
+    remove(delta);
+    EXPECT_THROW(read_end(5), Exception);
+    EXPECT_TRUE(isNeededAndDamaged(makeObjects(), 1, delta));
 }
 
 TEST_F(SharedMergeTreeRecoveryChain, NewestBase)

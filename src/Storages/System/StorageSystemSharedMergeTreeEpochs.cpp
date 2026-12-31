@@ -78,6 +78,7 @@ ColumnsDescription StorageSystemSharedMergeTreeEpochs::getColumnsDescription()
         {"recovery_delay", nullable(make_intrusive<DataTypeUInt64>()),
             "For how many seconds the object storage already lacks an entry of the log of the table. If ClickHouse Keeper loses its data, everything since then "
             "is lost or uncertain. A bit more than `shared_merge_tree_recovery_period_seconds` is normal, and 0 means that nothing is missing. "
+            "Or for how many seconds this server knows that an object of the recovery is damaged. Then the log of the server names it. "
             "The same for all replicas. NULL if the table cannot be recovered."},
         {"exception", make_intrusive<DataTypeString>(),
             "What is wrong with the records of the replica, or why ClickHouse Keeper could not be asked. "

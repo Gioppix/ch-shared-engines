@@ -45,6 +45,12 @@ std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObje
 FoldedState readRecoveryState(
     const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, const std::function<void()> & check_cancelled);
 
+struct DamagedRecoveryObject
+{
+    String name;
+    String error;
+};
+
 /// What Keeper has to show to prove that it has not lost anything that the object storage contains.
 struct RecoveryChainEnd
 {
@@ -57,10 +63,17 @@ struct RecoveryChainEnd
     VectorWithMemoryTracking<Delta::Entry> entries;
     /// Whether the table was dropped or recovered.
     bool has_end = false;
+    /// The object that ends at `position`, if it is damaged. Its name is enough to know that it ends there. Then `id` is the one that the
+    /// next delta names, or empty if there is no next one.
+    std::optional<DamagedRecoveryObject> damaged;
 };
 
 /// The same as `readRecoveryChain`, but it reads only what is needed from `position` on. If nothing is wrong, this is one object.
+/// Throws if a delta is damaged that begins at `position` or later: it can have entries that Keeper has lost.
 std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 position);
+
+/// Whether the chain needs this state, segment or delta, and cannot read it. Not if a newer base has replaced it.
+bool isNeededAndDamaged(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, const String & name);
 
 /// Writes the state at the end of the chain as a new base, so that nobody needs the objects before it any more. `recovery` is `T/recovery`,
 /// and has to be read after the chain. The base has all records in segments of its own. If it used one of an older base, somebody else could

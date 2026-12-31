@@ -1,0 +1,18 @@
+-- the newest delta is damaged, and the session is new
+0	11
+-- the table was attached again
+0	12
+unknown
+-- another replica, and a copy
+12
+12	66
+-- it is repaired
+recoverable	12
+-- a delta that Keeper does not know yet is damaged
+(TABLE_IS_READ_ONLY)
+0	14
+recoverable	14
+-- the table is dropped although the newest delta is damaged
+0
+1
+12
