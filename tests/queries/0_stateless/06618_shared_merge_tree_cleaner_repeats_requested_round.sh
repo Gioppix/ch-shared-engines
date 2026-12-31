@@ -10,8 +10,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# In a new session with Keeper, a round of cleaning that somebody has asked for waits for the next mark. It is repeated soon, and not only
-# after the period, also if an entry of the log arrives before the round ends.
+# A round of cleaning that somebody has asked for can be impossible at that moment. It is tried again soon, and not only after the period.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
 root=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.server_settings WHERE name = 'shared_merge_tree_root_path'")
@@ -20,7 +19,8 @@ function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
-trap 'sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_requested_round"' EXIT
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_requested_round; SYSTEM DISABLE FAILPOINT smt_session_pause_before_joined;
+    SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"' EXIT
 
 function wait_for()
 {
@@ -45,6 +45,7 @@ garbage="system.shared_merge_tree_garbage WHERE database = currentDatabase() AND
 wait_for "SELECT countIf(state = 'ready') = 2 FROM $garbage"
 wait_for "SELECT count() > 0 FROM system.zookeeper WHERE path = '$root/marks'"
 
+echo "-- a new session waits for the next mark, and an entry of the log arrives before the round ends"
 sql "SYSTEM RECONNECT ZOOKEEPER"
 wait_for "SELECT count() FROM system.zookeeper WHERE name = 'active' AND path IN (
         SELECT concat('$path/epochs/', name) FROM system.zookeeper WHERE path = '$path/epochs')
@@ -57,5 +58,39 @@ sql "INSERT INTO t VALUES (4)"
 sql "SYSTEM SYNC REPLICA t"
 sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_requested_round"
 
+wait_for "SELECT count() = 0 FROM $garbage"
+sql "SELECT count(), sum(k) FROM t"
+
+echo "-- the table has no session"
+sql "SYSTEM STOP CLEANUP t"
+sql "INSERT INTO t VALUES (5)"
+sql "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1"
+sql "INSERT INTO t VALUES (6)"
+wait_for "SELECT count() > 0 AND countIf(state != 'ready') = 0 FROM $garbage"
+sql "SYSTEM ENABLE FAILPOINT smt_session_pause_before_joined"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
+sql "SYSTEM START CLEANUP t"
+# Until the cleaner has seen that there is no session.
+wait_for "SELECT count() = 1 FROM system.background_schedule_pool WHERE database = currentDatabase() AND table = 't'
+    AND log_name LIKE '%SharedMergeTreeCleaner)' AND delayed AND NOT scheduled AND NOT executing"
+sql "SYSTEM DISABLE FAILPOINT smt_session_pause_before_joined"
+wait_for "SELECT count() = 0 FROM $garbage"
+sql "SELECT count(), sum(k) FROM t"
+
+echo "-- the session ends during the round"
+sql "SYSTEM STOP CLEANUP t"
+for k in 7 8; do
+    sql "INSERT INTO t VALUES ($k)"
+    sql "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1"
+done
+sql "INSERT INTO t VALUES (9)"
+wait_for "SELECT count() > 0 AND countIf(state != 'ready') = 0 FROM $garbage"
+sql "SYSTEM ENABLE FAILPOINT smt_cleaner_pause_after_entry"
+sql "SYSTEM START CLEANUP t"
+timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_cleaner_pause_after_entry PAUSE" || echo "timeout"
+sql "SELECT count() > 0 FROM $garbage"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"
 wait_for "SELECT count() = 0 FROM $garbage"
 sql "SELECT count(), sum(k) FROM t"

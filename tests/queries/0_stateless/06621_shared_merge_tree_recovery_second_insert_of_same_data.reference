@@ -1,0 +1,10 @@
+-- the table forgets the first token, because the other one is newer
+1	[100,100]
+-- the recovered table has one of the two inserts and knows its token
+1	[100]
+1	unconfirmed-duplicate
+-- the error does not say that the rows are there
+INSERT_WAS_DEDUPLICATED
+It can also be a second insert of the same data
+The table probably has rows
+1	[100,100]
