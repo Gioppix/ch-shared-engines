@@ -1,3 +1,8 @@
+-- the table is in use, only the system table shows the damage
+delta: 'rows: 100' is 'rows: 101'
+unknown	1
+100
+recoverable	0
 -- the table was created and has a log
 first: '\`s\`' is '\`r\`'
 (CORRUPTED_DATA)

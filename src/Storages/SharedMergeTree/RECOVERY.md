@@ -491,6 +491,10 @@ The general rules of section 20 apply. In `predecessors`, `base`, `first`, `segm
 
 An object with a wrong checksum is damaged (`CORRUPTED_DATA`), and the error names it. If its first line has another version, the error is `UNKNOWN_FORMAT_VERSION`, because another version can end in another way. **No reader leaves out a damaged object:** nobody would know which rows are missing. "An object of the recovery is damaged" in `RUNBOOK.md` says what an operator can do.
 
+**Two faults at once: Keeper is lost, and a delta after the newest base is damaged.** If the bucket has no earlier version of this object, this version cannot recover the table. It refuses, changes nothing, and nothing of the table is deleted. The state before the damaged delta is not enough: parts that it names can have been merged and deleted since (see "Interaction with garbage collection"), and their rows are in parts that this delta or a later one has added. The same is true for a damaged `first` as long as there is no base.
+
+A later version could still recover such a table if the operator asks for it explicitly. The formats leave room for that. The name of the next delta says which entries are missing. Each later delta has the complete records of the parts that it added. All other objects are still in the bucket, and their parts could be offered as detached ones. This version accepts `unconfirmed` only for parts of inserts, so such a recovery has to name another feature in the `T/format` of its reservation and of the table.
+
 **Whoever compares a decision with the own one compares the keys above, and not the whole record.** A later version can have added a key with `x-` to `end`, and it is still the same decision.
 
 | Object, after the disk prefix | Content |

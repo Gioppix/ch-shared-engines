@@ -30,30 +30,51 @@ function list()
     sql "SELECT _file, _size FROM $(objects '*' One 'x UInt8') ORDER BY _file"
 }
 
-# Keeper loses the table, and the server finds that out. Sets `incarnation`.
-function lose()
+function find_incarnation()
 {
     incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/t' AND name LIKE 'table-%'")
+}
+
+# Keeper loses the table, and the server finds that out.
+function lose()
+{
+    find_incarnation
     $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/t' 1000"
     sql "DETACH TABLE t"
     sql "ATTACH TABLE t"
 }
 
-# In the object that $1 matches, $2 becomes $3.
-function damage()
+# In the object that $1 matches, $2 becomes $3. Sets `name` and `content`.
+function change()
 {
-    local name content before
     name=$(sql "SELECT _file FROM $(objects "$1" One 'x UInt8') ORDER BY _file LIMIT 1")
     content=$(sql "SELECT base64Encode(x) FROM $(objects "$name" RawBLOB 'x String')")
     sql "INSERT INTO FUNCTION $(objects "$name" RawBLOB 'x String') SETTINGS s3_truncate_on_insert = 1
         SELECT throwIf(position(base64Decode('$content'), '$2') = 0) ? '' : replaceOne(base64Decode('$content'), '$2', '$3')"
-    before=$(list)
     echo "${1%-*}: '$2' is '$3'"
+}
+
+function repair()
+{
+    sql "INSERT INTO FUNCTION $(objects "$name" RawBLOB 'x String') SETTINGS s3_truncate_on_insert = 1 SELECT base64Decode('$content')"
+}
+
+function damage()
+{
+    local name content before
+    change "$@"
+    before=$(list)
     sql "SYSTEM RESTORE REPLICA t FORCE" | grep -oE "The checksum of the record does not fit|while reading the object .*/$name|\([A-Z_]{4,}\)" |
         sed -E "s|while reading the object .*/$name|the object is named|" | sort -u
     [[ $(list) == "$before" ]] && echo "the objects are the same"
     sql "SELECT count() FROM system.zookeeper WHERE path = '$path'"
-    sql "INSERT INTO FUNCTION $(objects "$name" RawBLOB 'x String') SETTINGS s3_truncate_on_insert = 1 SELECT base64Decode('$content')"
+    repair
+}
+
+function show_state()
+{
+    sql "SELECT state, last_error LIKE '%The checksum of the record does not fit%/$name%' FROM system.shared_merge_tree_recoverable
+        WHERE path = '$path/t'"
 }
 
 sql "CREATE TABLE t (k UInt64, s String) ENGINE = SharedMergeTree('$path/t', 'r') ORDER BY k
@@ -63,6 +84,14 @@ url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(val
 sql "INSERT INTO t SELECT number, 'a' FROM numbers(100)"
 # When it returns, the object storage has the log up to it.
 sql "ALTER TABLE t ADD COLUMN v UInt64 DEFAULT k"
+
+echo "-- the table is in use, only the system table shows the damage"
+find_incarnation
+change 'delta-*' 'rows: 100' 'rows: 101'
+show_state
+sql "SELECT count() FROM t"
+repair
+show_state
 lose
 
 echo "-- the table was created and has a log"

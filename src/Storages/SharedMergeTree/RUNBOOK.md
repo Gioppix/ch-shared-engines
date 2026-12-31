@@ -41,6 +41,7 @@ SELECT metric, toFloat64(value) FROM system.metrics WHERE metric = 'ReadonlyRepl
 | `SharedMergeTreeMaxUnopenedParts` above 0 | 15 minutes | parts cannot be read from the object storage | "Object storage is away or slow" |
 | `SharedMergeTreeMaxLogEntries` above 10,000 | 15 minutes | something holds back the cleaning. Inserts are delayed at 100,000 and refused at 200,000 | "The log grows" |
 | `SharedMergeTreeMaxRecoveryDelay` above 300 | 5 minutes | the object storage does not get the state of a table. If Keeper is lost now, everything since then is lost or uncertain | "Object storage is away or slow" |
+| a row with the state `unknown` in `system.shared_merge_tree_recoverable`. Look once a day, on one server, because the query reads the state of every table | at once | an object of the recovery is missing or damaged. The table works, and no metric shows this. While Keeper has the table, everything can still be saved | "An object of the recovery is damaged" |
 | `SharedMergeTreeMaxTimeSinceCleaning` above 86,400 | at once | nothing was deleted for a day, the bucket grows | "The bucket grows" |
 | `SharedMergeTreeMaxObjectsDeletedInHour` far above the usual | at once | a large partition was dropped, or something deletes too much | "Too much is deleted" |
 | `SharedMergeTreeMaxUnresolvedAttempts` above 0 | 30 minutes | it is not known whether some inserts were committed | "Keeper is away" |
@@ -333,7 +334,7 @@ For example because somebody has removed them, and the other tables work. **Do n
 | `first-`, `base-`, `segment-`, `delta-` | there is no second copy in this version. The next steps say what is possible |
 
 3. **If Keeper still has the table,** nothing is lost, because Keeper knows all parts. Do this before you restart a server, because a table with a damaged delta is not loaded any more: create a new table, copy everything with `ALTER TABLE new ATTACH PARTITION ALL FROM old`, and exchange the names with `EXCHANGE TABLES`.
-4. **If Keeper has lost the table, this version cannot recover it.** Change and delete nothing: all its data is still in the bucket, and a later version could recover the table up to the entry before the damaged one. Until then load the rows from their source or from a backup, into a table with another path.
+4. **If Keeper has lost the table, this version cannot recover it.** Change and delete nothing: all its data is still in the bucket, and nothing deletes it. A later version could bring back what is still known. Until then load the rows from their source or from a backup, into a table with another path.
 
 ### Practise it
 
