@@ -184,7 +184,8 @@ private:
     /// Nothing for a name that no object of this table can have.
     static std::optional<String> tryGetUID(const Joined & current, const Sweep & sweep, const String & path);
     Outcome deleteOrphans(const JoinedPtr & joined, HeldLease & held, Sweep & sweep);
-    void finishSweep(const Sweep & sweep, String error);
+    /// `started` by the clock of Keeper in seconds.
+    void finishSweep(Int64 started, String error);
     /// In seconds, 0 if there are no sweeps.
     Int64 getSweepPeriod() const;
     /// Nothing if there are no sweeps.

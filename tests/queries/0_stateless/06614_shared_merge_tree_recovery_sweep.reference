@@ -1,0 +1,12 @@
+-- an insert that nobody knows to be confirmed is a detached part after a recovery
+1
+1
+unconfirmed	1
+-- a copy without a record is one of a server that has lost the race for the recovery
+0
+1	1
+-- a feature that this server does not know
+1
+-- somebody recovers the table in another Keeper, right before the sweep deletes the first object
+1
+1	1

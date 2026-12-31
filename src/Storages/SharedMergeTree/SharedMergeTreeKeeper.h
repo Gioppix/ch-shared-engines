@@ -557,8 +557,8 @@ public:
         bool has_error = false;
         /// When somebody has written to the table or discarded something for the last time. Both by the clock of Keeper, in seconds.
         Int64 last_change = 0;
-        /// Then `findOrphans` refuses the table.
-        bool has_features = false;
+        /// Then `findOrphans` refuses the table, see `findFeatureWithoutSweep`.
+        std::optional<String> feature_without_sweep;
     };
     SweepTimes readSweepTimes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
@@ -745,6 +745,10 @@ public:
     CompactResult compactClosedEpochs(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     using UIDs = UnorderedSetWithMemoryTracking<String>;
+
+    /// With a feature, places that `findOrphans` does not read can name an object. Returns a feature for which nobody has written down
+    /// which ones these are, and what looks there.
+    static std::optional<String> findFeatureWithoutSweep(const SharedMergeTree::Format & format);
 
     struct Orphans
     {
