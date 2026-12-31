@@ -2851,7 +2851,7 @@ StoragePtr tryGetDestinationOfNewBuffer(const ASTStorage & storage, const Contex
 /// `Distributed` is left out: whatever the engine behind it is, it gets the rows once from each server that inserts them.
 bool passesRowsToSharedMergeTree(const StoragePtr & first, const ContextPtr & context)
 {
-    /// All tables that the rows go through, each one only once, because `Buffer` tables can lead back to each other.
+    /// All tables that the rows go through, each one only once, because views can lead back to the first table.
     VectorWithMemoryTracking<StoragePtr> tables;
     auto add = [&](const StoragePtr & table)
     {

@@ -44,14 +44,14 @@ sql "CREATE TABLE target (k UInt64) ENGINE = SharedMergeTree('$path/target', '1'
 echo "-- a Buffer in front of it: a new one, one that exists, and one behind another one"
 sql "CREATE TABLE near ENGINE = Buffer(currentDatabase(), target, $buffer)"
 sql "CREATE TABLE far ENGINE = Buffer(currentDatabase(), near, $buffer)"
-refused "CREATE TABLE new $cluster ENGINE = Buffer($CLICKHOUSE_DATABASE, target, $buffer) AS $rows"
-refused "CREATE TABLE new $cluster ENGINE = Buffer('$CLICKHOUSE_DATABASE', 'near', $buffer) AS $rows"
-refused "CREATE MATERIALIZED VIEW view $cluster TO far POPULATE AS SELECT k FROM source"
+refused "CREATE TABLE new_target $cluster ENGINE = Buffer($CLICKHOUSE_DATABASE, target, $buffer) AS $rows"
+refused "CREATE TABLE new_near $cluster ENGINE = Buffer('$CLICKHOUSE_DATABASE', 'near', $buffer) AS $rows"
+refused "CREATE MATERIALIZED VIEW view_far $cluster TO far POPULATE AS SELECT k FROM source"
 
 echo "-- a table of each server, and a view of it"
 sql "CREATE TABLE of_server (k UInt64) ENGINE = MergeTree ORDER BY k"
 sql "CREATE MATERIALIZED VIEW of_server_view TO target AS SELECT k FROM of_server"
-refused "CREATE MATERIALIZED VIEW view $cluster TO of_server POPULATE AS SELECT k FROM source"
+refused "CREATE MATERIALIZED VIEW view_of_server $cluster TO of_server POPULATE AS SELECT k FROM source"
 
 echo "-- the targets of a TimeSeries table"
 sql "CREATE TABLE ts_samples (id UUID, timestamp DateTime64(3), value Float64) ENGINE = SharedMergeTree('$path/samples', '1') ORDER BY (id, timestamp) $settings"
@@ -59,25 +59,28 @@ sql "CREATE TABLE ts_tags (id UUID, metric_name LowCardinality(String), tags Map
 sql "CREATE TABLE ts_families (metric_family String, type LowCardinality(String), unit LowCardinality(String), help String) ENGINE = Memory"
 targets="ENGINE = TimeSeries SETTINGS version = 9, store_time_ranges = 0, recent_samples_ttl_seconds = 0
     SAMPLES $CLICKHOUSE_DATABASE.ts_samples TAGS $CLICKHOUSE_DATABASE.ts_tags METRIC FAMILIES $CLICKHOUSE_DATABASE.ts_families"
-refused "CREATE TABLE new $cluster $targets AS $series"
+refused "CREATE TABLE new_series $cluster $targets AS $series"
 
 echo "-- a view to a TimeSeries table with inner tables"
 sql "CREATE TABLE inner_tables ENGINE = TimeSeries SETTINGS version = 10, recent_samples_ttl_seconds = 0
-    SAMPLES INNER ENGINE = SharedMergeTree('$path/inner', '1') $settings"
-refused "CREATE MATERIALIZED VIEW view $cluster TO inner_tables POPULATE AS SELECT 'm' AS metric_name, [(toDateTime64(k, 3), toFloat64(k))] AS samples FROM source"
+    SAMPLES INNER ENGINE = SharedMergeTree('$path/inner/samples', '1') $settings
+    TAGS INNER ENGINE = SharedReplacingMergeTree('$path/inner/tags', '1') $settings
+    TIME RANGES INNER ENGINE = SharedAggregatingMergeTree('$path/inner/time_ranges', '1') $settings
+    METRIC FAMILIES INNER ENGINE = SharedReplacingMergeTree('$path/inner/metric_families', '1') $settings"
+refused "CREATE MATERIALIZED VIEW view_inner $cluster TO inner_tables POPULATE AS SELECT 'm' AS metric_name, [(toDateTime64(k, 3), toFloat64(k))] AS samples FROM source"
 
 echo "-- Replicated database"
 sql "CREATE DATABASE $replicated ENGINE = Replicated('$path/replicated', 's1', 'r1')"
-refused "CREATE TABLE $replicated.new $targets AS $series"
-refused "CREATE TABLE $replicated.new ENGINE = Buffer($CLICKHOUSE_DATABASE, target, $buffer) AS $rows"
+refused "CREATE TABLE $replicated.new_series $targets AS $series"
+refused "CREATE TABLE $replicated.new_buffer ENGINE = Buffer($CLICKHOUSE_DATABASE, target, $buffer) AS $rows"
 
 echo "-- nothing was created or filled"
-sql "SELECT count() FROM system.tables WHERE database IN ('$CLICKHOUSE_DATABASE', '$replicated') AND name IN ('new', 'view')"
+sql "SELECT count() FROM system.tables WHERE database IN ('$CLICKHOUSE_DATABASE', '$replicated') AND match(name, '^(new|view)_')"
 sql "SELECT (SELECT count() FROM target), (SELECT count() FROM of_server), (SELECT count() FROM ts_samples), (SELECT count() FROM timeSeriesSamples(inner_tables))"
 
 echo "-- the way in the message"
-sql "CREATE TABLE new $cluster $targets EMPTY AS $series"
-sql "INSERT INTO new $series"
+sql "CREATE TABLE new_series $cluster $targets EMPTY AS $series"
+sql "INSERT INTO new_series $series"
 sql "SELECT count(), uniqExact(timestamp) FROM ts_samples"
 
 echo "-- one server, and tables that every server has for itself"
@@ -89,10 +92,11 @@ sql "CREATE TABLE plain_buffer $cluster ENGINE = Buffer($CLICKHOUSE_DATABASE, pl
 sql "OPTIMIZE TABLE plain_buffer"
 sql "SELECT count() FROM plain"
 
-echo "-- two Buffer tables that lead back to each other"
-sql "CREATE TABLE ring_1 (k UInt64) ENGINE = Buffer(currentDatabase(), ring_2, $buffer)"
-sql "CREATE TABLE ring_2 (k UInt64) ENGINE = Buffer(currentDatabase(), ring_1, $buffer)"
-sql "CREATE MATERIALIZED VIEW ring_view $cluster TO ring_1 POPULATE AS SELECT k FROM source WHERE k > 100"
-sql "EXISTS TABLE ring_view"
+echo "-- two views that lead back to the first table"
+sql "CREATE TABLE ring_1 (k UInt64) ENGINE = MergeTree ORDER BY k"
+sql "CREATE TABLE ring_2 (k UInt64) ENGINE = MergeTree ORDER BY k"
+sql "CREATE MATERIALIZED VIEW ring_there TO ring_2 AS SELECT k FROM ring_1"
+sql "CREATE MATERIALIZED VIEW ring_back TO ring_1 AS SELECT k FROM ring_2"
+sql "CREATE MATERIALIZED VIEW ring_view $cluster TO ring_1 POPULATE AS SELECT k FROM source" | grep -o "(TOO_DEEP_RECURSION)" | head -1
 
 sql "DROP DATABASE $replicated SYNC"

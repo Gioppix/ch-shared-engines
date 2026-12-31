@@ -19,5 +19,5 @@ EMPTY AS SELECT
 -- one server, and tables that every server has for itself
 10
 10
--- two Buffer tables that lead back to each other
-1
+-- two views that lead back to the first table
+(TOO_DEEP_RECURSION)
