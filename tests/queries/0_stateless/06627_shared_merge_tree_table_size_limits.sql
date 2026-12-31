@@ -32,10 +32,12 @@ INSERT INTO t_blocks VALUES (1000);
 SELECT count() FROM t_blocks;
 
 SELECT 'copies of a partition';
+-- `MOVE PARTITION` is refused if one of the tables can be recovered.
 CREATE TABLE t_source (p UInt8, x UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/source', '1') PARTITION BY p ORDER BY x
-SETTINGS storage_policy = 's3_cache', max_bytes_to_merge_at_max_space_in_pool = 1;
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, max_bytes_to_merge_at_max_space_in_pool = 1;
 CREATE TABLE t_target (p UInt8, x UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{database}/target', '1') PARTITION BY p ORDER BY x
-SETTINGS storage_policy = 's3_cache', max_bytes_to_merge_at_max_space_in_pool = 1, max_table_size_rows = 10;
+SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, max_bytes_to_merge_at_max_space_in_pool = 1,
+    max_table_size_rows = 10;
 -- Each part would fit, all of them together do not.
 INSERT INTO t_source SELECT 1, number FROM numbers(6);
 INSERT INTO t_source SELECT 1, number + 6 FROM numbers(6);
