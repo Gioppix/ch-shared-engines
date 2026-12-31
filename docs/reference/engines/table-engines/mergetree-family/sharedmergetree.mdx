@@ -351,6 +351,8 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10;
 | A statement that was still running | It is done or not. A lost `ALTER` has to be repeated |
 | Mutations that were not done | They go on |
 
+**Deduplication also remembers older inserts after a recovery.** The last 10,000 inserts count as new for it (`replicated_deduplication_window`), whatever their age. So if you insert exactly the same rows again on purpose, for example a daily value that has not changed, the insert returns without an error and adds nothing. This lasts at least one hour after the recovery (`replicated_deduplication_window_seconds`), and longer in a table with few inserts. Use `deduplicate_insert = 'disable'` for such inserts in this time.
+
 ### Recover the tables {#recover-the-tables}
 
 Stop the servers first, also if you restore ClickHouse Keeper from a snapshot. A server that goes on with an old state inserts rows that the recovered table does not get.

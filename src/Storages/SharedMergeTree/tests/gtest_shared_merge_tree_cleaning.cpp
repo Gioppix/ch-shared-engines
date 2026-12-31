@@ -1364,13 +1364,17 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, RecoveryLog)
         expect(position, last_entry);
 
     const auto id = parseRecord<LogEntry>(read.entries[2].text).id;
-    EXPECT_TRUE(table.advanceRecovery(*zk, czxid, read, 3, id));
+    /// A key of a later version can say something about the earlier position.
+    auto with_key = read;
+    with_key.recovery.extensions.emplace_back("x-about: the earlier position");
+    EXPECT_TRUE(table.advanceRecovery(*zk, czxid, with_key, 3, id));
     /// Another replica with the same delta is too late.
     EXPECT_FALSE(table.advanceRecovery(*zk, czxid, read, 3, id));
     EXPECT_EQ(errorOf([&] { table.advanceRecovery(*zk, czxid, read, 0, id); }), ErrorCodes::CORRUPTED_DATA);
     const auto next = table.readRecoveryLog(*zk, czxid, 1);
     EXPECT_EQ(next.recovery.position, 3);
     EXPECT_EQ(next.recovery.id, id);
+    EXPECT_TRUE(next.recovery.extensions.empty());
     ASSERT_EQ(next.entries.size(), 1);
     EXPECT_EQ(next.entries[0].number, 4);
 

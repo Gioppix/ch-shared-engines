@@ -234,6 +234,36 @@ TEST_F(SharedMergeTreeRecoveryIndex, LostAttempt)
     EXPECT_TRUE(read().current.empty());
 }
 
+TEST_F(SharedMergeTreeRecoveryIndex, CameBackAfterDrop)
+{
+    add(initial, root_a);
+    index().write(initial, RecoveryIndexEntry{path, {}});
+    objects(initial).writeOnce("end", dropped);
+    EXPECT_TRUE(read().current.empty());
+
+    /// Somebody tries to bring it back, and nothing is decided yet.
+    const Predecessors first{{{initial, root_a, 16}}, {}};
+    add(attempt, root_b, first);
+    index().write(attempt, RecoveryIndexEntry{path, {}});
+    auto tables = read();
+    EXPECT_TRUE(tables.current.empty());
+    EXPECT_TRUE(tables.attempts.contains(attempt));
+
+    add(successor, root_b, first);
+    index().write(successor, RecoveryIndexEntry{path, {}});
+    objects(initial).writeOnce("after-drop", AfterDrop{"successor", root_b, successor, {}});
+    tables = read();
+    ASSERT_EQ(tables.current.size(), 1);
+    EXPECT_TRUE(tables.current.contains(successor));
+    ASSERT_EQ(tables.attempts.size(), 1);
+    EXPECT_TRUE(tables.attempts.contains(attempt));
+
+    objects(successor).writeOnce("end", IncarnationEnd{"dropped", root_b, {}, {}});
+    EXPECT_TRUE(read().current.empty());
+    objects(successor).writeOnce("after-drop", AfterDrop{"deleted", root_b, {}, {}});
+    EXPECT_TRUE(read().current.empty());
+}
+
 TEST_F(SharedMergeTreeRecoveryIndex, IndependentIncarnations)
 {
     EXPECT_TRUE(read().current.empty());
@@ -919,7 +949,10 @@ protected:
 
 TEST_F(SharedMergeTreeRecoveredTree, PartsBecomeClones)
 {
-    const auto state = makeRecoveredState(lost(), reservation, writer, {});
+    auto with_key = lost();
+    with_key.state.extensions.emplace_back("x-about: the lost table");
+    const auto state = makeRecoveredState(std::move(with_key), reservation, writer, {});
+    EXPECT_TRUE(state.state.extensions.empty());
     EXPECT_EQ(partNames(state.state.parts), (Names{"all_0_1_1", patch}));
     EXPECT_EQ(partNames(state.state.detached), Names{"all_2_2_0"});
     EXPECT_EQ(state.state.incarnation, root_b);
@@ -1314,6 +1347,35 @@ protected:
     }
 };
 
+/// It is not damaged: this version is too old for it.
+TEST_F(SharedMergeTreeRecoveryChain, EntryOfALaterVersion)
+{
+    start(writeState(true, 0, 'd'));
+    for (const size_t unknown : {1, 2})
+    {
+        Delta delta;
+        delta.from_id = log.entries[0].id;
+        for (size_t i = 1; i <= 2; ++i)
+        {
+            auto text = serializeRecord(log.entries[i]);
+            if (i == unknown)
+                text.replace(text.find("type: insert"), std::string_view("type: insert").size(), "type: later");
+            delta.entries.emplace_back(i, text);
+        }
+        makeObjects().writeOnce(getDeltaName(1, 0), delta);
+        try
+        {
+            read().fold(window);
+            ADD_FAILURE() << "Applied an entry of an unknown type at " << unknown;
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::UNKNOWN_FORMAT_VERSION) << e.message();
+        }
+        remove(getDeltaName(1, 0));
+    }
+}
+
 class SharedMergeTreeRecoveryBase : public SharedMergeTreeRecoveryChain
 {
 protected:
@@ -1386,6 +1448,22 @@ protected:
         EXPECT_EQ(serializeRecord(withSegment(std::move(recovered))), serializeRecord(stateAt(position)));
     }
 };
+
+/// This version keeps the keys of later versions, but only as long as the state is the same.
+TEST_F(SharedMergeTreeRecoveryBase, KeyOfALaterVersion)
+{
+    auto state = stateAt(0);
+    state.extensions.emplace_back("x-about: position 0");
+    makeObjects().write(StateName{true, 1, 0, String(32, 'd')}.toString(), state);
+    EXPECT_EQ(read().state.extensions.size(), 1);
+
+    const auto base = writeBase(5);
+    ASSERT_TRUE(base);
+    const auto written = makeObjects().tryRead<TableState>(base->toString());
+    ASSERT_TRUE(written);
+    EXPECT_EQ(written->position, 5);
+    EXPECT_TRUE(written->extensions.empty());
+}
 
 TEST_F(SharedMergeTreeRecoveryBase, Write)
 {

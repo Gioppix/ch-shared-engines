@@ -164,6 +164,8 @@ bool SharedMergeTreeKeeper::advanceRecovery(
     auto recovery = read.recovery;
     recovery.position = position;
     recovery.id = id;
+    /// They can say something about the earlier position, and this version does not know what.
+    recovery.extensions.clear();
     Requests ops{
         checkIdentity(log_of == LogOf::DroppedTable ? tablePath() + "/dropping-" + marker.incarnation : markerPath(), marker_czxid),
         zkutil::makeSetRequest(recoveryPath(), serializeRecord(recovery), read.version)};

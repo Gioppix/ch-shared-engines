@@ -17,46 +17,34 @@ namespace DB::ErrorCodes
 namespace DB::SharedMergeTree
 {
 
-namespace
+std::optional<IncarnationDecision> readDecision(const String & incarnation, const SharedMergeTreeRecoveryObjects & objects)
 {
-
-using GetObjects = std::function<SharedMergeTreeRecoveryObjects(const String &)>;
-
-/// What was decided about an incarnation, by `end` and, if that says `dropped`, by `after-drop`.
-struct Decision
-{
-    String root_id;
-    std::optional<String> successor;
-    /// The table was dropped, and nobody can bring it back.
-    bool is_deleted = false;
-
-    /// Otherwise it was dropped, and somebody can still bring it back as another incarnation.
-    bool isFinal() const { return successor || is_deleted; }
-};
-
-std::optional<Decision> readDecision(const String & incarnation, const GetObjects & get_objects)
-{
-    const auto objects = get_objects(incarnation);
     const auto end = objects.tryRead<IncarnationEnd>(incarnation_end_name);
     if (!end)
         return {};
     if (end->successor)
-        return Decision{.root_id = end->root_id, .successor = end->successor};
+        return IncarnationDecision{.root_id = end->root_id, .successor = end->successor, .dropped_by = {}};
     if (const auto after = objects.tryRead<AfterDrop>(after_drop_name))
     {
         if (!after->successor && after->root_id != end->root_id)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The table {} was dropped under the root with the id {}, but {} has decided to delete it",
                 incarnation, end->root_id, after->root_id);
-        return Decision{.root_id = after->root_id, .successor = after->successor, .is_deleted = !after->successor};
+        return IncarnationDecision{
+            .root_id = after->root_id, .successor = after->successor, .dropped_by = end->root_id, .is_deleted = !after->successor};
     }
-    return Decision{.root_id = end->root_id, .successor = {}};
+    return IncarnationDecision{.root_id = end->root_id, .successor = {}, .dropped_by = end->root_id};
 }
+
+namespace
+{
+
+using GetObjects = std::function<SharedMergeTreeRecoveryObjects(const String &)>;
 
 /// Only for an incarnation without a decision: the one that it was made from.
 struct Predecessor
 {
     String incarnation;
-    std::optional<Decision> decision;
+    std::optional<IncarnationDecision> decision;
 };
 
 std::optional<Predecessor> readPredecessor(const String & incarnation, const GetObjects & get_objects)
@@ -65,7 +53,7 @@ std::optional<Predecessor> readPredecessor(const String & incarnation, const Get
     if (!record)
         return {};
     const auto & direct = record->predecessors.back().incarnation;
-    return Predecessor{direct, readDecision(direct, get_objects)};
+    return Predecessor{direct, readDecision(direct, get_objects(direct))};
 }
 
 /// Whether the one that it was made from has decided for something else.
@@ -80,7 +68,7 @@ RecoveryRight findRecoveryRight(const String & incarnation, const String & root_
 {
     RecoveryRight result;
     auto current = incarnation;
-    auto decision = readDecision(current, get_objects);
+    auto decision = readDecision(current, get_objects(current));
     if (!decision)
     {
         auto predecessor = readPredecessor(incarnation, get_objects);
@@ -116,7 +104,7 @@ RecoveryRight findRecoveryRight(const String & incarnation, const String & root_
         current = *decision->successor;
         if (!seen.insert(current).second)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The successors of the table {} lead back to {}", incarnation, current);
-        decision = readDecision(current, get_objects);
+        decision = readDecision(current, get_objects(current));
         if (decision && !decision->successor && decision->root_id != owner)
             throw Exception(ErrorCodes::CORRUPTED_DATA,
                 "The table {} was made under the root with the id {}, but dropped under {}", current, owner, decision->root_id);
@@ -144,7 +132,7 @@ RecoveryRight findRecoveryRight(const String & incarnation, const String & root_
 
 bool hasGivenUpReferences(const String & incarnation, bool is_registered, const GetObjects & get_objects)
 {
-    const auto decision = readDecision(incarnation, get_objects);
+    const auto decision = readDecision(incarnation, get_objects(incarnation));
     if (decision && decision->is_deleted)
         return true;
     if (!decision || !decision->successor)

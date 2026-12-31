@@ -303,6 +303,8 @@ void StateFold::apply(Int64 number, const LogEntry & entry)
     state.id = entry.id;
     state.created.reset();
     state.replica.reset();
+    /// They can say something about the state at the earlier position, and this version does not know what.
+    state.extensions.clear();
 }
 
 void StateFold::applyEpochs(const LogEntry & entry)
