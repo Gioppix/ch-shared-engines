@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tags: zookeeper, no-fasttest, no-parallel
 # no-fasttest: needs S3
-# no-parallel: a failpoint, which works for all tables of the server, and SYSTEM DROP REPLICA
+# no-parallel: a failpoint, which works for all tables of the server, SYSTEM DROP REPLICA, and SYSTEM RECONNECT ZOOKEEPER
 
 # The client also prints log messages of the server, and one of them can name another error than the statement.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -62,12 +62,19 @@ for next in same_session after_restart; do
     sql "SELECT count() FROM t2"
 done
 
-echo "-- an insert waits for the period, also after a restart"
+echo "-- an insert waits for the period, also in a new session"
 sql "INSERT INTO t1 VALUES (100)"
+sessions="FROM system.zookeeper WHERE path IN (SELECT concat('$path/epochs/', name) FROM system.zookeeper WHERE path = '$path/epochs') AND name = 'active'"
+session=$(sql "SELECT max(ephemeralOwner) $sessions")
+sql "SYSTEM RECONNECT ZOOKEEPER"
+wait_for "SELECT countIf(ephemeralOwner != $session) = 2 $sessions"
+wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
+sql "SELECT ($missing) > 0"
+
+echo "-- after a restart, the replica joins again, and the insert is written together with the join"
 sql "DETACH TABLE t2"
 sql "ATTACH TABLE t2"
-wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't2'"
-sql "SELECT ($missing) > 0"
+wait_for "SELECT ($missing) = 0"
 
 echo "-- the table is recovered in another Keeper, while a new replica waits"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write"

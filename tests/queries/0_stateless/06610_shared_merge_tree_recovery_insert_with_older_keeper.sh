@@ -25,7 +25,7 @@ function sql()
 function disable_failpoints()
 {
     for name in smt_commit_write_zk_fail_after_op smt_keep_unknown_outcome smt_insert_pause_before_resolve smt_insert_pause_before_send \
-        smt_updater_pause smt_session_pause smt_orphans_have_no_lifetime; do
+        smt_updater_pause smt_session_pause smt_orphans_have_no_lifetime smt_recovery_client_repeats_write; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -74,6 +74,9 @@ for t in given_up refused; do
     delta=$(sql "SELECT concat('delta-', leftPad(extract(value, 'generation: ([0-9]*)'), 10, '0'), '-', leftPad('$last', 20, '0')) $recovery")
     id=$(sql "SELECT extract(value, '\nid: ([0-9a-z-]+)') $recovery")
 
+    # The end of an epoch does not wait for the period, so the `DETACH` below makes the other replica write a delta. It must not be there before the
+    # one of the other server.
+    sql "SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write"
     sql "SYSTEM ENABLE FAILPOINT smt_updater_pause"
     sql "SYSTEM ENABLE FAILPOINT smt_commit_write_zk_fail_after_op"
     insert="INSERT INTO ${t}_1 SETTINGS insert_deduplication_token = 'x' VALUES (2)"
@@ -138,6 +141,7 @@ for t in given_up refused; do
         wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '${t}_2'"
         sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
     fi
+    sql "SYSTEM DISABLE FAILPOINT smt_recovery_client_repeats_write"
     keeper "rmr '$path/$t' 1000"
     sql "DETACH TABLE ${t}_2"
     sql "ATTACH TABLE ${t}_2"
