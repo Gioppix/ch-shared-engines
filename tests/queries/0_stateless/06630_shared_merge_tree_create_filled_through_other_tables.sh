@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Tags: zookeeper, no-fasttest, no-replicated-database
+# no-fasttest: needs S3
+# no-replicated-database: `ON CLUSTER` is not allowed there, and it creates its own database with this engine
+
+# Otherwise the output of a statement has log lines of the server, which can name other errors than the one it ends with.
+CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
+
+CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=../shell_config.sh
+. "$CUR_DIR"/../shell_config.sh
+
+# If several servers execute a statement that fills something, they also double the rows if these reach a `SharedMergeTree` table through another one.
+
+path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
+replicated="${CLICKHOUSE_DATABASE}_replicated"
+cluster="ON CLUSTER test_shard_localhost"
+settings="SETTINGS storage_policy = 's3_cache'"
+buffer="1, 100, 100, 100000, 100000, 100000000, 100000000"
+rows="SELECT number AS k FROM numbers(10)"
+series="SELECT 'm' AS metric_name, map('env', 'prod') AS tags, [(toDateTime64(100 + number, 3), toFloat64(number))] AS samples,
+    '' AS metric_family, '' AS type, '' AS unit, '' AS help FROM numbers(10)"
+
+function sql()
+{
+    $CLICKHOUSE_CLIENT --distributed_ddl_output_mode none --allow_experimental_time_series_table 1 -q "$1" 2>&1
+}
+
+# The statement is refused, and the way that the message names is printed.
+function refused()
+{
+    local output
+    output=$(sql "$1")
+    if [[ $output == *"into the same SharedMergeTree table"*"(SUPPORT_IS_DISABLED)"* ]]; then
+        grep -oE -m1 "EMPTY AS SELECT|without POPULATE" <<< "$output"
+    else
+        echo "not refused: $output"
+    fi
+}
+
+sql "CREATE TABLE source (k UInt64) ENGINE = Memory AS $rows"
+sql "CREATE TABLE target (k UInt64) ENGINE = SharedMergeTree('$path/target', '1') ORDER BY k $settings"
+
+echo "-- a Buffer in front of it: a new one, one that exists, and one behind another one"
+sql "CREATE TABLE near ENGINE = Buffer(currentDatabase(), target, $buffer)"
+sql "CREATE TABLE far ENGINE = Buffer(currentDatabase(), near, $buffer)"
+refused "CREATE TABLE new $cluster ENGINE = Buffer($CLICKHOUSE_DATABASE, target, $buffer) AS $rows"
+refused "CREATE TABLE new $cluster ENGINE = Buffer('$CLICKHOUSE_DATABASE', 'near', $buffer) AS $rows"
+refused "CREATE MATERIALIZED VIEW view $cluster TO far POPULATE AS SELECT k FROM source"
+
+echo "-- a table of each server, and a view of it"
+sql "CREATE TABLE of_server (k UInt64) ENGINE = MergeTree ORDER BY k"
+sql "CREATE MATERIALIZED VIEW of_server_view TO target AS SELECT k FROM of_server"
+refused "CREATE MATERIALIZED VIEW view $cluster TO of_server POPULATE AS SELECT k FROM source"
+
+echo "-- the targets of a TimeSeries table"
+sql "CREATE TABLE ts_samples (id UUID, timestamp DateTime64(3), value Float64) ENGINE = SharedMergeTree('$path/samples', '1') ORDER BY (id, timestamp) $settings"
+sql "CREATE TABLE ts_tags (id UUID, metric_name LowCardinality(String), tags Map(LowCardinality(String), String)) ENGINE = Memory"
+sql "CREATE TABLE ts_families (metric_family String, type LowCardinality(String), unit LowCardinality(String), help String) ENGINE = Memory"
+targets="ENGINE = TimeSeries SETTINGS version = 9, store_time_ranges = 0, recent_samples_ttl_seconds = 0
+    SAMPLES $CLICKHOUSE_DATABASE.ts_samples TAGS $CLICKHOUSE_DATABASE.ts_tags METRIC FAMILIES $CLICKHOUSE_DATABASE.ts_families"
+refused "CREATE TABLE new $cluster $targets AS $series"
+
+echo "-- a view to a TimeSeries table with inner tables"
+sql "CREATE TABLE inner_tables ENGINE = TimeSeries SETTINGS version = 10, recent_samples_ttl_seconds = 0
+    SAMPLES INNER ENGINE = SharedMergeTree('$path/inner', '1') $settings"
+refused "CREATE MATERIALIZED VIEW view $cluster TO inner_tables POPULATE AS SELECT 'm' AS metric_name, [(toDateTime64(k, 3), toFloat64(k))] AS samples FROM source"
+
+echo "-- Replicated database"
+sql "CREATE DATABASE $replicated ENGINE = Replicated('$path/replicated', 's1', 'r1')"
+refused "CREATE TABLE $replicated.new $targets AS $series"
+refused "CREATE TABLE $replicated.new ENGINE = Buffer($CLICKHOUSE_DATABASE, target, $buffer) AS $rows"
+
+echo "-- nothing was created or filled"
+sql "SELECT count() FROM system.tables WHERE database IN ('$CLICKHOUSE_DATABASE', '$replicated') AND name IN ('new', 'view')"
+sql "SELECT (SELECT count() FROM target), (SELECT count() FROM of_server), (SELECT count() FROM ts_samples), (SELECT count() FROM timeSeriesSamples(inner_tables))"
+
+echo "-- the way in the message"
+sql "CREATE TABLE new $cluster $targets EMPTY AS $series"
+sql "INSERT INTO new $series"
+sql "SELECT count(), uniqExact(timestamp) FROM ts_samples"
+
+echo "-- one server, and tables that every server has for itself"
+sql "CREATE TABLE direct ENGINE = Buffer(currentDatabase(), target, $buffer) AS $rows"
+sql "OPTIMIZE TABLE direct"
+sql "SELECT count() FROM target"
+sql "CREATE TABLE plain (k UInt64) ENGINE = MergeTree ORDER BY k"
+sql "CREATE TABLE plain_buffer $cluster ENGINE = Buffer($CLICKHOUSE_DATABASE, plain, $buffer) AS $rows"
+sql "OPTIMIZE TABLE plain_buffer"
+sql "SELECT count() FROM plain"
+
+echo "-- two Buffer tables that lead back to each other"
+sql "CREATE TABLE ring_1 (k UInt64) ENGINE = Buffer(currentDatabase(), ring_2, $buffer)"
+sql "CREATE TABLE ring_2 (k UInt64) ENGINE = Buffer(currentDatabase(), ring_1, $buffer)"
+sql "CREATE MATERIALIZED VIEW ring_view $cluster TO ring_1 POPULATE AS SELECT k FROM source WHERE k > 100"
+sql "EXISTS TABLE ring_view"
+
+sql "DROP DATABASE $replicated SYNC"

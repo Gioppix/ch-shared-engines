@@ -1,0 +1,23 @@
+-- a Buffer in front of it: a new one, one that exists, and one behind another one
+EMPTY AS SELECT
+EMPTY AS SELECT
+without POPULATE
+-- a table of each server, and a view of it
+without POPULATE
+-- the targets of a TimeSeries table
+EMPTY AS SELECT
+-- a view to a TimeSeries table with inner tables
+without POPULATE
+-- Replicated database
+EMPTY AS SELECT
+EMPTY AS SELECT
+-- nothing was created or filled
+0
+0	0	0	0
+-- the way in the message
+10	10
+-- one server, and tables that every server has for itself
+10
+10
+-- two Buffer tables that lead back to each other
+1

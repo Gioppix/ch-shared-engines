@@ -27,6 +27,7 @@
 #include <Common/PoolId.h>
 #include <Common/SipHash.h>
 #include <Common/StringUtils.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/atomicRename.h>
 #include <Common/filesystemHelpers.h>
@@ -68,6 +69,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/StorageAlias.h>
+#include <Storages/StorageBuffer.h>
 #include <Storages/StorageDictionary.h>
 #include <Storages/StorageFactory.h>
 #include <Storages/StreamingSQLSecurity.h>
@@ -75,7 +77,9 @@
 #include <Storages/SubcolumnCodecs.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageInMemoryMetadata.h>
+#include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#include <Storages/StorageTimeSeries.h>
 #include <Storages/TimeSeries/normalizeTimeSeriesDefinition.h>
 
 #include <Interpreters/Context.h>
@@ -2829,7 +2833,66 @@ bool isReplicated(const ASTStorage & storage)
     return storage_name.starts_with("Replicated") || storage_name.starts_with("Shared");
 }
 
-/// Whether the rows of `AS SELECT` or `POPULATE` go to a `SharedMergeTree`: the new table, the inner table of a view, or its target.
+/// The table that a new `Buffer` table passes its rows on to.
+StoragePtr tryGetDestinationOfNewBuffer(const ASTStorage & storage, const ContextPtr & context)
+{
+    if (!storage.engine || storage.engine->name != "Buffer" || !storage.engine->arguments || storage.engine->arguments->children.size() < 2)
+        return nullptr;
+    const auto & arguments = storage.engine->arguments->children;
+    const auto database = evaluateConstantExpressionForDatabaseName(arguments[0]->clone(), context);
+    const auto table = evaluateConstantExpressionOrIdentifierAsLiteral(arguments[1]->clone(), context);
+    const auto table_name = checkAndGetLiteralArgument<String>(table, "destination_table");
+    if (table_name.empty())
+        return nullptr;
+    return DatabaseCatalog::instance().tryGetTable({checkAndGetLiteralArgument<String>(database, "destination_database"), table_name}, context);
+}
+
+/// Whether rows that are inserted into this table reach a `SharedMergeTree`, also through other tables and the views of these tables.
+/// `Distributed` is left out: whatever the engine behind it is, it gets the rows once from each server that inserts them.
+bool passesRowsToSharedMergeTree(const StoragePtr & first, const ContextPtr & context)
+{
+    /// All tables that the rows go through, each one only once, because `Buffer` tables can lead back to each other.
+    VectorWithMemoryTracking<StoragePtr> tables;
+    auto add = [&](const StoragePtr & table)
+    {
+        if (table && std::ranges::find(tables, table) == tables.end())
+            tables.push_back(table);
+    };
+
+    add(first);
+    for (size_t i = 0; i < tables.size(); ++i)
+    {
+        const StoragePtr table = tables[i];
+        if (const auto alias = castStorage<StorageAlias>(table, DeferredTable::Load))
+        {
+            add(alias->tryGetTargetTable());
+        }
+        else if (const auto buffer = castStorage<StorageBuffer>(table, DeferredTable::Load))
+        {
+            add(buffer->getDestinationTable());
+        }
+        else if (const auto view = castStorage<StorageMaterializedView>(table, DeferredTable::Load))
+        {
+            add(view->tryGetTargetTable());
+        }
+        else if (const auto time_series = castStorage<StorageTimeSeries>(table, DeferredTable::Load))
+        {
+            for (auto kind : StorageTimeSeries::getTargetKinds())
+                if (time_series->hasTarget(kind))
+                    add(time_series->tryGetTargetTable(kind, context));
+        }
+        else if (table->isSharedStorage())
+        {
+            return true;
+        }
+
+        for (const auto & view_id : DatabaseCatalog::instance().getDependentViews(table->getStorageID()))
+            add(DatabaseCatalog::instance().tryGetTable(view_id, context));
+    }
+    return false;
+}
+
+/// Whether the rows of `AS SELECT` or `POPULATE` go to a `SharedMergeTree`: the new table, one of its inner tables, or a table that exists.
 bool fillsSharedMergeTree(const ASTCreateQuery & create, const ContextPtr & context)
 {
     auto is_shared = [](const ASTStorage & storage)
@@ -2837,7 +2900,7 @@ bool fillsSharedMergeTree(const ASTCreateQuery & create, const ContextPtr & cont
         return storage.engine && storage.engine->name.starts_with("Shared") && storage.engine->name.ends_with("MergeTree");
     };
 
-    if (create.storage && is_shared(*create.storage))
+    if (create.storage && (is_shared(*create.storage) || passesRowsToSharedMergeTree(tryGetDestinationOfNewBuffer(*create.storage, context), context)))
         return true;
     if (!create.targets)
         return false;
@@ -2845,13 +2908,11 @@ bool fillsSharedMergeTree(const ASTCreateQuery & create, const ContextPtr & cont
         if (is_shared(*inner_table_engine))
             return true;
 
-    if (!create.hasTargetTableID(ViewTarget::To))
-        return false;
-    auto target_id = create.getTargetTableID(ViewTarget::To);
-    if (target_id.database_name.empty())
-        target_id.database_name = create.getDatabase();
-    const auto target = DatabaseCatalog::instance().tryGetTable(target_id, context);
-    return target && target->isSharedStorage();
+    /// The table after `TO`, or the targets of a `TimeSeries` table.
+    for (const auto & target : create.targets->targets)
+        if (target.table_id && passesRowsToSharedMergeTree(DatabaseCatalog::instance().tryGetTable(target.table_id, context), context))
+            return true;
+    return false;
 }
 
 /// Blocks dictionary creation in case `enable_xgboost` is disabled, or when ClickHouse wasn't built
