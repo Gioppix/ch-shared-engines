@@ -41,10 +41,11 @@ function refused()
 sql "CREATE TABLE source (k UInt64) ENGINE = Memory AS $rows"
 sql "CREATE TABLE target (k UInt64) ENGINE = SharedMergeTree('$path/target', '1') ORDER BY k $settings"
 
-echo "-- a Buffer in front of it: a new one, one that exists, and one behind another one"
+echo "-- a Buffer in front of it: a new one, the inner table of a view, one that exists, and one behind another one"
 sql "CREATE TABLE near ENGINE = Buffer(currentDatabase(), target, $buffer)"
 sql "CREATE TABLE far ENGINE = Buffer(currentDatabase(), near, $buffer)"
 refused "CREATE TABLE new_target $cluster ENGINE = Buffer($CLICKHOUSE_DATABASE, target, $buffer) AS $rows"
+refused "CREATE MATERIALIZED VIEW view_buffer $cluster (k UInt64) ENGINE = Buffer($CLICKHOUSE_DATABASE, target, $buffer) POPULATE AS SELECT k FROM source"
 refused "CREATE TABLE new_near $cluster ENGINE = Buffer('$CLICKHOUSE_DATABASE', 'near', $buffer) AS $rows"
 refused "CREATE MATERIALIZED VIEW view_far $cluster TO far POPULATE AS SELECT k FROM source"
 

@@ -2895,17 +2895,19 @@ bool passesRowsToSharedMergeTree(const StoragePtr & first, const ContextPtr & co
 /// Whether the rows of `AS SELECT` or `POPULATE` go to a `SharedMergeTree`: the new table, one of its inner tables, or a table that exists.
 bool fillsSharedMergeTree(const ASTCreateQuery & create, const ContextPtr & context)
 {
-    auto is_shared = [](const ASTStorage & storage)
+    auto fills_shared = [&](const ASTStorage & new_table)
     {
-        return storage.engine && storage.engine->name.starts_with("Shared") && storage.engine->name.ends_with("MergeTree");
+        if (new_table.engine && new_table.engine->name.starts_with("Shared") && new_table.engine->name.ends_with("MergeTree"))
+            return true;
+        return passesRowsToSharedMergeTree(tryGetDestinationOfNewBuffer(new_table, context), context);
     };
 
-    if (create.storage && (is_shared(*create.storage) || passesRowsToSharedMergeTree(tryGetDestinationOfNewBuffer(*create.storage, context), context)))
+    if (create.storage && fills_shared(*create.storage))
         return true;
     if (!create.targets)
         return false;
     for (const auto & inner_table_engine : create.targets->getInnerEngines())
-        if (is_shared(*inner_table_engine))
+        if (fills_shared(*inner_table_engine))
             return true;
 
     /// The table after `TO`, or the targets of a `TimeSeries` table.
