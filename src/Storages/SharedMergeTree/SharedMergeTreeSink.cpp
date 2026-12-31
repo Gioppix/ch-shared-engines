@@ -296,12 +296,12 @@ void SharedMergeTreeSink::finishDelayedParts()
     });
 
     const auto query_status = context->getProcessListElement();
-    std::optional<Int64> last_entry;
+    bool is_any_committed = false;
     for (auto & new_part : new_parts)
     {
         if (storage.hasTableSizeLimits())
         {
-            /// The parts that this insert has added before count too.
+            /// The parts that this insert has added before count too, also those of earlier blocks.
             if (last_entry)
                 storage.updater->tryWaitForEntry(*last_entry, max_wait_before_size_check_ms);
             storage.checkTableSizeLimits(context);
@@ -332,6 +332,7 @@ void SharedMergeTreeSink::finishDelayedParts()
                 {
                     last_entry = *entry;
                     is_committed = true;
+                    is_any_committed = true;
                     break;
                 }
                 if (!removeDuplicates(new_part, std::get<Strings>(result)) || !upload(new_part))
@@ -359,7 +360,7 @@ void SharedMergeTreeSink::finishDelayedParts()
         });
     }
 
-    if (last_entry)
+    if (is_any_committed)
         storage.updater->tryWaitForEntry(*last_entry, max_wait_for_own_entry_ms);
 
     for (auto & new_part : new_parts)

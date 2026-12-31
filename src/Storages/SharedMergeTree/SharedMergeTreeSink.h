@@ -117,6 +117,8 @@ private:
     /// If the table was altered since the query has begun: the newest version for which the parts of this query were found good.
     std::optional<Int32> checked_metadata_version;
     std::vector<NewPart> delayed_parts;
+    /// The log entry of the last part that this insert has added.
+    std::optional<Int64> last_entry;
 };
 
 }

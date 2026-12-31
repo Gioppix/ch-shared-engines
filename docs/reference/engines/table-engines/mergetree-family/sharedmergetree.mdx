@@ -97,7 +97,7 @@ ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout =
 
 ### Inserts during an ALTER {#inserts-during-an-alter}
 
-An `ALTER` that rewrites parts or changes a `TTL` stops the inserts that are running at this moment. They end with `METADATA_MISMATCH` and have to be repeated. Other changes, such as `ADD COLUMN`, `UPDATE` or `DELETE`, do not disturb them.
+An `ALTER` that rewrites parts or changes a `TTL` stops the inserts that are running at this moment. They end with `METADATA_MISMATCH` and have to be repeated. The blocks that a large insert has added before stay in the table, and the deduplication skips them if the insert is repeated. But if the `ALTER` has changed the type of a column of the insert, it does not recognize them, so delete these rows first. Other changes, such as `ADD COLUMN`, `UPDATE` or `DELETE`, do not disturb them.
 
 **With `async_insert = 1` and `wait_for_async_insert = 0`, no client gets this error, and the rows are lost.** So use `wait_for_async_insert = 1`, the default, or stop these inserts before such an `ALTER`, and then run `SYSTEM FLUSH ASYNC INSERT QUEUE` on each server, because the rows can still be in its queue. `system.asynchronous_insert_log` shows the inserts that have failed, if this log is enabled on the server.
 
@@ -296,6 +296,8 @@ If data was dropped by mistake, or if you suspect that something deletes too muc
 
 For the objects of a dropped table, only the first and the third step count.
 
+`system.remote_data_paths` does not show the objects of a `SharedMergeTree` table, because the table has no metadata files on the disk of the server.
+
 While the deletion is stopped, the log of each table in ClickHouse Keeper grows with each merge. So do not leave it like that for more than a few days: in the end, [inserts are refused](#when-inserts-are-delayed-or-refused).
 
 ## When inserts are delayed or refused {#when-inserts-are-delayed-or-refused}
@@ -317,7 +319,7 @@ Merges, `DROP PARTITION` and queries go on. The error message says what holds ba
 
 Inserts are accepted again as soon as the log is short enough. Nothing has to be restarted.
 
-The settings `max_table_size_rows`, `max_table_size_bytes_compressed` and `max_table_size_bytes_uncompressed` of the table also refuse inserts, with `TABLE_SIZE_LIMIT_EXCEEDED`. An insert is checked before each part that it adds. So the parts before the error stay in the table, and the table can exceed the limit by one part, or by more if several inserts run at the same time. `ATTACH PARTITION ... FROM`, `REPLACE PARTITION` and `MOVE PARTITION ... TO TABLE` are refused as a whole before they copy anything, unless they add no more than they replace. The limits do not stop merges, mutations and `RESTORE`. In a `Replicated` database with several shards, these statements for partitions check only the shard of the server that you are connected to.
+The settings `max_table_size_rows`, `max_table_size_bytes_compressed` and `max_table_size_bytes_uncompressed` of the table also refuse inserts, with `TABLE_SIZE_LIMIT_EXCEEDED`. An insert is checked before each part that it adds. So the parts before the error stay in the table, and the table can exceed the limit by one part, or by more if several inserts run at the same time. `ATTACH PARTITION ... FROM`, `REPLACE PARTITION` and `MOVE PARTITION ... TO TABLE` are refused before they copy anything of the partition, unless they add no more than they replace. With `ATTACH PARTITION ALL FROM`, the partitions before the refused one stay attached. The limits do not stop merges, mutations and `RESTORE`. In a `Replicated` database with several shards, these statements for partitions check only the shard of the server that you are connected to.
 
 ## Recover tables after ClickHouse Keeper has lost its data {#recover-tables}
 
