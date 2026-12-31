@@ -2893,7 +2893,7 @@ bool passesRowsToSharedMergeTree(const StoragePtr & first, const ContextPtr & co
 }
 
 /// Whether the rows of `AS SELECT` or `POPULATE` go to a `SharedMergeTree`: the new table, one of its inner tables, or a table that exists.
-bool fillsSharedMergeTree(const ASTCreateQuery & create, const ContextPtr & context)
+bool fillsSharedMergeTree(const ASTCreateQuery & create, const DatabasePtr & database, const ContextPtr & context)
 {
     auto fills_shared = [&](const ASTStorage & new_table)
     {
@@ -2904,6 +2904,18 @@ bool fillsSharedMergeTree(const ASTCreateQuery & create, const ContextPtr & cont
 
     if (create.storage && fills_shared(*create.storage))
         return true;
+
+    auto passes_on = [&](const StorageID & table_id)
+    {
+        return passesRowsToSharedMergeTree(DatabaseCatalog::instance().tryGetTable(table_id, context), context);
+    };
+
+    /// The views of a dropped table with the same name are still there. If the database has no UUIDs, they get the rows of the new table, too.
+    /// Otherwise the rows go to a table with a temporary name first.
+    if (!create.is_materialized_view && database && database->getUUID() == UUIDHelpers::Nil
+        && std::ranges::any_of(DatabaseCatalog::instance().getDependentViews({create.getDatabase(), create.getTable()}), passes_on))
+        return true;
+
     if (!create.targets)
         return false;
     for (const auto & inner_table_engine : create.targets->getInnerEngines())
@@ -2912,7 +2924,7 @@ bool fillsSharedMergeTree(const ASTCreateQuery & create, const ContextPtr & cont
 
     /// The table after `TO`, or the targets of a `TimeSeries` table.
     for (const auto & target : create.targets->targets)
-        if (target.table_id && passesRowsToSharedMergeTree(DatabaseCatalog::instance().tryGetTable(target.table_id, context), context))
+        if (target.table_id && passes_on(target.table_id))
             return true;
     return false;
 }
@@ -3435,7 +3447,7 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
     const bool is_for_several_servers = !create.cluster.empty() || getContext()->isDDLOrOnClusterInternal()
         || (database && database->getEngineName() == "Replicated");
     if (is_for_several_servers && !is_restore_from_backup && !getContext()->getZooKeeperMetadataTransaction()
-        && create.isCreateQueryWithImmediateInsertSelect() && fillsSharedMergeTree(create, getContext()))
+        && create.isCreateQueryWithImmediateInsertSelect() && fillsSharedMergeTree(create, database, getContext()))
     {
         std::string_view way = "Create the table empty, for example with EMPTY AS SELECT";
         if (create.is_materialized_view)

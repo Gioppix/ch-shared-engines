@@ -14,6 +14,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 replicated="${CLICKHOUSE_DATABASE}_replicated"
+memory="${CLICKHOUSE_DATABASE}_memory"
 cluster="ON CLUSTER test_shard_localhost"
 settings="SETTINGS storage_policy = 's3_cache'"
 buffer="1, 100, 100, 100000, 100000, 100000000, 100000000"
@@ -75,8 +76,15 @@ sql "CREATE DATABASE $replicated ENGINE = Replicated('$path/replicated', 's1', '
 refused "CREATE TABLE $replicated.new_series $targets AS $series"
 refused "CREATE TABLE $replicated.new_buffer ENGINE = Buffer($CLICKHOUSE_DATABASE, target, $buffer) AS $rows"
 
+echo "-- a view that is left from a dropped table with the name of the new one"
+sql "CREATE DATABASE $memory ENGINE = Memory"
+sql "CREATE TABLE $memory.new_again (k UInt64) ENGINE = Memory"
+sql "CREATE MATERIALIZED VIEW waits_for_table TO target AS SELECT k FROM $memory.new_again"
+sql "DROP TABLE $memory.new_again"
+refused "CREATE TABLE $memory.new_again $cluster ENGINE = Memory AS $rows"
+
 echo "-- nothing was created or filled"
-sql "SELECT count() FROM system.tables WHERE database IN ('$CLICKHOUSE_DATABASE', '$replicated') AND match(name, '^(new|view)_')"
+sql "SELECT count() FROM system.tables WHERE database IN ('$CLICKHOUSE_DATABASE', '$replicated', '$memory') AND match(name, '^(new|view)_')"
 sql "SELECT (SELECT count() FROM target), (SELECT count() FROM of_server), (SELECT count() FROM ts_samples), (SELECT count() FROM timeSeriesSamples(inner_tables))"
 
 echo "-- the way in the message"
@@ -93,6 +101,18 @@ sql "CREATE TABLE plain_buffer $cluster ENGINE = Buffer($CLICKHOUSE_DATABASE, pl
 sql "OPTIMIZE TABLE plain_buffer"
 sql "SELECT count() FROM plain"
 
+echo "-- a view that is left does not get the rows: the table has a temporary name first, or the new one is a view itself"
+sql "CREATE TABLE of_view (k UInt64) ENGINE = SharedMergeTree('$path/of_view', '1') ORDER BY k $settings"
+sql "CREATE TABLE again (k UInt64) ENGINE = Memory"
+sql "CREATE MATERIALIZED VIEW waits_for_again TO of_view AS SELECT k FROM again"
+sql "DROP TABLE again SYNC"
+sql "CREATE TABLE again $cluster ENGINE = Memory AS $rows"
+sql "CREATE MATERIALIZED VIEW $memory.again ENGINE = Memory AS SELECT k FROM source"
+sql "CREATE MATERIALIZED VIEW waits_for_view TO of_view AS SELECT k FROM $memory.again"
+sql "DROP TABLE $memory.again"
+sql "CREATE MATERIALIZED VIEW $memory.again $cluster ENGINE = Memory POPULATE AS SELECT k FROM source"
+sql "SELECT (SELECT count() FROM again), (SELECT count() FROM $memory.again), (SELECT count() FROM of_view)"
+
 echo "-- two views that lead back to the first table"
 sql "CREATE TABLE ring_1 (k UInt64) ENGINE = MergeTree ORDER BY k"
 sql "CREATE TABLE ring_2 (k UInt64) ENGINE = MergeTree ORDER BY k"
@@ -101,3 +121,4 @@ sql "CREATE MATERIALIZED VIEW ring_back TO ring_1 AS SELECT k FROM ring_2"
 sql "CREATE MATERIALIZED VIEW ring_view $cluster TO ring_1 POPULATE AS SELECT k FROM source" | grep -o "(TOO_DEEP_RECURSION)" | head -1
 
 sql "DROP DATABASE $replicated SYNC"
+sql "DROP DATABASE $memory"

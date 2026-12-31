@@ -12,6 +12,8 @@ without POPULATE
 -- Replicated database
 EMPTY AS SELECT
 EMPTY AS SELECT
+-- a view that is left from a dropped table with the name of the new one
+EMPTY AS SELECT
 -- nothing was created or filled
 0
 0	0	0	0
@@ -20,5 +22,7 @@ EMPTY AS SELECT
 -- one server, and tables that every server has for itself
 10
 10
+-- a view that is left does not get the rows: the table has a temporary name first, or the new one is a view itself
+10	10	0
 -- two views that lead back to the first table
 (TOO_DEEP_RECURSION)
