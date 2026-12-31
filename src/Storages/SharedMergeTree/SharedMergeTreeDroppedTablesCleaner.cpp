@@ -100,9 +100,12 @@ public:
 
     void wakeup() { task->schedule(); }
 
+    /// Does not wait. The request that is under way is the last one.
+    void beginToStop() { stopped = true; }
+
     void stop()
     {
-        stopped = true;
+        beginToStop();
         task->deactivate();
     }
 
@@ -752,6 +755,11 @@ void SharedMergeTreeDroppedTablesCleaner::shutdown()
         stopping.swap(workers);
         stopping_signs.swap(signs_of_life);
     }
+    /// Each can wait for a request that the object storage does not answer. So they all begin to stop before the first one is waited for.
+    for (const auto & [_, worker] : stopping)
+        worker->beginToStop();
+    for (const auto & [_, sign] : stopping_signs)
+        sign->beginToStop();
     for (const auto & [_, worker] : stopping)
         worker->stop();
     for (const auto & [_, sign] : stopping_signs)

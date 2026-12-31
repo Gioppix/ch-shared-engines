@@ -583,8 +583,10 @@ def test_server_stops_without_the_object_storage():
         node1.query("DROP TABLE stays SYNC")
         # Only new lines, because another test has left some.
         node1.wait_for_log_line("Failed to make request to: .*recovery_cross", timeout=120, look_behind_lines=0)
-        assert node1.stop_clickhouse(stop_wait_sec=60), "The server did not stop by itself"
+        # The tasks wait for one request each at most, which takes up to 30 seconds. Without that, it would be 500 requests.
+        assert node1.stop_clickhouse(stop_wait_sec=180), "The server did not stop by itself"
     node1.start_clickhouse()
+    node2.query("DROP TABLE stays SYNC")
 
 
 def test_statement_after_the_database_was_restored():

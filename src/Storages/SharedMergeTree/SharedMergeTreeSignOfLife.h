@@ -43,6 +43,8 @@ public:
     /// A table with recovery is in use.
     void begin();
 
+    /// Does not wait. The request that is under way is the last one.
+    void beginToStop() { stopped = true; }
     void stop();
 
     /// Whose turn it is. Every server looks once in a period.

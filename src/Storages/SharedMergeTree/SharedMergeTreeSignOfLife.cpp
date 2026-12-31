@@ -109,7 +109,7 @@ void SharedMergeTreeSignOfLife::begin()
 
 void SharedMergeTreeSignOfLife::stop()
 {
-    stopped = true;
+    beginToStop();
     task->deactivate();
 }
 
