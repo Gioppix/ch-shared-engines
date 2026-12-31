@@ -48,6 +48,7 @@ function find_directory()
 function damage()
 {
     read -r name content < <(sql "SELECT _file, base64Encode(x) FROM $(objects "$1" RawBLOB 'x String') ORDER BY _file DESC LIMIT 1")
+    [[ -n $name ]] || echo "there is no object $1"
     write "replaceOne(base64Decode('$content'), '\n', '\n\n')"
 }
 
@@ -83,7 +84,6 @@ create t t
 find_directory t
 sql "INSERT INTO t SELECT number FROM numbers(10)"
 # When it returns, the object storage has the log up to it, and Keeper knows that.
-sql "ALTER TABLE t MODIFY COMMENT 'a'"
 sql "ALTER TABLE t ADD COLUMN a UInt64"
 
 echo "-- the newest delta is damaged, and the session is new"
@@ -153,10 +153,11 @@ sql "SELECT count() FROM t_2"
 echo "-- a table is dropped although its newest delta is damaged"
 create without_rows without_rows
 find_directory without_rows
-sql "ALTER TABLE without_rows MODIFY COMMENT 'a'"
+sql "ALTER TABLE without_rows ADD COLUMN a UInt64"
 damage 'delta-*'
 sql "DETACH TABLE without_rows"
 sql "ATTACH TABLE without_rows"
+sql "SELECT state FROM system.shared_merge_tree_recoverable WHERE path = '$path/without_rows'"
 sql "DROP TABLE without_rows SYNC"
 sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'without_rows'"
 sql "SELECT count() FROM $(objects 'end' One 'x UInt8')"

@@ -47,6 +47,7 @@ function find_directory()
 function damage()
 {
     read -r name content < <(sql "SELECT _file, base64Encode(x) FROM $(objects "$1" RawBLOB 'x String') ORDER BY _file DESC LIMIT 1")
+    [[ -n $name ]] || echo "there is no object $1"
     write "replaceOne(base64Decode('$content'), '\n', '\n\n')"
 }
 
@@ -114,3 +115,6 @@ sql "SELECT count(), sum(v), sum(w) FROM t"
 sql "SELECT groupArray(name) FROM system.columns WHERE database = currentDatabase() AND table = 't'"
 sql "INSERT INTO t VALUES (102, 1, 1)"
 sql "SELECT count() FROM t"
+
+# The audit after the test expects the state of each segment.
+repair

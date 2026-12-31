@@ -14,5 +14,6 @@ recoverable	12
 recoverable	14
 14
 -- a table is dropped although its newest delta is damaged
+unknown
 0
 1
