@@ -228,7 +228,7 @@ std::vector<StorageTimeSeries::Target> StorageTimeSeries::buildTargets(
                     : ASTPtr{});
             createTimeSeriesInnerTable(
                 target.kind, target.table_id.uuid, *inner_columns, inner_engine, table_id, getTimeSeriesVersion(create_query), local_context,
-                is_restore_from_backup);
+                is_restore_from_backup, create_query.fillsNewTable());
         }
     }
 

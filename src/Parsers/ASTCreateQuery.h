@@ -155,9 +155,9 @@ public:
     /// former, and for `CREATE` the clause carries no meaning.
     bool has_uuid_clause : 1 = false;
     bool has_inner_uuid_clause : 1 = false; /// Parser saw an explicit `TO INNER UUID '...'` clause
-    /// The inner table of a view with `POPULATE`, whose definition does not say that the same statement also fills it.
-    /// Outside the tree hash and not formatted, because no query text can contain it.
-    bool is_filled_by_populate : 1 = false;
+    /// The inner table of a view with `POPULATE`, or of a `TimeSeries` table with `AS SELECT`. Its definition does not say that the same
+    /// statement also fills it. Outside the tree hash and not formatted, because no query text can contain it.
+    bool is_filled_by_outer_query : 1 = false;
     bool is_dictionary : 1 = false;        /// CREATE DICTIONARY
     bool attach_short_syntax : 1 = false;
     bool replace_table : 1 = false;

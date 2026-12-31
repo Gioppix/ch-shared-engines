@@ -1381,6 +1381,6 @@ bool ASTCreateQuery::isCreateQueryWithImmediateInsertSelect() const
 
 bool ASTCreateQuery::fillsNewTable() const
 {
-    return isCreateQueryWithImmediateInsertSelect() || (is_clone_as && !attach) || is_filled_by_populate;
+    return isCreateQueryWithImmediateInsertSelect() || (is_clone_as && !attach) || is_filled_by_outer_query;
 }
 }
