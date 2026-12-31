@@ -216,7 +216,7 @@ FROM system.replicas WHERE engine LIKE 'Shared%' AND is_readonly AND NOT endsWit
 SYSTEM RESTORE REPLICA db_broken_replicated_tables.events_1_205;
 ```
 
-     **Then decide about its last inserts, as in step 11, while it is still in this database.** They are detached parts there, the copy below does not take them along, and the `DROP` at the end deletes them. Go on only when `system.detached_parts` has none of this table any more. Then bring it back like this (tried on 2026-12-29, without such parts). If the path has no `{uuid}`, write another path into the `CREATE`. Compare the rows before the `DROP`:
+ **Then decide about its last inserts, as in step 11, while it is still in this database.** They are detached parts there, the copy below does not take them along, and the `DROP` at the end deletes them. Go on only when `system.detached_parts` has none of this table any more. Then bring it back like this (tried on 2026-12-29, without such parts). If the path has no `{uuid}`, write another path into the `CREATE`. Compare the rows before the `DROP`:
 
 ```sql
 CREATE TABLE db.events AS db_broken_replicated_tables.events_1_205;
@@ -233,7 +233,7 @@ DROP TABLE db_broken_replicated_tables.events_1_205;
 SELECT database, table, count() AS parts, sum(rows) AS rows FROM system.parts WHERE active AND engine LIKE 'Shared%' GROUP BY ALL;
 ```
 
-    `rows` can be smaller if a merge or a mutation has removed rows since. `count()` can be smaller too, because it leaves out rows of a lightweight `DELETE`. **This shows only that the list of the parts is complete, not that the objects are there:** `CHECK TABLE db.table` reads all of them, which takes as long as reading the whole table. Mutations that were running go on by themselves.
+`rows` can be smaller if a merge or a mutation has removed rows since. `count()` can be smaller too, because it leaves out rows of a lightweight `DELETE`. **This shows only that the list of the parts is complete, not that the objects are there:** `CHECK TABLE db.table` reads all of them, which takes as long as reading the whole table. Mutations that were running go on by themselves.
 11. **Decide about the last inserts, before the clients write again.** **Inserts of about the last 30 seconds before the loss are not in the table, also if they were confirmed. They come back only if you attach their parts in this step.** Nobody knows whether their clients got an answer, so they are offered as detached parts. If an `ALTER` was lost (step 8), repeat it first, **exactly as it was**. Parts that were written after a lost `ALTER` are attached without their indexes, projections and statistics. If the table has projections, run `MATERIALIZE PROJECTION` afterwards, otherwise these parts are never merged with others. A part whose rows are not in the order of the present sorting key is refused and stays detached.
 
 ```sql
@@ -251,18 +251,17 @@ FROM system.detached_parts WHERE reason LIKE 'unconfirmed%' ORDER BY modificatio
 ALTER TABLE db.table ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 1;
 ```
 
-    - **Never drop a part only because `ATTACH PART` was refused. Its rows can be confirmed inserts that are nowhere else.** Without the setting above, every part of this list is refused. After any other error, remove the cause and attach the part again, or leave it detached: that costs only its storage, but a dropped part does not come back. In a drill, a script that dropped what it could not attach lost 310 confirmed inserts of one table. Drop a part only in one of these cases:
-      - The refusal says that the table "knows all of its deduplication tokens".
-      - Its `reason` is `unconfirmed-duplicate`, and the same data cannot have been inserted twice on purpose.
-      - You have attached it, compared its rows as described below, and taken it out again.
+- **Never drop a part only because `ATTACH PART` was refused. Its rows can be confirmed inserts that are nowhere else.** Without the setting above, every part of this list is refused. After any other error, remove the cause and attach the part again, or leave it detached: that costs only its storage, but a dropped part does not come back. In a drill, a script that dropped what it could not attach lost 310 confirmed inserts of one table. Drop a part only in one of these two cases:
+  - The refusal says that the table "knows all of its deduplication tokens", or the `reason` is `unconfirmed-duplicate`, **and the same data cannot have been inserted twice on purpose.** The table knows an insert with the same data, and this part can be a second one that was confirmed too. If that is possible, attach it with `deduplicate_insert = 'disable'` in addition to the setting above, and compare the rows with your source.
+  - You have attached it, compared its rows as described below, and taken it out again.
 
 ```sql
 ALTER TABLE db.table DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
 
-      Drop them one by one. `DROP DETACHED PARTITION` also takes the parts that you have not looked at yet.
+  Drop them one by one. `DROP DETACHED PARTITION` also takes the parts that you have not looked at yet.
 
-    - **The setting is your confirmation that you look for double rows yourself.** The table forgets after a time which inserts were repeated. A detached part cannot be read, so attach first and look then. Before that, run `SYSTEM STOP MERGES db.table` on every server, otherwise a merge can take in the attached part, and you cannot take it out again. The attached part gets a new name, look for the newest one in `system.parts` (the highest block number, the second number in the name). This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
+- **The setting is your confirmation that you look for double rows yourself.** The table forgets after a time which inserts were repeated. A detached part cannot be read, so attach first and look then. Before you attach the first part, run `SYSTEM STOP MERGES db.table` on every server, otherwise a merge can take in the attached part, and you cannot take it out again. The attached part gets a new name, look for the newest one in `system.parts` (the highest block number, the second number in the name). This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
 
 ```sql
 SELECT sum(here) AS rows_of_part, sumIf(here, elsewhere >= here) AS rows_twice FROM
@@ -272,9 +271,9 @@ SELECT sum(here) AS rows_of_part, sumIf(here, elsewhere >= here) AS rows_twice F
 );
 ```
 
-      **Only if both numbers are the same,** take the part out with `ALTER TABLE db.table DETACH PART 'its new name'` and drop it. Then run the query again before you take out the next one: if two attached parts have the same rows, each of them looks like the double of the other, and one has to stay. Rows that your source has twice are counted too.
+  **Only if both numbers are the same,** take the part out with `ALTER TABLE db.table DETACH PART 'its new name'` and drop it. Then run the query again before you take out the next one: if two attached parts have the same rows, each of them looks like the double of the other, and one has to stay. Rows that your source has twice are counted too.
 
-      **If only some rows are there twice,** replace the part by the rows that are missing without it. Do this while the merges are stopped, because a merge changes the name of the part. It works on one server and does not reach materialized views again:
+  **If only some rows are there twice,** replace the part by the rows that are missing without it. Do this while the merges are stopped, because a merge changes the name of the part. It works on one server and does not reach materialized views again:
 
 ```sql
 CREATE TABLE only_here AS db.table ENGINE = MergeTree PARTITION BY ... ORDER BY ...;  -- the same keys and TTL as the table
@@ -289,19 +288,19 @@ ALTER TABLE db.table ATTACH PARTITION ALL FROM only_here;
 DROP TABLE only_here;
 ```
 
-      Compare the number of rows, and only then drop the detached part.
+  Compare the number of rows, and only then drop the detached part.
 
-      **`DETACH PART` makes the table forget this insert,** in both cases above. A client that repeats it later doubles its rows. So if a client still has the data and will repeat it, let only this client in and do that first, and only then take the part out or replace it.
-      At the end, run `SYSTEM START MERGES db.table` on every server.
-    - **`INSERT_WAS_DEDUPLICATED`** has two meanings, so read the message:
-      - *It "knows all of its deduplication tokens":* the table has the rows already. Drop the part.
-      - *It "knows 1 of its 2", for example:* **do not drop the part.** With asynchronous inserts, one part has rows of several clients, and only some of them have repeated theirs. The rows of the others are only here. Attach the part with `SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable'`, and replace it by its missing rows as described above.
-      - Never put `deduplicate_insert = 'disable'` into a script for all parts. It also attaches those whose rows are all there.
-    - **`SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines:** the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
-    - **If a client repeats its insert after the part was attached,** the table recognizes it, as long as the part was not detached again and the table keeps the tokens: the last 10,000 of the whole table (`replicated_deduplication_window`), and one hour at most (`replicated_deduplication_window_seconds`). An insert has one token for each block and partition, and an asynchronous one has one for each client, so on a busy table this can be minutes. If clients have written already, the other order works as well, for the same time.
-    - **Never recognized:** a repeated `INSERT ... SELECT` without `ORDER BY ALL` or a token of its own (`insert_deduplication_token`), an insert without deduplication, and a client that puts the rows into other blocks when it repeats them. There, only comparing the rows helps.
-    - **Inserts whose objects are missing or damaged** are not offered. The log of the server that has run `SYSTEM RESTORE REPLICA` names them: look for "Leaving out the insert". What is left of them stays in the bucket.
-    - Nothing here can name an insert that never reached the bucket. So compare the newest rows with their source.
+  **`DETACH PART` makes the table forget this insert,** in both cases above. A client that repeats it later doubles its rows. So if a client still has the data and will repeat it, let only this client in and do that first, and only then take the part out or replace it.
+  At the end, run `SYSTEM START MERGES db.table` on every server.
+- **`INSERT_WAS_DEDUPLICATED`** has two meanings, so read the message:
+  - *It "knows all of its deduplication tokens":* the table has an insert with the same data. Drop the part if the same data cannot have been inserted twice on purpose, see above.
+  - *It "knows 1 of its 2", for example:* **do not drop the part.** With asynchronous inserts, one part has rows of several clients, and only some of them have repeated theirs. The rows of the others are only here. Attach the part with `SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable'`, and replace it by its missing rows as described above.
+  - Never put `deduplicate_insert = 'disable'` into a script for all parts. It also attaches those whose rows are all there.
+- **`SharedSummingMergeTree`, `SharedAggregatingMergeTree` and the collapsing engines:** the query does not find double rows if the rows of the table were merged since. The same holds for rows that a mutation has changed. Compare the sums with your source there, and if you cannot do that, leave the part detached.
+- **If a client repeats its insert after the part was attached,** the table recognizes it, as long as the part was not detached again and the table keeps the tokens: the last 10,000 of the whole table (`replicated_deduplication_window`), and one hour at most (`replicated_deduplication_window_seconds`). An insert has one token for each block and partition, and an asynchronous one has one for each client, so on a busy table this can be minutes. If clients have written already, the other order works as well, for the same time.
+- **Never recognized:** a repeated `INSERT ... SELECT` without `ORDER BY ALL` or a token of its own (`insert_deduplication_token`), an insert without deduplication, and a client that puts the rows into other blocks when it repeats them. There, only comparing the rows helps.
+- **Inserts whose objects are missing or damaged** are not offered. The log of the server that has run `SYSTEM RESTORE REPLICA` names them: look for "Leaving out the insert". What is left of them stays in the bucket.
+- Nothing here can name an insert that never reached the bucket. So compare the newest rows with their source.
 
 ### Finish
 
