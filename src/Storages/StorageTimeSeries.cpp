@@ -200,6 +200,16 @@ Strings StorageTimeSeries::getInnerTableNames(const ASTCreateQuery & create_quer
     return names;
 }
 
+Strings StorageTimeSeries::getPossibleInnerTableNames(const ASTStorage & engine, const StorageID & table_id)
+{
+    ASTCreateQuery create_query;
+    create_query.set(create_query.storage, engine.clone());
+    Strings names;
+    for (auto target_kind : getTargetKinds())
+        names.push_back(getTimeSeriesInnerTableName(target_kind, table_id, getTimeSeriesVersion(create_query)));
+    return names;
+}
+
 
 std::vector<StorageTimeSeries::Target> StorageTimeSeries::buildTargets(
     const ASTCreateQuery & create_query,

@@ -2848,14 +2848,13 @@ CurrentDatabaseOfServers getCurrentDatabaseOfServers(const ASTCreateQuery & crea
 {
     if (database && database->getEngineName() == "Replicated")
     {
-        /// The servers execute the statement with this database as the current one, whatever the current one of the session is. The setting
-        /// `database` of the session is not sent to them, but the one of the statement is, and it wins.
+        /// The servers execute the statement with this database as the current one, whatever the current one of the session is. This also
+        /// replaces the setting `database` of the session or of a profile, but the one of the statement is applied later, and it wins.
         auto servers_context = Context::createCopy(context);
         servers_context->setCurrentDatabase(database->getDatabaseName());
-        servers_context->setSetting("database", String{});
         if (create.select)
             InterpreterSetQuery::applySettingsFromQuery(create.select->clone(), servers_context);
-        if (const String & from_statement = servers_context->getSettingsRef()[Setting::database]; !from_statement.empty())
+        if (const String from_statement = servers_context->getSettingsRef()[Setting::database]; !from_statement.empty())
             servers_context->setCurrentDatabase(from_statement);
         return {servers_context, servers_context->getCurrentDatabase()};
     }
@@ -2944,6 +2943,15 @@ bool fillsSharedMergeTree(const ASTCreateQuery & create, const DatabasePtr & dat
     if (create.storage && fills_shared(*create.storage))
         return true;
 
+    /// A view knows only that its inner table is a `TimeSeries` table. The inner tables of that one are defined when it is created, and the
+    /// setting `default_table_engine` chooses their engines.
+    const auto * inner_time_series = create.is_materialized_view ? create.getTargetInnerEngine(ViewTarget::To) : nullptr;
+    if (inner_time_series && (!inner_time_series->engine || inner_time_series->engine->name != "TimeSeries"))
+        inner_time_series = nullptr;
+    if (inner_time_series
+        && SettingFieldDefaultTableEngine(context->getSettingsRef()[Setting::default_table_engine].value).toString().starts_with("Shared"))
+        return true;
+
     auto passes_on = [&](const StorageID & table_id)
     {
         return passesRowsToSharedMergeTree(DatabaseCatalog::instance().tryGetTable(table_id, context), context);
@@ -2951,13 +2959,18 @@ bool fillsSharedMergeTree(const ASTCreateQuery & create, const DatabasePtr & dat
 
     /// The views of a dropped table with the same name are still there. If the database has no UUIDs, they get the rows of the new table, too.
     /// Otherwise the rows go to a table with a temporary name first. A new view fills its inner table, and only the views of that one get the rows.
-    /// The rows of a `TimeSeries` table also go to its inner tables.
+    /// The rows of a `TimeSeries` table also go to its inner tables. It can be the inner table of a view, too.
     if (database && database->getUUID() == UUIDHelpers::Nil && !create.hasTargetTableID(ViewTarget::To))
     {
         const StorageID new_table{create.getDatabase(), create.getTable()};
         Strings filled{new_table.table_name};
         if (create.is_materialized_view)
-            filled = {StorageMaterializedView::generateInnerTableName(new_table)};
+        {
+            const StorageID inner_table{new_table.database_name, StorageMaterializedView::generateInnerTableName(new_table)};
+            filled = {inner_table.table_name};
+            if (inner_time_series)
+                filled.append_range(StorageTimeSeries::getPossibleInnerTableNames(*inner_time_series, inner_table));
+        }
         else if (create.is_time_series_table)
             filled.append_range(StorageTimeSeries::getInnerTableNames(create, new_table));
         for (const auto & name : filled)

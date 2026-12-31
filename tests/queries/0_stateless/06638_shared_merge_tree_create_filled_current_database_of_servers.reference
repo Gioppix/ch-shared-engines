@@ -11,4 +11,8 @@ refused
 refused
 -- the new table has no inner table for recent samples
 10	0
+-- the inner table of a view is a TimeSeries table
+refused
+refused
+1	0
 10
