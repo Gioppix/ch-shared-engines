@@ -178,9 +178,14 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
         checkLifetimeWithRecovery(*new_settings);
     SharedMergeTree::checkAlterOfDerivedData(commands, *old_metadata, new_metadata, query_context);
 
-    /// The disk is a part of the table: all replicas have to use the same object storage.
-    if ((*new_settings)[MergeTreeSetting::storage_policy].value != (*old_settings)[MergeTreeSetting::storage_policy].value
-        || (*new_settings)[MergeTreeSetting::disk].value != (*old_settings)[MergeTreeSetting::disk].value)
+    /// The disk is a part of the table: all replicas have to use the same object storage. The policy does not count if the table has a `disk`,
+    /// see `getStoragePolicy`. Then it can be the default of this server in the new settings only, because loading a table resets it.
+    auto get_storage = [](const MergeTreeSettings & settings)
+    {
+        const auto & disk = settings[MergeTreeSetting::disk];
+        return std::make_pair(disk.changed, disk.changed ? disk.value : settings[MergeTreeSetting::storage_policy].value);
+    };
+    if (get_storage(*new_settings) != get_storage(*old_settings))
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "{} does not support a change of its storage policy or its disk", getName());
 
     /// These two are in the structure of the table in Keeper. With another value, this server could not attach the table again.
