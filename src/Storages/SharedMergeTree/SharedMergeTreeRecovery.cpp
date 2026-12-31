@@ -742,7 +742,9 @@ void SharedMergeTreeRecovery::setDamagedObject(const String & name)
     if (damaged_object == name)
         return;
     damaged_object = name;
-    damaged_since_ms = timeInMilliseconds(std::chrono::system_clock::now());
+    /// If two objects are damaged, one server can find them in turn.
+    if (!damaged_since_ms)
+        damaged_since_ms = timeInMilliseconds(std::chrono::system_clock::now());
 }
 
 void SharedMergeTreeRecovery::lookAtDamagedObject(const Joined & current)

@@ -93,7 +93,7 @@ Whoever only needs the end, as each new session of a replica, does not read all 
 
 - Queries, inserts, merges, new replicas, copies of partitions and `DROP TABLE` work, and deltas are written. So statements that wait for the object storage return.
 - No base is written, because that reads the whole chain. So nothing older is deleted either. No sweep deletes objects that seem to belong to nobody.
-- The delay grows from the moment when the damage was found, and the log names the object once in each session. The same if a writer of a base finds a damaged object that is older. The server looks at this object again every ten periods.
+- The delay grows from the moment when the damage was found, and the log names the object once in each session. The same if a writer of a base finds a damaged object that is older. The server looks at this object again every ten periods. **Only the server that has found the damage shows it, and only until it restarts or attaches the table again.** A new session reads nothing but the last object, and that can be a newer delta. Then the next writer of a base finds the damage again, which can take 1,000 entries. `system.shared_merge_tree_recoverable` reads everything, so it always shows whether the table can be recovered.
 
 **A damaged delta that begins at the position of Keeper or after it stops the table.** It can have entries that Keeper has lost, and nobody can tell. The error says what an operator can do. **A missing object stops it, too:** then it can also be another or an older bucket, and the names prove nothing. The same for a damaged `start`, `generation` or `end`, because these decide something. They have a few known values, so an operator can write them by hand.
 

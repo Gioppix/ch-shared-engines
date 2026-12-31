@@ -592,10 +592,12 @@ void removeReplacedRecoveryObjects(
         if (state.generation == generation && state.position < beginning.position && (!kept || state.position > *kept))
             kept = state.position;
     }
+    if (!kept)
+        return;
 
     /// After the kind, all of these names go on with the generation and the position, both with a fixed length.
     constexpr std::string_view delta_kind = "delta-";
-    const auto limit = getDeltaName(generation, kept.value_or(beginning.position)).substr(delta_kind.size());
+    const auto limit = getDeltaName(generation, *kept).substr(delta_kind.size());
     const auto prefix = limit.substr(0, limit.rfind('-') + 1);
     Names replaced;
     for (const auto & name : names)
