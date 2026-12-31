@@ -42,7 +42,7 @@ The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` d
 
 On one server, these statements only fill a table that they have created themselves. If there is a table at this path already, even an empty one, they are refused with the error `REPLICA_ALREADY_EXISTS`. Otherwise a statement that is repeated on another server would add its rows a second time. To add rows to such a table, create the replica with a plain `CREATE TABLE`, and then run `INSERT INTO ... SELECT`.
 
-If `CREATE TABLE ... AS SELECT` ends with an error, there is no table with this name afterwards. But the server keeps the unfinished one for 8 minutes, as after a `DROP TABLE` without `SYNC`. During this time, the statement is refused at the same path. If you run it with the setting `database_atomic_wait_for_drop_and_detach_synchronously = 1`, the unfinished table is gone after an error, and you can repeat the statement at once on any server.
+If `CREATE TABLE ... AS SELECT` ends with an error, there is no table with this name afterwards. But the server keeps the unfinished one for 8 minutes, as after a `DROP TABLE` without `SYNC`. During this time, the statement is refused at the same path. If you run it with the setting `database_atomic_wait_for_drop_and_detach_synchronously = 1`, the unfinished table is gone after an error, and you can repeat the statement at once on any server. If the server was killed during the statement, the unfinished table is still there after the restart, with a name that begins with `_tmp_replace_`. Drop it with `DROP TABLE ... SYNC`, and then repeat the statement.
 
 ## Remove a replica {#remove-a-replica}
 
