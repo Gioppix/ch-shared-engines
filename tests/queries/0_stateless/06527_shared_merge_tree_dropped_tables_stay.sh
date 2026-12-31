@@ -36,11 +36,11 @@ function wait_for()
     echo "timeout: $1"
 }
 
-# Sets `incarnation`.
+# Sets `incarnation`. Without recovery, because the number of objects would change with it.
 function create()
 {
     sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', 'r') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, shared_merge_tree_disable_merges_and_mutations_assignment = 1,
             min_bytes_for_wide_part = 1000000000, min_bytes_for_full_part_storage = 1000000000, min_rows_for_full_part_storage = 1000000000"
     sql "INSERT INTO $1 VALUES (1)"
     incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$1' AND name LIKE 'table-%'")
