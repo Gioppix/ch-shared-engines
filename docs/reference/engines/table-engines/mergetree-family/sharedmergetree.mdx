@@ -399,8 +399,15 @@ Do this before the clients write again. A detached part cannot be read, so attac
 
 ```sql
 ALTER TABLE events ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 1;
+```
+
+**Never drop a part only because `ATTACH PART` was refused. Its rows can be confirmed inserts that are nowhere else.** Without this setting, every one of these parts is refused. After any other error, remove the cause and attach the part again, or leave it detached, which costs only its storage. Drop a part only if the refusal says that the table "knows all of its deduplication tokens", if its reason is `unconfirmed-duplicate` and the same data cannot have been inserted twice on purpose, or if you have attached it, compared its rows as described below, and taken it out again:
+
+```sql
 ALTER TABLE events DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
+
+Drop the parts one by one. `DROP DETACHED PARTITION` also takes those that you have not looked at yet.
 
 Run `SYSTEM STOP MERGES events` on every server before that, and `SYSTEM START MERGES events` at the end. Otherwise a merge can take in the attached part. The attached part has a new name, the one with the highest block number in `system.parts`. This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
 

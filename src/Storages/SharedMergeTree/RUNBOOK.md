@@ -249,8 +249,18 @@ FROM system.detached_parts WHERE reason LIKE 'unconfirmed%' ORDER BY modificatio
 
 ```sql
 ALTER TABLE db.table ATTACH PART 'name' SETTINGS allow_attach_unconfirmed_parts = 1;
+```
+
+    - **Never drop a part only because `ATTACH PART` was refused. Its rows can be confirmed inserts that are nowhere else.** Without the setting above, every part of this list is refused. After any other error, remove the cause and attach the part again, or leave it detached: that costs only its storage, but a dropped part does not come back. In a drill, a script that dropped what it could not attach lost 310 confirmed inserts of one table. Drop a part only in one of these cases:
+      - The refusal says that the table "knows all of its deduplication tokens".
+      - Its `reason` is `unconfirmed-duplicate`, and the same data cannot have been inserted twice on purpose.
+      - You have attached it, compared its rows as described below, and taken it out again.
+
+```sql
 ALTER TABLE db.table DROP DETACHED PART 'name' SETTINGS allow_drop_detached = 1;
 ```
+
+      Drop them one by one. `DROP DETACHED PARTITION` also takes the parts that you have not looked at yet.
 
     - **The setting is your confirmation that you look for double rows yourself.** The table forgets after a time which inserts were repeated. A detached part cannot be read, so attach first and look then. Before that, run `SYSTEM STOP MERGES db.table` on every server, otherwise a merge can take in the attached part, and you cannot take it out again. The attached part gets a new name, look for the newest one in `system.parts` (the highest block number, the second number in the name). This query shows for one part how many rows it has, and how many of them are somewhere else in the table too:
 
