@@ -548,7 +548,7 @@ void SharedMergeTreeSession::createOrJoin(
                 "is left from a statement that has failed, wait until the server of that statement has removed it. If that server was killed, "
                 "use DROP TABLE ... SYNC there for the table whose name begins with `_tmp_replace_`. An inner table of a TimeSeries "
                 "table can be left, too. No server removes it, so drop it in the same way, but only after its statement has ended, and only if no "
-                "table, also no detached or dropped one, has the UUID in its name: otherwise its rows are still needed. Only if no server has the table any more, "
+                "table, also no detached one, has the UUID in its name: otherwise its rows are still needed. Only if no server has the table any more, "
                 "remove it with a plain CREATE TABLE and DROP TABLE ... SYNC. Or create the new table with another path",
                 identity.table_path);
 

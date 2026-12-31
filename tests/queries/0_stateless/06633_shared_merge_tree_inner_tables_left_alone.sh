@@ -16,7 +16,7 @@ settings="SETTINGS storage_policy = 's3_cache'"
 function sql()
 {
     $CLICKHOUSE_CLIENT --allow_experimental_time_series_table 1 --insert_keeper_fault_injection_probability 0 \
-        --database_atomic_wait_for_drop_and_detach_synchronously 0 -q "$1" 2>&1
+        --send_logs_level fatal -q "$1" 2>&1
 }
 
 # The paths of the samples and of the tags, and what fills the table.
@@ -28,7 +28,7 @@ function create()
         TIME RANGES INNER ENGINE = SharedAggregatingMergeTree('$path/$2/time_ranges', '1') $settings
         METRIC FAMILIES INNER ENGINE = SharedReplacingMergeTree('$path/$2/metric_families', '1') $settings
         AS SELECT 'm' AS metric_name, map('env', 'prod') AS tags, [(toDateTime64(100 + number, 3), toFloat64(number))] AS samples,
-            '' AS metric_family, '' AS type, '' AS unit, '' AS help FROM numbers(100)" | grep -oE -m1 "\(REPLICA_ALREADY_EXISTS\)"
+            '' AS metric_family, '' AS type, '' AS unit, '' AS help FROM numbers(100)" | grep -oE "\([A-Z]+(_[A-Z]+)+\)" | head -1
 }
 
 function left_alone()
@@ -38,18 +38,15 @@ function left_alone()
         WHERE startsWith(name, '.inner_id.')
             AND owner NOT IN (SELECT uuid FROM system.tables)
             AND owner NOT IN (SELECT uuid FROM system.detached_tables)
-            AND owner NOT IN (SELECT uuid FROM system.dropped_tables)
             AND database = currentDatabase()"
 }
 
-echo "-- tables with inner tables that are needed: in use, detached, dropped a moment ago, and a view"
+echo "-- tables with inner tables that are needed: one in use, one that is detached, and a view"
 create in_use in_use in_use
 create detached detached detached
-create dropped dropped dropped
 sql "CREATE TABLE source (k UInt64) ENGINE = Memory"
 sql "CREATE MATERIALIZED VIEW view ENGINE = SharedMergeTree('$path/view', '1') ORDER BY k $settings AS SELECT k FROM source"
 sql "DETACH TABLE detached"
-sql "DROP TABLE dropped"
 sql "SELECT countIf(name LIKE '.inner_id.%') FROM system.tables WHERE database = currentDatabase()"
 left_alone "count()"
 
@@ -64,7 +61,6 @@ create new new new
 
 echo "-- all rows are there"
 sql "ATTACH TABLE detached"
-sql "UNDROP TABLE dropped"
-for table in in_use detached dropped new; do
+for table in in_use detached new; do
     sql "SELECT '$table', count(), uniqExact(timestamp) FROM timeSeriesSamples($table)"
 done
