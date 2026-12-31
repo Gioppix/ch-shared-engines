@@ -35,7 +35,14 @@ function refused()
     fi
 }
 
-trap 'sql "SYSTEM DISABLE FAILPOINT smt_insert_pause_before_send"' EXIT
+function cleanup()
+{
+    sql "
+        SYSTEM DISABLE FAILPOINT smt_insert_pause_before_send;
+        SYSTEM DISABLE FAILPOINT smt_create_table_lose_reply;
+        SYSTEM DISABLE FAILPOINT smt_create_table_throw_after_join;"
+}
+trap cleanup EXIT
 
 sql "CREATE TABLE source (k UInt64) $(engine source 1)"
 sql "INSERT INTO source SELECT number FROM numbers(1000)"
