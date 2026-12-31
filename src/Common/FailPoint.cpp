@@ -584,6 +584,7 @@ namespace DB
     ONCE(rest_catalog_lose_request_response) \
     REGULAR(rest_catalog_update_schema_http_error) \
     REGULAR(restart_replica_fail_after_detach) \
+    PAUSEABLE(restart_replica_pause_after_detach) \
     REGULAR(database_replicated_force_metadata_digest_check) \
     ONCE(oom_canary_force_oom_evidence) \
     PAUSEABLE(truncate_database_tables_pause) \
