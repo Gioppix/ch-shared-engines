@@ -2207,9 +2207,9 @@ class Audit:
             keys = [path for path in keys if not (path in self.signs_of_life and objects.get(path, [1])[0] == 0)]
             keys = [path for path in keys if not self.is_mark(path) and not self.is_sign_elsewhere(path)]
             keys += [path for (path, _), _ in self.inventory[1].items() ^ uploads.items()]
-            for path in keys:
+            for path in sorted(keys):
                 owner = self.owner_of_key(path.removeprefix(self.prefix))
-                self.changed.setdefault(owner, "object inventory changed during audit")
+                self.changed.setdefault(owner, f"object inventory changed during audit: {path}")
         owners = defaultdict(list)
         for inc, table in self.tables.items():
             owners[table].append(inc)
