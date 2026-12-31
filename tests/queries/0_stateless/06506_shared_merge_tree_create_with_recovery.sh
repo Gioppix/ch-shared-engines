@@ -62,6 +62,8 @@ function count_nodes()
 echo "-- by default"
 create by_default by_default 1
 show_state by_default
+# An older `compatibility` in the profile of the server must not turn it off for all tables.
+$CLICKHOUSE_LOCAL --compatibility 26.8 -q "SELECT value FROM system.replicated_merge_tree_settings WHERE name = 'shared_merge_tree_recovery_period_seconds'"
 
 echo "-- without recovery"
 create without without 1 "shared_merge_tree_recovery_period_seconds = 0"

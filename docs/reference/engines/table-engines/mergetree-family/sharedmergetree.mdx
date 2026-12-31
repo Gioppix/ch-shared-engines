@@ -34,8 +34,7 @@ SETTINGS storage_policy = 's3';
 - The database has to be `Atomic` or `Replicated`.
 - The object storage has to support conditional writes (`If-None-Match`), otherwise `CREATE` is refused. They are needed to [recover the table if ClickHouse Keeper loses its data](#recover-tables). With `shared_merge_tree_recovery_period_seconds = 0`, a table is created without this. It is lost together with the data of ClickHouse Keeper, and this cannot be changed later.
 
-The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower. If it is in the default profile of the server, also name `shared_merge_tree_recovery_period_seconds = 30` in each `CREATE TABLE`, because tables are created without [recovery](#recover-tables) then.
-
+The default settings are right for object storage. If the setting `compatibility` names a version before 27.1, set `load_marks_asynchronously = 1` and `load_primary_index_asynchronously = 1` as well. Otherwise queries on data that is not in the cache can be many times slower.
 The macro `{uuid}` in the path works only with `ON CLUSTER`, in a `Replicated` database, or if the statement names the UUID. So to add a replica later, take the UUID of the table from `system.tables` and run the same statement on the new server with `CREATE TABLE events UUID '...'` and without `ON CLUSTER`. With a path that has no `{uuid}`, the same `CREATE` is enough. **Before you create such a table again at the same path, drop it with `DROP TABLE ... SYNC` on every server.** Without `SYNC`, the old table and its rows stay for 8 minutes. On the same server, `CREATE` is refused during this time, but on another server the new replica joins the old table.
 
 `CREATE TABLE ... AS SELECT`, `CREATE OR REPLACE TABLE ... AS SELECT` and `CREATE MATERIALIZED VIEW ... POPULATE` are refused with `ON CLUSTER`, and `POPULATE` also in a `Replicated` database, because each server would insert the rows into the same table. Create the table empty, for example with `EMPTY AS SELECT`, and then run `INSERT INTO ... SELECT` on one server, or on each server if each one has rows of its own. Instead of `CREATE OR REPLACE`, fill a second table and use `EXCHANGE TABLES ... ON CLUSTER`.
@@ -277,7 +276,7 @@ ALTER TABLE events ON CLUSTER my_cluster MODIFY SETTING shared_merge_tree_droppe
 
 `system.shared_merge_tree_dropped` shows the dropped tables. A table stays there for some time after all its objects are deleted, because an upload can arrive late: for seven more of these periods, and for at least one day.
 
-**A dropped table with [recovery](#recover-tables) leaves a few small objects in the bucket for good,** usually three, in the directory `recovery` below the prefix of the disk. They say how the table has ended and contain no rows. Do not delete them, because a server that was stopped for a long time could need them.
+**A dropped table with [recovery](#recover-tables) leaves a few small objects in the bucket for good,** usually three, in the directory `recovery` below the prefix of the disk. They say how the table has ended and contain no rows. Do not delete them, because a server that was stopped for a long time could need them. Each refresh of a refreshable materialized view without `APPEND` replaces a table, so it also leaves them. For a view that is refreshed every minute, that is 4,320 objects a day. Create it with `shared_merge_tree_recovery_period_seconds = 0` if you do not want that: the next refresh makes its rows again.
 
 To find out why the objects of removed parts are still there, look at `state` and `waits_for` in `system.shared_merge_tree_garbage`:
 
@@ -332,7 +331,13 @@ ORDER BY (user_id, time)
 SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10;
 ```
 
-- **With `0`, the table is created without recovery, and this cannot be changed later.** Use it only for rows that you can load again. For a table that exists without recovery, create a new one and [copy the partitions](#copy-partitions-from-another-table). `system.shared_merge_tree_recoverable` lists all tables with recovery.
+- **With `0`, the table is created without recovery, and this cannot be changed later.** Use it only for rows that you can load again. For a table that exists without recovery, create a new one and [copy the partitions](#copy-partitions-from-another-table). `system.shared_merge_tree_recoverable` lists all tables with recovery. This finds the ones without it:
+
+  ```sql
+  SELECT database, table FROM system.replicas
+  WHERE engine LIKE 'Shared%' AND zookeeper_path NOT IN (SELECT path FROM system.shared_merge_tree_recoverable);
+  ```
+
 - The object storage has to support conditional writes (`If-None-Match`). `CREATE` tests this and is refused otherwise.
 - Statements that change the columns, or remove or change data, such as `ALTER TABLE ... ADD COLUMN`, `DROP PARTITION` or `ALTER TABLE ... UPDATE`, return only after the object storage has got them. So each of them takes longer by about the time of one write and one short read there. `CREATE TABLE` for the first replica sends about 30 small requests, nearly all one after the other, and can take about a second. `SELECT` does not become slower.
 - **Inserts do not wait. After a complete loss of ClickHouse Keeper, confirmed inserts of about the last 30 seconds (the time in the setting) come back only when you attach the parts that are offered,** see step 9 below and [Unconfirmed inserts](#unconfirmed-inserts). While the object storage is slow or refuses writes, these are the inserts of a longer time. `recovery_delay` in `system.shared_merge_tree_epochs` shows how long.

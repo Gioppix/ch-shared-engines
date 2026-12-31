@@ -3275,7 +3275,7 @@ there twice after that, because the client can have repeated the insert since.
 
 `SYSTEM RELEASE LOST TABLE` deletes the objects of the lost table that the recovered one does not use.
 )", 0, \
-        {"27.1", 0, 30, "New setting. Tables of the engine `SharedMergeTree` can be recovered if ClickHouse Keeper loses its data."}) \
+        {"27.1", 0, 30, "New setting. Tables of the engine `SharedMergeTree` can be recovered if ClickHouse Keeper loses its data. Keep the default regardless of `compatibility`, because no earlier version has this engine.", CompatibilitySetting::Ignore}) \
     \
     /** Compress marks and primary key. */ \
     DECLARE(Bool, compress_marks, true, R"(

@@ -1,6 +1,7 @@
 -- by default
 format	format version: 1 layout version: 1 feature: recovery 
 recovery	format version: 1 generation: 1 state: on position: 0 id: <create> 
+30
 -- without recovery
 format	format version: 1 layout version: 1 
 recovery	format version: 1 generation: 0 state: off position: 0 
