@@ -23,8 +23,6 @@ public:
     const String & getObjectName() const { return object_name; }
 
 private:
-    const char * name() const noexcept override { return "DB::DamagedRecoveryObjectException"; }
-    const char * className() const noexcept override { return "DB::DamagedRecoveryObjectException"; }
     DamagedRecoveryObjectException * clone() const override { return new DamagedRecoveryObjectException(*this); }
     void rethrow() const override { throw *this; } /// NOLINT(cert-err60-cpp)
 

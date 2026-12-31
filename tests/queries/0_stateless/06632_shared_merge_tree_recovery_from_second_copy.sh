@@ -67,7 +67,7 @@ function delete()
 
 function restore()
 {
-    sql "SYSTEM RESTORE REPLICA t FORCE" | grep -oE -m1 "The checksum of the record does not fit|$name|\(CORRUPTED_DATA\)" | sed "s/$name/the object is named/" | sort -u
+    sql "SYSTEM RESTORE REPLICA t FORCE" | grep -oE "The checksum of the record does not fit|$name|\(CORRUPTED_DATA\)" | sed "s/$name/the object is named/" | sort -u
 }
 
 # Until the newest state is the one of the last entry
@@ -78,7 +78,7 @@ function wait_for_base()
 }
 
 sql "CREATE TABLE t (k UInt64, s String) ENGINE = SharedMergeTree('$path/t', '1') ORDER BY k
-    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1"
 find_directory
 sql "INSERT INTO t SELECT number, 'a' FROM numbers(100)"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_write_base_always"

@@ -30,17 +30,18 @@ function wait_for()
     echo "timeout: $1"
 }
 
-# The objects of the recovery of the table `t` that $1 matches, $2: the format, $3: the structure
+# The objects in `directory` that $1 matches, $2: the format, $3: the structure
 function objects()
 {
     echo "s3('$directory/$1', 'clickhouse', 'clickhouse', '$2', '$3')"
 }
 
+# The objects of the recovery of the table $1
 function find_directory()
 {
     directory=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/recovery/', name)
         FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables'
-            AND name = (SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/t' AND name LIKE 'table-%') FORMAT TSV" | sed -E 's|([^:])/+|\1/|g')
+            AND name = (SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$1' AND name LIKE 'table-%') FORMAT TSV" | sed -E 's|([^:])/+|\1/|g')
 }
 
 # The last object that $1 matches gets one more line break. Sets `name` and `content`.
@@ -79,7 +80,7 @@ function create()
 }
 
 create t t
-find_directory
+find_directory t
 sql "INSERT INTO t SELECT number FROM numbers(10)"
 # When it returns, the object storage has the log up to it, and Keeper knows that.
 sql "ALTER TABLE t MODIFY COMMENT 'a'"
@@ -144,15 +145,20 @@ show
 sql "ALTER TABLE t ADD COLUMN d UInt64"
 sql "SELECT state, rows FROM system.shared_merge_tree_recoverable WHERE path = '$path/t'"
 
-echo "-- the table is dropped although the newest delta is damaged"
-damage 'delta-*'
 sql "ATTACH TABLE t_2"
-sql "DROP TABLE t_2 SYNC"
-sql "DETACH TABLE t"
-sql "ATTACH TABLE t"
-sql "DROP TABLE t SYNC"
-sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 't'"
+sql "SYSTEM SYNC REPLICA t_2"
+sql "SELECT count() FROM t_2"
+
+# This one has no rows. The tables with rows stay, so that the audit finds the record of each object.
+echo "-- a table is dropped although its newest delta is damaged"
+create without_rows without_rows
+find_directory without_rows
+sql "ALTER TABLE without_rows MODIFY COMMENT 'a'"
+damage 'delta-*'
+sql "DETACH TABLE without_rows"
+sql "ATTACH TABLE without_rows"
+sql "DROP TABLE without_rows SYNC"
+sql "SELECT count() FROM system.zookeeper WHERE path = '$path' AND name = 'without_rows'"
 sql "SELECT count() FROM $(objects 'end' One 'x UInt8')"
-sql "SELECT count() FROM copy"
 # The audit after the test reads it.
 repair
