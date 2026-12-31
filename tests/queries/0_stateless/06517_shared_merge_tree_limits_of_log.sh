@@ -117,10 +117,19 @@ sql "INSERT INTO slow_1 SELECT 40 + number FROM numbers(20)"
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%too far behind the log%' FROM system.replicas WHERE database = currentDatabase() AND table = 'slow_2'"
 # The name is still there, so this is refused.
 sql "SYSTEM RESTORE REPLICA slow_2" | grep -oE "so there is nothing to restore|\((BAD_ARGUMENTS|TABLE_IS_READ_ONLY)\)" | sort -u
-sql "SYSTEM DROP REPLICA '2' FROM TABLE slow_1"
+# On a slow machine, the replica has tried to join once more by now. If the log was short at that time, it keeps its epoch and gives signs of life,
+# so the statement is refused. Only a long log lets it close the epoch.
+for i in {1..5}; do
+    output=$(sql "SYSTEM DROP REPLICA '2' FROM TABLE slow_1")
+    [[ "$output" == *"(TABLE_WAS_NOT_DROPPED)"* ]] || break
+    second=$(get_epoch slow 2)
+    sql "INSERT INTO slow_1 SELECT 40 + 20 * $i + number FROM numbers(20)"
+    wait_for "$(is_closed slow "$second")"
+done
+[[ -z "$output" ]] || echo "$output"
 sql "SYSTEM DISABLE FAILPOINT smt_load_parts_fail"
 sql "SYSTEM RESTORE REPLICA slow_2"
-sql "SELECT count() FROM slow_2 SETTINGS select_sequential_consistency = 1"
+sql "SELECT count() FROM slow_2 WHERE k < 60 SETTINGS select_sequential_consistency = 1"
 
 echo "-- a replica is gone: inserts are refused until it is back"
 create gone 1 3 "cleanup_delay_period = 1"

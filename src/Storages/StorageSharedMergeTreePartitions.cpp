@@ -462,10 +462,11 @@ public:
         const SharedMergeTreeSession::Joined & joined, const PartRecord & detached, const IMergeTreeDataPart & part, LogEntry & entry) const
     {
         const bool is_deduplicated = isDeduplicationEnabledForInsert(/*is_async_insert=*/ false, settings);
+        /// The lost table had all tokens of it. They can be the ones of an earlier insert of the same data, and both can have been confirmed.
+        const bool is_duplicate = detached.unconfirmed->status == "duplicate";
         /// The table knows a repeated insert only until its tokens are too old.
         auto check_confirmed = [&]
         {
-            const bool is_duplicate = detached.unconfirmed->status == "duplicate";
             if (is_duplicate && is_deduplicated)
                 throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
                     "The table probably has rows of the detached part {} already: when Keeper was lost, it knew all deduplication tokens of this "
@@ -507,14 +508,14 @@ public:
             else
                 entry.tokens.push_back(token.hash);
         }
-        if (known == view.tokens.size() && is_deduplicated)
+        if (known == view.tokens.size() && is_deduplicated && !is_duplicate)
             throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
-                "The table has the rows of the detached part {} already, because it knows all of its deduplication tokens ({}). Probably the client "
-                "has repeated the insert. Drop the part, or attach it with SETTINGS allow_attach_unconfirmed_parts = 1, "
-                "deduplicate_insert = 'disable', which can double rows",
+                "The table has an insert with the same data as the detached part {}, because it knows all of its deduplication tokens ({}). Probably "
+                "the client has repeated the insert. Drop the part if the same data cannot have been inserted twice on purpose, or attach it with "
+                "SETTINGS allow_attach_unconfirmed_parts = 1, deduplicate_insert = 'disable', which can double rows",
                 detached.name, known);
         /// For example an asynchronous insert of several clients, and only some of them have repeated theirs.
-        if (known && is_deduplicated)
+        if (known && known < view.tokens.size() && is_deduplicated)
             throw Exception(ErrorCodes::INSERT_WAS_DEDUPLICATED,
                 "The table has some rows of the detached part {} already, because it knows {} of its {} deduplication tokens. The other rows can be "
                 "from other clients, and then they are only in this part, so do not drop it. Stop the merges on every replica, attach it with "

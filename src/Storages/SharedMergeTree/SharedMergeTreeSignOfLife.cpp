@@ -4,9 +4,12 @@
 #include <Interpreters/Context.h>
 #include <Parsers/StorageID.h>
 #include <Storages/SharedMergeTree/Records.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Common/Exception.h>
 #include <Common/SipHash.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -19,6 +22,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int CORRUPTED_DATA;
 }
 
@@ -105,14 +109,25 @@ void SharedMergeTreeSignOfLife::begin()
 
 void SharedMergeTreeSignOfLife::stop()
 {
+    beginToStop();
     task->deactivate();
 }
 
 void SharedMergeTreeSignOfLife::run()
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSignOfLife::run");
+    if (stopped)
+        return;
+    /// Otherwise the server could not stop for as long as the object storage does not answer.
+    const auto check = [this]
+    {
+        if (stopped)
+            throw Exception(ErrorCodes::ABORTED, "The server is shutting down");
+    };
     try
     {
+        const ThreadGroupSwitcher switcher(
+            SharedMergeTreeRecovery::makeStoppableGroup(context, check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
         const auto keeper = context->getDefaultOrAuxiliaryZooKeeper(zookeeper_name);
         const auto write = [&]
         {
