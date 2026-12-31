@@ -153,7 +153,6 @@ constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
 /// Much longer than the few requests to the object storage need.
 constexpr UInt64 max_wait_for_proof_ms = 30'000;
 
-
 struct PartValidationTasks final : public IStorage::DataValidationTasksBase
 {
     PartValidationTasks(MergeTreeData::DataPartsVector parts_, ContextPtr context_) : parts(std::move(parts_)), context(std::move(context_)) {}
@@ -1083,7 +1082,7 @@ StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() c
         {
             const auto recovery_record = parseRecord<Recovery>(joined->keeper->get(joined->table->recoveryPath()));
             const auto since = joined->table->findTimeOfEntryAfter(*joined->keeper, recovery_record.position);
-            res.recovery_delay = since ? SharedMergeTreeRecovery::getSecondsSince(*since) : 0;
+            res.recovery_delay = std::max(since ? SharedMergeTreeRecovery::getSecondsSince(*since) : 0, recovery->getDamagedSeconds());
         }
     }
     catch (const Coordination::Exception & e)

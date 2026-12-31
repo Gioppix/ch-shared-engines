@@ -39,6 +39,19 @@ String randomID()
 /// The newest base, or the first state if there is none. A base is only written at the end of a delta of this chain, after `T/recovery` has
 /// reached it. So nothing has to be compared with the deltas before it. They may be missing, or a delayed request may have written
 /// one of them again, with an earlier or a later end than the deleted one had.
+StateName parseStateName(const String & name)
+{
+    try
+    {
+        return StateName::parse(name);
+    }
+    catch (Exception & e)
+    {
+        e.addMessage("The directory of the recovery contains the object {}, which no server has written", name);
+        throw;
+    }
+}
+
 StateName findBeginning(const Names & names, const StateName & first)
 {
     StateName result = first;
@@ -46,7 +59,7 @@ StateName findBeginning(const Names & names, const StateName & first)
     {
         if (!name.starts_with("base-"))
             continue;
-        auto base = StateName::parse(name);
+        auto base = parseStateName(name);
         if (base.generation != first.generation || base.position <= first.position)
             continue;
         /// Two bases at one position have the same content.
@@ -217,6 +230,27 @@ std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObje
     }
 }
 
+namespace
+{
+
+/// Sets `damaged` and returns nothing if the object is there, but damaged.
+template <typename T>
+std::optional<T> tryReadUnlessDamaged(
+    const SharedMergeTreeRecoveryObjects & objects, const String & name, std::optional<DamagedRecoveryObject> & damaged)
+{
+    try
+    {
+        return objects.tryRead<T>(name);
+    }
+    catch (const DamagedRecoveryObjectException & e)
+    {
+        damaged = {.name = name, .error = e.message()};
+        return {};
+    }
+}
+
+}
+
 std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 position)
 {
     const auto first = tryReadFirst(objects, generation);
@@ -250,17 +284,26 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
         result.deltas = deltas;
         if (!last.empty())
         {
-            if (const auto delta = objects.tryRead<Delta>(last))
+            if (const auto delta = tryReadUnlessDamaged<Delta>(objects, last, result.damaged))
             {
                 end = delta->entries.back().number;
                 result.id = parseEntryOfDelta(delta->entries.back().text).id;
             }
+            else if (result.damaged)
+            {
+                /// Keeper only gets a position at which a delta ends, and the next one begins there. No name lies between, so this one ends there.
+                end = position;
+            }
         }
-        else if (const auto state = objects.tryRead<TableState>(beginning.toString()))
+        else if (const auto state = tryReadUnlessDamaged<TableState>(objects, beginning.toString(), result.damaged))
         {
             const auto checked = checkState(*state, beginning);
             end = checked.position;
             result.id = checked.id;
+        }
+        else if (result.damaged)
+        {
+            end = beginning.position;
         }
         if (!end)
         {
@@ -284,11 +327,28 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
 
         String last_id = result.id;
         Int64 last_position = position;
+        auto read_next = [&]
+        {
+            const auto name = getDeltaName(generation, last_position);
+            std::optional<DamagedRecoveryObject> damaged;
+            auto delta = tryReadUnlessDamaged<Delta>(objects, name, damaged);
+            if (damaged)
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "The object {} is damaged. According to Keeper, the object storage has the log only up to the entry {}, so this object can have "
+                    "entries that Keeper has lost, and nobody can tell. If the bucket keeps versions, bring back the last good one. Otherwise, only "
+                    "if Keeper was not restored from an older copy, copy the object to another place and delete it: no statement was confirmed with "
+                    "it, and the servers write it again. If Keeper was restored, change nothing. See \"An object of the recovery is damaged\" in "
+                    "`RUNBOOK.md`", name, position);
+            return delta;
+        };
         auto step = Step::GoOn;
         while (step == Step::GoOn)
         {
-            while (auto delta = objects.tryRead<Delta>(getDeltaName(generation, last_position)))
+            while (auto delta = read_next())
             {
+                /// Only this delta still says which entry the damaged object before it ends with. The caller compares it with Keeper.
+                if (result.damaged && result.id.empty())
+                    result.id = last_id = delta->from_id;
                 if (delta->entries.front().number != last_position + 1 || delta->from_id != last_id)
                     throw Exception(ErrorCodes::CORRUPTED_DATA, "{} does not begin after the entry {}",
                         getDeltaName(generation, last_position), last_id);
@@ -503,6 +563,29 @@ std::optional<StateName> writeRecoveryBase(
     return name;
 }
 
+bool isNeededAndDamaged(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, const String & name)
+{
+    const auto first = tryReadFirst(objects, generation);
+    if (!first)
+        return true;
+
+    std::optional<DamagedRecoveryObject> damaged;
+    if (name == "table")
+        return !tryReadUnlessDamaged<TableObject>(objects, name, damaged);
+    const auto beginning = findBeginning(objects.list(), *first);
+    if (name.starts_with("delta-"))
+        return name >= getDeltaName(generation, beginning.position) && !tryReadUnlessDamaged<Delta>(objects, name, damaged);
+
+    /// Only one state counts, with its segments. If somebody has taken a damaged one away, that is the state before it. The name of a segment
+    /// contains the one of its state, except for the kind.
+    const auto state = beginning.toString();
+    if (!name.substr(name.find('-')).starts_with(state.substr(state.find('-'))))
+        return false;
+    if (name.starts_with("segment-"))
+        return !tryReadUnlessDamaged<Segment>(objects, name, damaged);
+    return !tryReadUnlessDamaged<TableState>(objects, name, damaged);
+}
+
 void removeReplacedRecoveryObjects(
     const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, const std::function<void()> & look)
 {
@@ -514,9 +597,22 @@ void removeReplacedRecoveryObjects(
     if (beginning.is_first)
         return;
 
+    /// The state before it stays, with everything since then. If somebody has to take the newest one away because it is damaged, these give the same table.
+    std::optional<Int64> kept;
+    for (const auto & name : names)
+    {
+        if (name != first->toString() && !name.starts_with("base-"))
+            continue;
+        const auto state = parseStateName(name);
+        if (state.generation == generation && state.position < beginning.position && (!kept || state.position > *kept))
+            kept = state.position;
+    }
+    if (!kept)
+        return;
+
     /// After the kind, all of these names go on with the generation and the position, both with a fixed length.
     constexpr std::string_view delta_kind = "delta-";
-    const auto limit = getDeltaName(generation, beginning.position).substr(delta_kind.size());
+    const auto limit = getDeltaName(generation, *kept).substr(delta_kind.size());
     const auto prefix = limit.substr(0, limit.rfind('-') + 1);
     Names replaced;
     for (const auto & name : names)

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <thread>
@@ -1411,6 +1412,20 @@ protected:
 
     void remove(const String & name) const { storage->removeObjectIfExists(StoredObject(directory->path() + "/recovery/" + root_a + "/" + name)); }
 
+    /// One byte of the object is another one.
+    void damage(const String & name) const
+    {
+        std::fstream file(directory->path() + "/recovery/" + root_a + "/" + name, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(file.is_open()) << name;
+        constexpr auto place = std::string_view("format version: 1\n").size();
+        file.seekg(place);
+        const auto byte = static_cast<char>(file.get());
+        file.seekp(place);
+        file.put(static_cast<char>(byte ^ 1));
+        file.close();
+        ASSERT_TRUE(file.good()) << name;
+    }
+
     RecoveryChain read() const
     {
         auto chain = readRecoveryChain(makeObjects(), 1);
@@ -1582,9 +1597,10 @@ TEST_F(SharedMergeTreeRecoveryBase, Write)
     /// There is nothing new.
     EXPECT_THROW(writeBase(5), Exception);
 
+    /// The state before it stays, with everything since then.
+    const auto all = list("");
     removeReplaced();
-    EXPECT_TRUE(list("first-").empty());
-    EXPECT_TRUE(list("delta-").empty());
+    EXPECT_EQ(list(""), all);
     expectEverything(5);
 
     /// The next one takes over the records of the last one, except for the ones of parts that are gone.
@@ -1592,37 +1608,57 @@ TEST_F(SharedMergeTreeRecoveryBase, Write)
     merge.removed = {Log::removed("all_0_0_0", epoch_a + "-i0"), Log::removed("all_1_1_0", epoch_a + "-i1")};
     merge.added.emplace_back(Log::makePart("all_0_1_1", epoch_a + "-m0"), std::nullopt);
     writeDelta(5, 10);
-    base = writeBase(10);
+    const auto older = std::exchange(base, writeBase(10));
     ASSERT_TRUE(base);
     removeReplaced();
-    EXPECT_EQ(list("base-"), Names{base->toString()});
-    EXPECT_EQ(list("segment-"), Names{getSegmentName(*base, 0)});
+    EXPECT_TRUE(list("first-").empty());
+    EXPECT_EQ(list("delta-"), Names{getDeltaName(1, 5)});
+    EXPECT_EQ(list("base-"), (Names{older->toString(), base->toString()}));
+    EXPECT_EQ(list("segment-"), (Names{getSegmentName(*older, 0), getSegmentName(*base, 0)}));
     EXPECT_EQ(makeObjects().tryRead<Segment>(getSegmentName(*base, 0))->parts.size(), 8);
+    expectEverything(10);
+
+    /// If the newest one is damaged, somebody can take it away, and the one before it gives the same table.
+    damage(base->toString());
+    EXPECT_THROW(readState(), Exception);
+    EXPECT_TRUE(isNeededAndDamaged(makeObjects(), 1, base->toString()));
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, older->toString()));
+    remove(base->toString());
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, base->toString()));
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, getSegmentName(*base, 0)));
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, older->toString()));
+    damage(getSegmentName(*older, 0));
+    EXPECT_TRUE(isNeededAndDamaged(makeObjects(), 1, getSegmentName(*older, 0)));
+    damage(getSegmentName(*older, 0));
+    EXPECT_EQ(read().beginning, older->toString());
+    expectEverything(10);
+    ASSERT_TRUE(writeBase(10));
     expectEverything(10);
 }
 
 /// Requests of writers that were slower arrive after everything before the newest base was deleted.
 TEST_F(SharedMergeTreeRecoveryBase, LateObjects)
 {
-    auto base = writeBase(5);
-    ASSERT_TRUE(base);
+    const auto older = writeBase(5);
+    ASSERT_TRUE(older);
     writeDelta(5, 7);
-    base = writeBase(7);
+    const auto base = writeBase(7);
+    ASSERT_TRUE(base);
     removeReplaced();
 
-    writeState(false, 5, 'a');
+    writeState(false, 2, 'a');
     writeDelta(2, 4);
     expectEverything(7);
     removeReplaced();
-    EXPECT_EQ(list("base-"), Names{base->toString()});
-    EXPECT_EQ(list("segment-"), Names{getSegmentName(*base, 0)});
-    EXPECT_TRUE(list("delta-").empty());
+    EXPECT_EQ(list("base-"), (Names{older->toString(), base->toString()}));
+    EXPECT_EQ(list("segment-"), (Names{getSegmentName(*older, 0), getSegmentName(*base, 0)}));
+    EXPECT_EQ(list("delta-"), Names{getDeltaName(1, 5)});
 
     /// Two bases at one position: neither is deleted, because the one that comes later can be the one that counts.
     writeState(false, 7, '0');
     removeReplaced();
-    EXPECT_EQ(list("base-").size(), 2);
-    EXPECT_EQ(list("segment-").size(), 2);
+    EXPECT_EQ(list("base-").size(), 3);
+    EXPECT_EQ(list("segment-").size(), 3);
     EXPECT_EQ(StateName::parse(read().beginning).id, String(32, '0'));
     expectEverything(7);
 
@@ -1765,6 +1801,8 @@ TEST_F(SharedMergeTreeRecoveryBase, RefusesAnIncompleteOrForeignState)
 TEST_F(SharedMergeTreeRecoveryBase, NothingIsDeleted)
 {
     ASSERT_TRUE(writeBase(5));
+    writeDelta(5, 7);
+    ASSERT_TRUE(writeBase(7));
     const auto all = list("");
     EXPECT_THROW(
         removeReplacedRecoveryObjects(makeObjects(), 1, [] { throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "closed"); }), Exception);
@@ -1875,6 +1913,73 @@ TEST_F(SharedMergeTreeRecoveryChain, End)
     EXPECT_THROW(readRecoveryChainEnd(makeObjects(), 1, 6), Exception);
 }
 
+/// The object that ends at the position of Keeper is damaged. Its name still proves that the chain goes that far, so a healthy table can go on.
+TEST_F(SharedMergeTreeRecoveryChain, DamagedEnd)
+{
+    start(writeState(true, 0, 'd'));
+    writeDelta(0, 2);
+    writeDelta(2, 5);
+    const auto delta = getDeltaName(1, 2);
+    damage(delta);
+    auto read_end = [&](Int64 position)
+    {
+        auto end = readRecoveryChainEnd(makeObjects(), 1, position);
+        EXPECT_TRUE(end);
+        return std::move(*end);
+    };
+    auto expect_damaged_end = [&](const String & name, const String & id, size_t entries)
+    {
+        const auto end = read_end(5);
+        ASSERT_TRUE(end.damaged);
+        EXPECT_EQ(end.damaged->name, name);
+        EXPECT_TRUE(end.damaged->error.contains(name));
+        EXPECT_EQ(end.id, id);
+        EXPECT_EQ(end.entries.size(), entries);
+    };
+
+    expect_damaged_end(delta, "", 0);
+    EXPECT_TRUE(isNeededAndDamaged(makeObjects(), 1, delta));
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, getDeltaName(1, 0)));
+
+    /// The next delta says with which entry it ends. The caller compares that with Keeper.
+    writeDelta(5, 7);
+    expect_damaged_end(delta, log.entries[5].id, 2);
+    EXPECT_FALSE(read_end(7).damaged);
+    remove(getDeltaName(1, 5));
+    const auto other = String(32, '7') + "-f0";
+    writeDelta(5, 7, other);
+    expect_damaged_end(delta, other, 2);
+    remove(getDeltaName(1, 5));
+
+    /// If Keeper only knows that the chain goes to its beginning, it can have lost what is in it.
+    try
+    {
+        readRecoveryChainEnd(makeObjects(), 1, 2);
+        ADD_FAILURE() << "Accepted a damaged delta that Keeper does not know";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_EQ(e.code(), ErrorCodes::CORRUPTED_DATA);
+        EXPECT_TRUE(e.message().contains("only up to the entry 2")) << e.message();
+    }
+
+    /// The same with a state.
+    const auto base = writeState(false, 5, 'b');
+    EXPECT_FALSE(read_end(5).damaged);
+    EXPECT_FALSE(isNeededAndDamaged(makeObjects(), 1, delta));
+    damage(base);
+    expect_damaged_end(base, "", 0);
+    EXPECT_TRUE(isNeededAndDamaged(makeObjects(), 1, base));
+    /// There is nothing up to this position, whatever is in the state.
+    EXPECT_THROW(read_end(6), Exception);
+    remove(base);
+
+    /// It can also be another bucket if an object is missing.
+    remove(delta);
+    EXPECT_THROW(read_end(5), Exception);
+    EXPECT_TRUE(isNeededAndDamaged(makeObjects(), 1, delta));
+}
+
 TEST_F(SharedMergeTreeRecoveryChain, NewestBase)
 {
     const auto first = writeState(true, 0, 'd');
@@ -1887,6 +1992,20 @@ TEST_F(SharedMergeTreeRecoveryChain, NewestBase)
     writeState(false, 5, 'c');
     EXPECT_EQ(read().beginning, base);
     expectState(6);
+
+    /// Somebody has left a copy under another name. The error has to say which object that is.
+    const auto copy = base + ".damaged";
+    std::ofstream(directory->path() + "/recovery/" + root_a + "/" + copy) << "x";
+    try
+    {
+        read();
+        ADD_FAILURE() << "There is a base with an unknown name";
+    }
+    catch (const Exception & e)
+    {
+        EXPECT_NE(e.message().find(copy), String::npos) << e.message();
+    }
+    remove(copy);
 
     /// Everything before it can be deleted.
     remove(first);
