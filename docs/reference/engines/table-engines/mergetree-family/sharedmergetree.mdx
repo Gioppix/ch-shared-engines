@@ -53,7 +53,8 @@ WITH toUUIDOrZero(extract(name, '[0-9a-f-]{36}$')) AS owner
 SELECT database, name FROM system.tables
 WHERE startsWith(name, '.inner_id.')
     AND owner NOT IN (SELECT uuid FROM system.tables)
-    AND owner NOT IN (SELECT uuid FROM system.detached_tables)```
+    AND owner NOT IN (SELECT uuid FROM system.detached_tables)
+```
 
 Run it only after the statement has ended, because the inner tables are created before the table that they belong to, and as a user who can see all tables. Drop what it finds with `DROP TABLE ... SYNC`. Any other inner table belongs to a table that is in use or detached, and its rows would be lost.
 
