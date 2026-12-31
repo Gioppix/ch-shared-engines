@@ -514,9 +514,20 @@ void removeReplacedRecoveryObjects(
     if (beginning.is_first)
         return;
 
+    /// The state before it stays, with everything since then. If somebody has to take the newest one away because it is damaged, these give the same table.
+    std::optional<Int64> kept;
+    for (const auto & name : names)
+    {
+        if (name != first->toString() && !name.starts_with("base-"))
+            continue;
+        const auto state = StateName::parse(name);
+        if (state.generation == generation && state.position < beginning.position && (!kept || state.position > *kept))
+            kept = state.position;
+    }
+
     /// After the kind, all of these names go on with the generation and the position, both with a fixed length.
     constexpr std::string_view delta_kind = "delta-";
-    const auto limit = getDeltaName(generation, beginning.position).substr(delta_kind.size());
+    const auto limit = getDeltaName(generation, kept.value_or(beginning.position)).substr(delta_kind.size());
     const auto prefix = limit.substr(0, limit.rfind('-') + 1);
     Names replaced;
     for (const auto & name : names)

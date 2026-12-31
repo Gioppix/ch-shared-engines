@@ -83,9 +83,10 @@ struct FirstState
 std::optional<FirstState> readFirstState(
     const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, const std::function<void()> & check_cancelled);
 
-/// Deletes all states, segments and deltas below the newest base. They do not count any more, also if one of them arrives later. Nothing at
-/// the same position is deleted: of two bases there, the one with the smaller id counts, and it can be the later one. `look` is called
-/// before the deletion, and throws if somebody has begun to recover the table. Whoever begins later finds the new base.
+/// Deletes all states, segments and deltas below the newest state but one. Only the newest one counts, also if an older one arrives later. The one
+/// before it is a second copy, in case that the newest one is damaged. Nothing at the same position is deleted: of two bases there, the one with the
+/// smaller id counts, and it can be the later one. `look` is called before the deletion, and throws if somebody has begun to recover the table.
+/// Whoever begins later finds the new base.
 void removeReplacedRecoveryObjects(
     const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, const std::function<void()> & look);
 

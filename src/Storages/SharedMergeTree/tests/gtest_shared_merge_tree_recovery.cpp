@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <thread>
@@ -1411,6 +1412,20 @@ protected:
 
     void remove(const String & name) const { storage->removeObjectIfExists(StoredObject(directory->path() + "/recovery/" + root_a + "/" + name)); }
 
+    /// One byte of the object is another one.
+    void damage(const String & name) const
+    {
+        std::fstream file(directory->path() + "/recovery/" + root_a + "/" + name, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(file.is_open()) << name;
+        constexpr auto place = std::string_view("format version: 1\n").size();
+        file.seekg(place);
+        const auto byte = static_cast<char>(file.get());
+        file.seekp(place);
+        file.put(static_cast<char>(byte ^ 1));
+        file.close();
+        ASSERT_TRUE(file.good()) << name;
+    }
+
     RecoveryChain read() const
     {
         auto chain = readRecoveryChain(makeObjects(), 1);
@@ -1582,9 +1597,10 @@ TEST_F(SharedMergeTreeRecoveryBase, Write)
     /// There is nothing new.
     EXPECT_THROW(writeBase(5), Exception);
 
+    /// The state before it stays, with everything since then.
+    const auto all = list("");
     removeReplaced();
-    EXPECT_TRUE(list("first-").empty());
-    EXPECT_TRUE(list("delta-").empty());
+    EXPECT_EQ(list(""), all);
     expectEverything(5);
 
     /// The next one takes over the records of the last one, except for the ones of parts that are gone.
@@ -1592,25 +1608,37 @@ TEST_F(SharedMergeTreeRecoveryBase, Write)
     merge.removed = {Log::removed("all_0_0_0", epoch_a + "-i0"), Log::removed("all_1_1_0", epoch_a + "-i1")};
     merge.added.emplace_back(Log::makePart("all_0_1_1", epoch_a + "-m0"), std::nullopt);
     writeDelta(5, 10);
-    base = writeBase(10);
+    const auto older = std::exchange(base, writeBase(10));
     ASSERT_TRUE(base);
     removeReplaced();
-    EXPECT_EQ(list("base-"), Names{base->toString()});
-    EXPECT_EQ(list("segment-"), Names{getSegmentName(*base, 0)});
+    EXPECT_TRUE(list("first-").empty());
+    EXPECT_EQ(list("delta-"), Names{getDeltaName(1, 5)});
+    EXPECT_EQ(list("base-"), (Names{older->toString(), base->toString()}));
+    EXPECT_EQ(list("segment-"), (Names{getSegmentName(*older, 0), getSegmentName(*base, 0)}));
     EXPECT_EQ(makeObjects().tryRead<Segment>(getSegmentName(*base, 0))->parts.size(), 8);
+    expectEverything(10);
+
+    /// If the newest one is damaged, somebody can take it away, and the one before it gives the same table.
+    damage(base->toString());
+    EXPECT_THROW(readState(), Exception);
+    remove(base->toString());
+    EXPECT_EQ(read().beginning, older->toString());
+    expectEverything(10);
+    ASSERT_TRUE(writeBase(10));
     expectEverything(10);
 }
 
 /// Requests of writers that were slower arrive after everything before the newest base was deleted.
 TEST_F(SharedMergeTreeRecoveryBase, LateObjects)
 {
-    auto base = writeBase(5);
-    ASSERT_TRUE(base);
+    const auto older = writeBase(5);
+    ASSERT_TRUE(older);
     writeDelta(5, 7);
-    base = writeBase(7);
+    const auto base = writeBase(7);
+    ASSERT_TRUE(base);
     removeReplaced();
 
-    writeState(false, 5, 'a');
+    writeState(false, 2, 'a');
     writeDelta(2, 4);
     expectEverything(7);
     removeReplaced();
@@ -1621,8 +1649,8 @@ TEST_F(SharedMergeTreeRecoveryBase, LateObjects)
     /// Two bases at one position: neither is deleted, because the one that comes later can be the one that counts.
     writeState(false, 7, '0');
     removeReplaced();
-    EXPECT_EQ(list("base-").size(), 2);
-    EXPECT_EQ(list("segment-").size(), 2);
+    EXPECT_EQ(list("base-").size(), 3);
+    EXPECT_EQ(list("segment-").size(), 3);
     EXPECT_EQ(StateName::parse(read().beginning).id, String(32, '0'));
     expectEverything(7);
 
@@ -1765,6 +1793,8 @@ TEST_F(SharedMergeTreeRecoveryBase, RefusesAnIncompleteOrForeignState)
 TEST_F(SharedMergeTreeRecoveryBase, NothingIsDeleted)
 {
     ASSERT_TRUE(writeBase(5));
+    writeDelta(5, 7);
+    ASSERT_TRUE(writeBase(7));
     const auto all = list("");
     EXPECT_THROW(
         removeReplacedRecoveryObjects(makeObjects(), 1, [] { throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "closed"); }), Exception);

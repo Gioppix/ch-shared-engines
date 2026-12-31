@@ -1,0 +1,16 @@
+1
+102	4952	205
+-- a segment of the newest state is damaged
+(CORRUPTED_DATA)
+The checksum of the record does not fit
+the object is named
+-- the state is damaged
+(CORRUPTED_DATA)
+The checksum of the record does not fit
+the object is named
+unknown
+-- without it
+recoverable	102
+102	4952	205
+['k','v','w']
+103
