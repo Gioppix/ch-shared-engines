@@ -392,18 +392,18 @@ void SharedMergeTreeSession::create(const Definition & definition, const ZooKeep
         throw Exception(ErrorCodes::BAD_ARGUMENTS, no_uuid_message);
 
     /// Each attempt starts with a look at the path, so it does not matter whether the last one had an effect.
-    std::optional<UnfinishedCreation> unfinished;
+    CreationProgress progress;
     ZooKeeperRetriesControl retries("SharedMergeTreeSession::create", log, retries_info);
     try
     {
-        retries.retryLoop([&] { createOrJoin(definition, unfinished, check_cancelled); });
+        retries.retryLoop([&] { createOrJoin(definition, progress, check_cancelled); });
     }
     catch (...)
     {
         try
         {
-            if (unfinished)
-                resolve(*getKeeper(), definition, unfinished);
+            if (progress.unfinished)
+                resolve(*getKeeper(), definition, progress);
         }
         catch (...)
         {
@@ -414,9 +414,9 @@ void SharedMergeTreeSession::create(const Definition & definition, const ZooKeep
     }
 }
 
-void SharedMergeTreeSession::resolve(
-    zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const
+void SharedMergeTreeSession::resolve(zkutil::ZooKeeper & keeper, const Definition & definition, CreationProgress & progress) const
 {
+    auto & unfinished = progress.unfinished;
     bool created = false;
     if (unfinished->table)
         created = unfinished->table->resolveCreate(keeper, unfinished->creation);
@@ -424,6 +424,8 @@ void SharedMergeTreeSession::resolve(
         unfinished->creation.cancel(keeper);
     LOG_INFO(log, "The interrupted creation of the table {} at {} {}",
         unfinished->creation.incarnation(), identity.table_path, created ? "had succeeded" : "had no effect");
+    if (created)
+        progress.created = unfinished->creation.incarnation();
 
     /// Only a refusal, or a request that was never sent, allows to delete the object. Otherwise the table can have existed,
     /// even if Keeper does not show it: a Keeper that was restored from an older snapshot has lost it, and its recovery
@@ -434,15 +436,15 @@ void SharedMergeTreeSession::resolve(
 }
 
 void SharedMergeTreeSession::createOrJoin(
-    const Definition & definition, std::optional<UnfinishedCreation> & unfinished, const std::function<void()> & check_cancelled)
+    const Definition & definition, CreationProgress & progress, const std::function<void()> & check_cancelled)
 {
     auto keeper = getKeeper();
 
     while (true)
     {
         check_cancelled();
-        if (unfinished)
-            resolve(*keeper, definition, unfinished);
+        if (progress.unfinished)
+            resolve(*keeper, definition, progress);
 
         auto opened = open(*keeper);
         switch (opened.state)
@@ -475,7 +477,7 @@ void SharedMergeTreeSession::createOrJoin(
                         "A new table needs another path",
                         identity.table_path, lost->first);
                 }
-                createTable(*keeper, definition, unfinished);
+                createTable(*keeper, definition, progress);
                 continue;
             }
             case SharedMergeTreeKeeper::OpenState::Dropping:
@@ -528,6 +530,17 @@ void SharedMergeTreeSession::createOrJoin(
                     "detached, use ATTACH TABLE first. Or create the new table with another path",
                     identity.replica, identity.table_path, uuid_of_member);
         }
+
+        /// The rows of another statement and those of this one would be in one table, and if this one repeats the other, they would be there
+        /// twice. The other one can still be at work, so this does not depend on whether the table is empty. The error is not
+        /// `TABLE_ALREADY_EXISTS`, because with `IF NOT EXISTS` the statement would end without an error and without a table.
+        if (definition.must_be_new && opened.table->getMarker().incarnation != progress.created)
+            throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
+                "The table at {} already exists, so this statement cannot fill it: its rows would be added to those of the statement that has "
+                "created the table. To add them, create the replica with a plain CREATE TABLE and then use INSERT INTO ... SELECT. If the table "
+                "is left from a statement that has failed, wait until the server of that statement has removed it, or remove it with a plain "
+                "CREATE TABLE and DROP TABLE ... SYNC. Or create the new table with another path",
+                identity.table_path);
 
         callbacks.check_table(opened, StructureCheck::Equal);
         if (opened.recovery.state == "starting")
@@ -598,9 +611,9 @@ void SharedMergeTreeSession::createOrJoin(
     }
 }
 
-void SharedMergeTreeSession::createTable(
-    zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const
+void SharedMergeTreeSession::createTable(zkutil::ZooKeeper & keeper, const Definition & definition, CreationProgress & progress) const
 {
+    auto & unfinished = progress.unfinished;
     const auto root_id = SharedMergeTreeKeeper::initializeRoot(keeper, identity.root, randomID()).root_id;
     /// The session belongs to the whole server, so the reservation would stay as long as the server runs. From now on an
     /// exception leaves it to `resolve`.
@@ -656,6 +669,7 @@ void SharedMergeTreeSession::createTable(
         LOG_DEBUG(log, "The path {} has changed while the table was created, will look again: {}", identity.table_path, e.displayText());
         return;
     }
+    progress.created = marker.incarnation;
     unfinished.reset();
 }
 

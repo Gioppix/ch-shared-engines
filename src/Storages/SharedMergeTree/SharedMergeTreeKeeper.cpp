@@ -49,6 +49,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_create_table_lose_reply[];
     extern const char smt_join_throw_before_confirmation[];
     extern const char smt_commit_write_zk_fail_before_op[];
     extern const char smt_commit_write_zk_fail_after_op[];
@@ -613,6 +614,7 @@ void SharedMergeTreeKeeper::sendCreation(zkutil::ZooKeeper & keeper, const Reque
 {
     Responses responses;
     auto code = tryWrite(keeper, ops, responses);
+    fiu_do_on(FailPoints::smt_create_table_lose_reply, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
     if (code == Error::ZOK)
         creation.state = Creation::State::Created;
     else

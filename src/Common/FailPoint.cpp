@@ -94,6 +94,7 @@ namespace DB
     ONCE(smt_detach_part_replica_set_change_before_commit) \
     ONCE(smt_add_part_sleep_after_add_before_commit) \
     ONCE(smt_sleep_in_constructor) \
+    ONCE(smt_create_table_lose_reply) \
     ONCE(smt_create_table_throw_after_join) \
     ONCE(smt_create_table_throw_before_recovery_is_on) \
     ONCE(smt_create_table_throw_before_recovery_starts) \

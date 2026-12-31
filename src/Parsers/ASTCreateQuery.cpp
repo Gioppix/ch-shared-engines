@@ -1378,4 +1378,9 @@ bool ASTCreateQuery::isCreateQueryWithImmediateInsertSelect() const
 {
     return select && !attach && !is_create_empty && !is_ordinary_view && (!is_materialized_view || is_populate);
 }
+
+bool ASTCreateQuery::fillsNewTable() const
+{
+    return isCreateQueryWithImmediateInsertSelect() || (is_clone_as && !attach) || is_filled_by_populate;
+}
 }
