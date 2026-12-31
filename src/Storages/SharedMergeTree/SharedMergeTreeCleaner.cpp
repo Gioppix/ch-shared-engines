@@ -38,6 +38,7 @@ namespace FailPoints
 {
     extern const char smt_cleaner_many_entries_is_ten[];
     extern const char smt_cleaner_pause_after_entry[];
+    extern const char smt_cleaner_pause_after_requested_round[];
     extern const char smt_finish_cleaning_zk_fail_after_op[];
     extern const char smt_slow_deletion_of_objects[];
 }
@@ -608,6 +609,8 @@ void SharedMergeTreeCleaner::run()
         has_many_entries = isMany(waiting.size());
     }
     was_round_finished = is_done;
+    if (was_requested)
+        FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_after_requested_round);
     if (is_done || has_removed_something || has_many_entries || current_sweep)
         look_delay_ms = period_ms;
     else
@@ -618,9 +621,10 @@ void SharedMergeTreeCleaner::run()
     }
     else if (isWaitingForMark() && (was_requested || is_sweep_requested_now))
     {
-        /// Somebody has asked for it now, so it does not wait for the period, which can be much longer.
+        /// Somebody has asked for it now, so it does not wait for the period, which can be much longer. Also if an entry of the log has
+        /// arrived during this round, maybe its own one, and has scheduled the next round after the period.
         std::lock_guard lock(schedule_mutex);
-        if (task->scheduleAfter(wait_for_mark_ms, /*overwrite=*/ false))
+        if (task->scheduleAfter(wait_for_mark_ms, /*overwrite=*/ period_ms > wait_for_mark_ms))
             next_run = NextRun::Soon;
     }
     else
