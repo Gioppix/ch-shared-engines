@@ -14,7 +14,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
 settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1000,
-    shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+    shared_merge_tree_disable_merges_and_mutations_assignment = 1, index_granularity = 8192, index_granularity_bytes = 10485760"
 
 function sql()
 {
