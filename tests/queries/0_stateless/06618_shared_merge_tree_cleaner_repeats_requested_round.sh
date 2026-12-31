@@ -19,7 +19,8 @@ function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
-trap 'sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_requested_round; SYSTEM DISABLE FAILPOINT smt_session_pause_before_joined"' EXIT
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_requested_round; SYSTEM DISABLE FAILPOINT smt_session_pause_before_joined;
+    SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"' EXIT
 
 function wait_for()
 {
@@ -74,5 +75,22 @@ sql "SYSTEM START CLEANUP t"
 wait_for "SELECT count() = 1 FROM system.background_schedule_pool WHERE database = currentDatabase() AND table = 't'
     AND log_name LIKE '%SharedMergeTreeCleaner)' AND delayed AND NOT scheduled AND NOT executing"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause_before_joined"
+wait_for "SELECT count() = 0 FROM $garbage"
+sql "SELECT count(), sum(k) FROM t"
+
+echo "-- the session ends during the round"
+sql "SYSTEM STOP CLEANUP t"
+for k in 7 8; do
+    sql "INSERT INTO t VALUES ($k)"
+    sql "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1"
+done
+sql "INSERT INTO t VALUES (9)"
+wait_for "SELECT count() > 0 AND countIf(state != 'ready') = 0 FROM $garbage"
+sql "SYSTEM ENABLE FAILPOINT smt_cleaner_pause_after_entry"
+sql "SYSTEM START CLEANUP t"
+timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_cleaner_pause_after_entry PAUSE" || echo "timeout"
+sql "SELECT count() > 0 FROM $garbage"
+sql "SYSTEM RECONNECT ZOOKEEPER"
+sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"
 wait_for "SELECT count() = 0 FROM $garbage"
 sql "SELECT count(), sum(k) FROM t"

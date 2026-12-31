@@ -626,6 +626,8 @@ void SharedMergeTreeCleaner::run()
     was_round_finished = is_done;
     if (was_requested)
         FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_after_requested_round);
+    /// There is no mark of this session yet, or the session has ended during the round.
+    const bool can_go_on_soon = isWaitingForMark() || current->keeper->expired();
     if (is_done || has_removed_something || has_many_entries || current_sweep)
         look_delay_ms = period_ms;
     else
@@ -634,7 +636,7 @@ void SharedMergeTreeCleaner::run()
     {
         scheduleDistantRun();
     }
-    else if (isWaitingForMark() && (was_requested || is_sweep_requested_now))
+    else if (can_go_on_soon && (was_requested || is_sweep_requested_now))
     {
         scheduleRequestedRun(look_delay_ms);
     }
@@ -643,7 +645,7 @@ void SharedMergeTreeCleaner::run()
         scheduleRun(look_delay_ms, NextRun::AfterLookInVain);
     }
     std::lock_guard lock(mutex);
-    if (!is_done && (!had_lease || isWaitingForMark()))
+    if (!is_done && (!had_lease || can_go_on_soon))
         is_full_round_requested |= was_requested;
     if (!had_lease && !round_sweep)
         return;
