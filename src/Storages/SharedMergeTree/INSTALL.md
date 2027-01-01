@@ -90,7 +90,7 @@ At its start, a server writes an `<Error>` about `server.key` into its log. It b
 - **Lifecycle:** `bucket-lifecycle.json` ends unfinished uploads after 7 days, and removes versions that were deleted or replaced 7 days ago. **Never add a rule that expires current objects.** Their age does not say whether they are needed.
 - **The 7 days are the time in which you have to notice that an object is missing.** Nobody notices it in a partition that is not read, and a server that still has the object in its cache does not notice it either, not even with `CHECK TABLE` or `BACKUP` (tried on 2027-01-01). A full `BACKUP` has to read everything, so it gets the data or names the object that is missing. An incremental one does not read what its base has. So make a full one more often than every 7 days, or choose a larger number, also if nobody looks for longer, for example in holidays. The price is the storage of everything that merges have replaced in that time, several times the inserted data.
 - **The brake:** `bucket-deny-delete.json` forbids all deletion. It is the first step in most emergencies, so try it once now: switch it on, **check with the key or role of the servers that it works,** restart a server, and switch it off again. The check is to write an object and to delete it, and the deletion has to be refused with `AccessDenied`. The commands are below. **It does not stop the lifecycle rule,** because S3 runs that itself. So if something was deleted or damaged by mistake, also disable the rule for old versions, as shown below, and enable it again at the end.
-- **The brake with `compose.yaml`:** `docker compose exec minio mc admin policy attach s3 deny-delete --user clickhouse`, and `detach` instead of `attach` to switch it off. The check, which has to end with `Access Denied`:
+- **The brake with `compose.yaml`:** `docker compose exec minio mc admin policy attach s3 deny-delete --user clickhouse`, and `detach` instead of `attach` to switch it off. The check has to end with `Access Denied`, and after the brake is off, the same commands have to work, which also removes the object:
 
   ```bash
   docker compose exec minio sh -c 'export MC_HOST_c=http://clickhouse:$MINIO_ROOT_PASSWORD@localhost:9000
@@ -116,9 +116,10 @@ aws s3api put-bucket-lifecycle-configuration --bucket my-bucket --lifecycle-conf
 # The check, with the role of the servers, for example on one of them. The second command has to end with AccessDenied.
 echo test | aws s3 cp - s3://my-bucket/clickhouse/brake-test
 aws s3 rm s3://my-bucket/clickhouse/brake-test
-# Off.
+# Off. The third command removes the object of the check, and has to work now.
 aws iam delete-role-policy --role-name my-role --policy-name deny-delete
 aws s3api put-bucket-lifecycle-configuration --bucket my-bucket --lifecycle-configuration file://bucket-lifecycle.json
+aws s3 rm s3://my-bucket/clickhouse/brake-test
 ```
 
 ## 5. The first table

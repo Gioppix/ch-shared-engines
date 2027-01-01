@@ -478,8 +478,8 @@ After that:
      aws s3api delete-object --bucket my-bucket --key KEY --version-id VERSION_ID        # for each line
      ```
 
-     Look at the list before: what the cleaner has deleted rightly can be there as well. To bring that back does no harm, but it costs storage.
-  4. **If there is no old version any more,** look for a server on which the query of step 2 works *without* the setting. It still has the rows in its cache. Copy them there at once into a new table, with `INSERT INTO db.saved SELECT * FROM db.events`. If no server has them, restore the table from the backup.
+     Look at the list before: what the cleaner has deleted rightly can be there as well. To bring that back does no harm, but it costs storage. Below `recovery/` there can be thousands of these, so bring back only the object that the error names there.
+  4. **If there is no old version any more,** look for a server on which the query of step 2 works *without* the setting. It still has the rows in its cache. Copy them there at once into a new table, with `INSERT INTO db.saved SELECT * FROM db.events`. Try that for each partition, because one server can have some of them and another one the others. If no server has them, restore the table from the backup.
 
   Steps 2 and 4 were tried on 2027-01-01 with one server, step 3 with two servers, and its commands on MinIO.
 - **`DROP DETACHED` by mistake:** the objects stay for 8 minutes, and after that as long as the deletion is stopped, but no tool brings the parts back yet. Ask somebody who knows the engine.
