@@ -312,6 +312,8 @@ std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater:
     const Joined & current, Int64 last, size_t max_entries, std::optional<UInt64> max_lag)
 {
     Strings paths{current.table->epochPath(current.epoch.epoch), current.table->logPath()};
+    if (current.table->hasRecovery())
+        paths.push_back(current.table->recoveryPath());
     const size_t first_entry = paths.size();
     for (size_t i = 1; i <= max_entries; ++i)
         paths.push_back(current.table->logPath(last + static_cast<Int64>(i)));
@@ -331,6 +333,13 @@ std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater:
     if (responses[1].error != Error::ZOK)
         throw Coordination::Exception::fromPath(responses[1].error, paths[1]);
     log_length = responses[1].stat.numChildren;
+    if (current.table->hasRecovery())
+    {
+        if (responses[2].error != Error::ZOK)
+            throw Coordination::Exception::fromPath(responses[2].error, paths[2]);
+        std::lock_guard lock(seen_recovery_mutex);
+        seen_recovery = SeenRecovery{current.epoch.epoch, responses[2].stat.version, std::move(responses[2].data)};
+    }
     /// Before the entry is parsed, because it can be one that this server cannot read.
     if (responses[first_entry].error == Error::ZOK)
         oldest_unapplied_time = responses[first_entry].stat.ctime;
@@ -348,7 +357,12 @@ std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater:
         {
             for (size_t j = i + 1; j < paths.size(); ++j)
                 if (responses[j].error == Error::ZOK)
+                {
+                    /// The replica does not follow since then.
+                    if (i == first_entry)
+                        oldest_unapplied_time = responses[j].stat.ctime;
                     throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing, although {} exists", paths[i], paths[j]);
+                }
             break;
         }
         if (responses[i].error != Error::ZOK)
@@ -370,6 +384,14 @@ size_t SharedMergeTreePartsUpdater::getNextReadSize(size_t max_entries, const Lo
         return next;
     const size_t bytes_in_entry = std::max<size_t>(1, last.bytes / last.entries.size());
     return std::clamp<size_t>(max_bytes_in_one_read / bytes_in_entry, 1, next);
+}
+
+std::optional<SharedMergeTreePartsUpdater::SeenRecovery> SharedMergeTreePartsUpdater::tryGetSeenRecovery(const String & epoch) const
+{
+    std::lock_guard lock(seen_recovery_mutex);
+    if (!seen_recovery || seen_recovery->epoch != epoch)
+        return {};
+    return seen_recovery;
 }
 
 UInt64 SharedMergeTreePartsUpdater::readLogLength(const Joined & current)
@@ -871,6 +893,8 @@ void SharedMergeTreePartsUpdater::applyLog()
 
     try
     {
+        /// Every read after the last `sync` shows this one, which this server has committed before.
+        Int64 visible_entry = -1;
         /// Only a statement that asks for the head needs this. A watch comes from the server of this session anyway.
         if (request)
         {
@@ -878,6 +902,7 @@ void SharedMergeTreePartsUpdater::applyLog()
             {
                 throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected failure before the log is read");
             });
+            visible_entry = acknowledged;
             current->keeper->sync(current->table->logPath());
         }
 
@@ -886,6 +911,7 @@ void SharedMergeTreePartsUpdater::applyLog()
         const UInt64 max_lag = storage.getMaxLogEntries();
         for (size_t max_entries = min_entries_in_one_read; has_news;)
         {
+            const Int64 committed = acknowledged;
             auto read = readLog(*current, position, max_entries, max_lag);
             if (read && read->is_too_far_behind)
             {
@@ -909,6 +935,24 @@ void SharedMergeTreePartsUpdater::applyLog()
                 FailPointInjection::pauseFailPoint(FailPoints::smt_apply_log_pause_before_entry);
                 applyEntry(number, entry);
                 storage.cleaner->onEntry(number, entry, czxid, ctime);
+            }
+
+            if (read->entries.size() < max_entries && position < committed)
+            {
+                /// This is not the end of the log. This node of Keeper lags behind, or so many entries are lost that no later one was in the
+                /// request. Without an error, a query after an own insert would wait for ever.
+                if (position < visible_entry)
+                {
+                    /// The replica does not follow since then.
+                    if (!oldest_unapplied_time)
+                        if (const auto found = current->table->findEntryAfter(*current->keeper, position))
+                            oldest_unapplied_time = found->time_ms;
+                    throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing, although the entry {} was committed",
+                        current->table->logPath(position + 1), visible_entry);
+                }
+                visible_entry = committed;
+                current->keeper->sync(current->table->logPath());
+                continue;
             }
 
             if (read->entries.size() < max_entries)

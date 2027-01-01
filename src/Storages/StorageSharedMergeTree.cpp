@@ -153,8 +153,6 @@ constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
 /// Much longer than the few requests to the object storage need.
 constexpr UInt64 max_wait_for_proof_ms = 30'000;
 
-constexpr size_t max_table_object_size = 1 << 20;
-
 struct PartValidationTasks final : public IStorage::DataValidationTasksBase
 {
     PartValidationTasks(MergeTreeData::DataPartsVector parts_, ContextPtr context_) : parts(std::move(parts_)), context(std::move(context_)) {}
@@ -273,6 +271,7 @@ StorageSharedMergeTree::StorageSharedMergeTree(
                 return recovery->finishDroppedTable(keeper, *opened.table, opened.marker_czxid, check_cancelled);
             },
             .has_recovery_problem = [this] { return recovery->hasProblem(); },
+            .find_foreign_deletion = [this](const auto & joined) { return recovery->findForeignDeletion(joined, getCheckCancelled()); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
@@ -312,8 +311,6 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     /// Before the definition is written on this server: `ATTACH` never takes a name that it does not find.
     if (!expectsExistingState(mode))
     {
-        if (hasRecovery())
-            checkLifetimeWithRecovery(*getSettings());
         auto definition = getDefinition();
         if (database_transaction)
             definition.database_entry = database_transaction->getEntryOfDefinition();
@@ -461,6 +458,8 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     {
         if (has_recovery)
         {
+            /// Not before: the table can exist already, without recovery.
+            checkLifetimeWithRecovery(*getSettings());
             try
             {
                 getRecoveryObjects(object.incarnation).checkConditionalWrites();
@@ -515,7 +514,8 @@ void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & ta
 
     /// The names can be equal in two different services, so compare what is stored there.
     const auto path = getObjectPath(fmt::format("recovery/{}/table", marker.incarnation));
-    if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
+    const auto object = getRecoveryObjects(marker.incarnation).tryRead<TableObject>("table");
+    if (!object)
     {
         /// Of a table that was dropped and cleaned, this is what is left.
         if (getRecoveryObjects(marker.incarnation).tryRead<IncarnationEnd>(incarnation_end_name))
@@ -527,10 +527,8 @@ void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & ta
             path, zookeeper_info.path, overlay_disk->getName());
     }
 
-    const auto object = parseRecord<TableObject>(
-        storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), getContext()->getReadSettings(), max_table_object_size).data);
-    if (object.incarnation != marker.incarnation || object.table_path != zookeeper_info.path || object.root != marker.root
-        || object.root_id != marker.root_id || object.shards != marker.shards)
+    if (object->incarnation != marker.incarnation || object->table_path != zookeeper_info.path || object->root != marker.root
+        || object->root_id != marker.root_id || object->shards != marker.shards)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} describes another table than the one at {}", path, zookeeper_info.path);
 }
 
@@ -541,7 +539,8 @@ void StorageSharedMergeTree::checkLifetimeWithRecovery(const MergeTreeSettings &
     if (seconds < min_seconds)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "The setting `shared_merge_tree_orphaned_objects_lifetime` is {}, but a table that can be recovered from the object storage needs at "
-            "least {} seconds, one day. If Keeper loses entries, the objects of the last inserts belong to no part until somebody recovers the table",
+            "least {} seconds, one day. If Keeper loses entries, the objects of the last inserts belong to no part until somebody recovers the table. "
+            "Only a table that is created with `shared_merge_tree_recovery_period_seconds = 0` can have a shorter time",
             seconds, min_seconds);
 }
 
@@ -1083,8 +1082,8 @@ StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() c
         if (joined->table->hasRecovery())
         {
             const auto recovery_record = parseRecord<Recovery>(joined->keeper->get(joined->table->recoveryPath()));
-            const auto since = joined->table->findTimeOfEntryAfter(*joined->keeper, recovery_record.position);
-            res.recovery_delay = since ? SharedMergeTreeRecovery::getSecondsSince(*since) : 0;
+            const auto missing = joined->table->findEntryAfter(*joined->keeper, recovery_record.position);
+            res.recovery_delay = std::max(missing ? SharedMergeTreeRecovery::getSecondsSince(missing->time_ms) : 0, recovery->getDamagedSeconds());
         }
     }
     catch (const Coordination::Exception & e)
@@ -1189,6 +1188,9 @@ void StorageSharedMergeTree::getStatus(ReplicatedTableStatus & res, bool with_zk
     res.columns_version = metadata_snapshot->metadata_version;
     res.absolute_delay = getAbsoluteDelay();
     res.zookeeper_exception = session->getReadonlyReason();
+    /// The table works, but nobody would look for the reason why it cannot be recovered any more.
+    if (res.zookeeper_exception.empty())
+        res.zookeeper_exception = recovery->getLostEntry();
     res.log_pointer = joined ? updater->getPosition() + 1 : 0;
     res.queue.queue_size = static_cast<UInt32>(updater->getUnopenedCount());
     res.queue.last_queue_update = static_cast<UInt32>(updater->getLastUpdateTime());
@@ -1286,7 +1288,7 @@ bool StorageSharedMergeTree::finishStatement(
 
 bool StorageSharedMergeTree::hasRecovery() const
 {
-    return recovery->isOn() || (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
+    return recovery->wasChecked() ? recovery->isOn() : (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
 }
 
 void StorageSharedMergeTree::commitBeforeReport(const ZooKeeperMetadataTransactionPtr & transaction) const

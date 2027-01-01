@@ -26,7 +26,7 @@ trap 'sql "SYSTEM DISABLE FAILPOINT smt_drop_partition_pause_before_commit; SYST
 function create()
 {
     local columns="(p UInt8, k UInt64, v UInt64, c UInt64 DEFAULT 7, m UInt64 MATERIALIZED v, INDEX i v TYPE minmax) ENGINE ="
-    local rest="PARTITION BY p ORDER BY k SETTINGS storage_policy ="
+    local rest="PARTITION BY p ORDER BY k SETTINGS shared_merge_tree_recovery_period_seconds = 0, storage_policy ="
     sql "CREATE TABLE $1 $columns ${2:-SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$1', '1')} $rest '${3:-s3_cache}';
         CREATE TABLE $1_copy $columns SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_DATABASE/$1_copy', '1') $rest 's3_cache';
         INSERT INTO $1 (p, k, v, c) SELECT 1 + number % 5, number, 1, 1 FROM numbers(50);

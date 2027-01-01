@@ -3251,15 +3251,16 @@ Queries always see a state that the table had, without gaps: inserts become visi
 `0` makes each insert visible at once. Without `shared_merge_tree_max_bytes_of_new_part_to_load`, the setting has no effect.
 )", 0, \
         {"27.1", 0, 1000, "New setting. Inserts of other servers become visible when their parts are in the filesystem cache."}) \
-    DECLARE(UInt64, shared_merge_tree_recovery_period_seconds, 0, R"(
+    DECLARE(UInt64, shared_merge_tree_recovery_period_seconds, 30, R"(
 For `SharedMergeTree` only. If it is not `0` when a table is created, the table writes its state to the object storage at least this
 often, in seconds, so that it can be recovered if ClickHouse Keeper loses all of its data. The object storage has to support conditional
 writes (`If-None-Match`), otherwise the table is not created. Of two servers that write the same object at the same moment, only one may
 succeed. `CREATE` cannot find out whether a service guarantees this. AWS S3 was tested with many writers at the same time. Test any other
 service like this before you rely on it.
 
-A table keeps this property for its whole life: it cannot be turned on or off later. So a table that has to survive the loss of Keeper
-must be created with it.
+A table keeps this property for its whole life: it cannot be turned on or off later. A table that is created with `0` is lost together with
+the data of Keeper. In return, its object storage needs no conditional writes, and `ALTER TABLE ... MOVE PARTITION ... TO TABLE` works
+between two such tables.
 
 Statements like `DROP PARTITION` return only after the object storage has got them, so a recovery does not undo them. Inserts do not
 wait. If Keeper has lost entries that the object storage has, the table is readonly, because it has to be recovered.
@@ -3272,10 +3273,9 @@ confirmed. They become detached parts with the reason `unconfirmed`, `unconfirme
 `ALTER TABLE ... ATTACH PART` with the query setting `allow_attach_unconfirmed_parts` brings one back. Look for rows that are
 there twice after that, because the client can have repeated the insert since.
 
-This is not finished. Nothing deletes the objects that a recovered table does not use. A table that is created with it can only be used by
-this version: later ones refuse it. Drop it before you update the server.
+`SYSTEM RELEASE LOST TABLE` deletes the objects of the lost table that the recovered one does not use.
 )", 0, \
-        {"27.1", 0, 0, "New setting"}) \
+        {"27.1", 0, 30, "New setting. Tables of the engine `SharedMergeTree` can be recovered if ClickHouse Keeper loses its data. Keep the default regardless of `compatibility`, because no earlier version has this engine.", CompatibilitySetting::Ignore}) \
     \
     /** Compress marks and primary key. */ \
     DECLARE(Bool, compress_marks, true, R"(

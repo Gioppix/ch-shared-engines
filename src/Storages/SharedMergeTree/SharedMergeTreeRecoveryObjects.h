@@ -4,6 +4,7 @@
 #include <IO/ReadSettings.h>
 #include <IO/WriteSettings.h>
 #include <Storages/SharedMergeTree/Records.h>
+#include <Common/Exception.h>
 #include <Common/Logger_fwd.h>
 
 #include <ctime>
@@ -12,6 +13,21 @@
 
 namespace DB
 {
+
+/// An object is there, but its content is not what anybody has written. Not for the content of another version, or an error of the object storage.
+class DamagedRecoveryObjectException : public Exception
+{
+public:
+    DamagedRecoveryObjectException(const Exception & reason, const String & object_name_) : Exception(reason), object_name(object_name_) { }
+
+    const String & getObjectName() const { return object_name; }
+
+private:
+    DamagedRecoveryObjectException * clone() const override { return new DamagedRecoveryObjectException(*this); }
+    void rethrow() const override { throw *this; } /// NOLINT(cert-err60-cpp)
+
+    String object_name;
+};
 
 /// The objects of one incarnation below `recovery/<incarnation>/`, or of one root below `recovery_cross/<root id>/`, that are written once.
 ///
@@ -29,7 +45,7 @@ public:
     template <typename T>
     T writeOnce(const String & name, const T & record) const
     {
-        return SharedMergeTree::parseRecord<T>(writeContentOnce(name, SharedMergeTree::serializeRecord(record)));
+        return parse<T>(name, writeContentOnce(name, SharedMergeTree::serializeRecord(record)));
     }
 
     /// For an object that decides nothing by itself, because nobody else can have its name.
@@ -46,7 +62,7 @@ public:
     std::optional<T> tryRead(const String & name) const
     {
         const auto content = tryReadContent(name);
-        return content ? std::make_optional(SharedMergeTree::parseRecord<T>(*content)) : std::nullopt;
+        return content ? std::make_optional(parse<T>(name, *content)) : std::nullopt;
     }
 
     /// The names of all objects, in no particular order. More than one request can be needed, and what changes meanwhile can be missing.
@@ -75,6 +91,21 @@ public:
     time_t getStorageTime() const;
 
 private:
+    template <typename T>
+    T parse(const String & name, const String & content) const
+    {
+        try
+        {
+            return SharedMergeTree::parseRecord<T>(content);
+        }
+        catch (Exception & e)
+        {
+            throwWithObject(e, name);
+        }
+    }
+
+    /// Says which object it was, and what to do if it is damaged.
+    [[noreturn]] void throwWithObject(Exception & e, const String & name) const;
     void writeContent(const String & name, const String & content) const;
     String writeContentOnce(const String & name, const String & content) const;
     std::optional<String> tryReadContent(const String & name) const;

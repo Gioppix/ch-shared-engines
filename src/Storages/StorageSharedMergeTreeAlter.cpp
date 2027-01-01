@@ -3,6 +3,8 @@
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
 #include <DataTypes/NestedUtils.h>
+#include <Databases/DDLDependencyVisitor.h>
+#include <Databases/DDLLoadingDependencyVisitor.h>
 #include <Databases/DatabaseOnDisk.h>
 #include <Databases/DatabaseReplicated.h>
 #include <Databases/DatabaseReplicatedHelpers.h>
@@ -234,6 +236,19 @@ void StorageSharedMergeTree::checkDefinitionInDatabase(const StorageInMemoryMeta
         table_id.getNameForLogs(), getReplicatedDatabaseShardName(database), stored->formatForErrorMessage(), own->formatForErrorMessage());
 }
 
+void StorageSharedMergeTree::checkDependencies(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const
+{
+    const auto table_id = getStorageID();
+    const auto name = table_id.getQualifiedName();
+    const auto definition = DatabaseCatalog::instance().getDatabase(table_id.database_name)->getCreateTableQuery(table_id.table_name, query_context);
+    applyMetadataChangesToCreateQuery(definition, metadata, query_context);
+    /// As in `writeDefinition`, where the current database is the one of the server.
+    const auto context = getContext();
+    const auto referential = getDependenciesFromCreateQuery(context, name, definition, context->getCurrentDatabase()).dependencies;
+    const auto loading = getLoadingDependenciesFromCreateQuery(context, name, definition);
+    DatabaseCatalog::instance().checkTableCanBeAddedWithNoCyclicDependencies(name, referential, loading);
+}
+
 void StorageSharedMergeTree::alterLocally(
     const AlterCommands & commands, const ContextPtr & query_context, AlterLockHolder & table_lock_holder)
 {
@@ -403,6 +418,7 @@ void StorageSharedMergeTree::alterSchema(
         const auto change = getMetadataWithSchema(schema, old_metadata);
         checkDefinition(change.metadata, *settings);
         checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), change.metadata, query_context);
+        checkDependencies(change.metadata, query_context);
         if (changesDefinitionInDatabase(query_context))
         {
             checkDefinitionInDatabase(*old_metadata, query_context);

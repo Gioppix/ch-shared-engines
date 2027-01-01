@@ -64,8 +64,8 @@ sql "
     $(insert compact 1 1) SYSTEM SYNC REPLICA compact_2; OPTIMIZE TABLE compact_2 FINAL; $(check compact_1 merged)
     $(insert projection 1 1) SYSTEM SYNC REPLICA projection_2; OPTIMIZE TABLE projection_2 FINAL; $(check projection_1 merged_projection)
 
-    -- A copy that was damaged in Keeper does not count.
-    $(create damaged "$two" "$compact") SYSTEM ENABLE FAILPOINT smt_updater_pause; $(insert damaged 0 1)"
+    -- A copy that was damaged in Keeper does not count. With recovery, the object storage could get the damaged one.
+    $(create damaged "$two" "$compact, shared_merge_tree_recovery_period_seconds = 0") SYSTEM ENABLE FAILPOINT smt_updater_pause; $(insert damaged 0 1)"
 entry=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/damaged/log'")
 record=$(sql "SELECT value FROM system.zookeeper WHERE path = '$path/damaged/log' AND name = '$entry'")
 changed=${record/columns format version: 1/columns format version: 7}

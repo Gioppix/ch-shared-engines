@@ -27,6 +27,8 @@ namespace
 
 constexpr size_t min_entries_in_one_read = 4;
 constexpr size_t max_entries_in_one_read = 64;
+/// Without knowing their size.
+constexpr Int64 max_entries_in_first_read = 16;
 
 [[noreturn]] void throwDropped(const String & table)
 {
@@ -44,7 +46,8 @@ void checkRead(const auto & read, const String & path)
 }
 
 SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
-    zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry, LogOf log_of) const
+    zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry, LogOf log_of,
+    const std::optional<ExpectedRecoveryLog> & expected) const
 {
     const bool is_dropped = log_of == LogOf::DroppedTable;
     const auto marker_path = is_dropped ? tablePath() + "/dropping-" + marker.incarnation : markerPath();
@@ -65,6 +68,12 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
             }
             auto next = result->recovery.position + static_cast<Int64>(result->entries.size()) + 1;
             for (size_t i = 0; i < count && (!last_entry || next <= *last_entry); ++i, ++next)
+                paths.push_back(logPath(next));
+        }
+        else if (expected && !last_entry)
+        {
+            const auto end = std::min(expected->last_entry, expected->position + max_entries_in_first_read);
+            for (auto next = expected->position + 1; next <= end; ++next)
                 paths.push_back(logPath(next));
         }
 
@@ -92,11 +101,13 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
         /// The entries after the position are never removed, so with the same version all that was read before is still there.
         if (!result || result->version != reads[1].stat.version)
         {
+            const bool is_first = !result;
             result.emplace();
             result->recovery = parseRecord<Recovery>(reads[1].data);
             result->version = reads[1].stat.version;
             bytes = 0;
-            if (paths.size() > first_entry)
+            /// The entries that were read begin after another position.
+            if (paths.size() > first_entry && !(is_first && result->recovery.position == expected->position))
                 continue;
         }
         result->is_replaced = reads[2].error == Error::ZOK;
@@ -110,9 +121,12 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
         {
             if (reads[i].error == Error::ZNONODE)
             {
+                /// What comes before a lost entry can still be written. The next read begins with the lost one.
+                if (!last_entry && !result->entries.empty())
+                    return std::move(*result);
                 for (size_t j = i + 1; j < paths.size(); ++j)
                     if (reads[j].error == Error::ZOK)
-                        throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing, but {} exists", paths[i], paths[j]);
+                        throw LostLogEntryException(ErrorCodes::CORRUPTED_DATA, "The log entry {} is missing, but {} exists", paths[i], paths[j]);
                 return std::move(*result);
             }
             checkRead(reads[i], paths[i]);
@@ -128,15 +142,48 @@ SharedMergeTreeKeeper::RecoveryLog SharedMergeTreeKeeper::readRecoveryLog(
             return std::move(*result);
         if (!last_entry && bytes >= max_bytes)
             return std::move(*result);
+        /// The later ones have time until the next call.
+        if (expected && expected->last_entry > result->recovery.position
+            && result->recovery.position + static_cast<Int64>(result->entries.size()) >= expected->last_entry)
+            return std::move(*result);
     }
 }
 
-std::optional<Int64> SharedMergeTreeKeeper::findTimeOfEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const
+std::optional<SharedMergeTreeKeeper::FoundEntry> SharedMergeTreeKeeper::findEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const
 {
     Coordination::Stat stat;
-    if (!keeper.exists(logPath(position + 1), &stat))
+    if (keeper.exists(logPath(position + 1), &stat))
+        return FoundEntry{.number = position + 1, .time_ms = stat.ctime};
+
+    /// The log ends there, or entries are lost.
+    std::optional<Int64> next;
+    Strings names;
+    /// If this node is missing, somebody is removing the table.
+    keeper.tryGetChildren(logPath(), names);
+    for (const auto & name : names)
+        if (const auto number = parseLogName(name); number > position && (!next || number < *next))
+            next = number;
+    if (!next || !keeper.exists(logPath(*next), &stat))
         return {};
-    return stat.ctime;
+    return FoundEntry{.number = *next, .time_ms = stat.ctime};
+}
+
+void SharedMergeTreeKeeper::checkHasEntryAfter(zkutil::ZooKeeper & keeper, Int64 marker_czxid, Int64 position, Int64 last) const
+{
+    chassert(position < last);
+    /// One request shows one state.
+    const Strings paths{markerPath(), recoveryPath(), replacedPath(), logPath(position + 1)};
+    auto reads = keeper.tryGet(paths);
+    for (size_t i = 0; i < paths.size(); ++i)
+        if (reads[i].error != Error::ZNONODE)
+            checkRead(reads[i], paths[i]);
+    auto exists = [&](size_t i) { return reads[i].error == Error::ZOK; };
+    if (!exists(0) || reads[0].stat.czxid != marker_czxid || !exists(1) || exists(2) || exists(3))
+        return;
+    const auto recovery = parseRecord<Recovery>(reads[1].data);
+    if (recovery.state == "on" && recovery.position == position)
+        throw LostLogEntryException(ErrorCodes::CORRUPTED_DATA,
+            "The log entry {} is missing, although the entry {} was committed", paths[3], last);
 }
 
 bool SharedMergeTreeKeeper::advanceRecovery(
@@ -149,6 +196,8 @@ bool SharedMergeTreeKeeper::advanceRecovery(
     auto recovery = read.recovery;
     recovery.position = position;
     recovery.id = id;
+    /// They can say something about the earlier position, and this version does not know what.
+    recovery.extensions.clear();
     Requests ops{
         checkIdentity(log_of == LogOf::DroppedTable ? tablePath() + "/dropping-" + marker.incarnation : markerPath(), marker_czxid),
         zkutil::makeSetRequest(recoveryPath(), serializeRecord(recovery), read.version)};

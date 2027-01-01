@@ -1147,7 +1147,7 @@ TEST_F(SharedMergeTreeCleaningTest, FeatureStopsSweep)
     EXPECT_EQ(find_orphans().size(), 1);
 
     const auto format = zk->get("/t/format");
-    zk->set("/t/format", format + "feature: recovery draft\n");
+    zk->set("/t/format", format + "feature: recovery\n");
     EXPECT_EQ(find_orphans().size(), 1);
     EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).feature_without_sweep);
 
@@ -1342,19 +1342,87 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, RecoveryLog)
     EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1, /*last_entry=*/ last + 5).entries.size(), last);
     EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid + 1, 1); }), ErrorCodes::TABLE_IS_READ_ONLY);
 
+    /// Whatever the caller expects, the entries are right, and all are there that the caller knows.
+    auto expect = [&](Int64 position, Int64 last_entry)
+    {
+        const SharedMergeTreeKeeper::ExpectedRecoveryLog expected{.position = position, .last_entry = last_entry};
+        const auto found = table.readRecoveryLog(*zk, czxid, 1 << 20, {}, SharedMergeTreeKeeper::LogOf::Table, expected);
+        ASSERT_LE(found.entries.size(), read.entries.size()) << position << " " << last_entry;
+        EXPECT_GE(found.entries.size(), last_entry ? std::min(last_entry, last) : last) << position << " " << last_entry;
+        /// With the right position, not one more.
+        if (!position && last_entry)
+            EXPECT_EQ(found.entries.size(), std::min(last_entry, last)) << last_entry;
+        for (size_t i = 0; i < found.entries.size(); ++i)
+        {
+            EXPECT_EQ(found.entries[i].number, read.entries[i].number);
+            EXPECT_EQ(found.entries[i].text, read.entries[i].text);
+        }
+        EXPECT_EQ(found.version, read.version);
+    };
+    for (const auto & [position, last_entry] : std::vector<std::pair<Int64, Int64>>{
+        {0, last}, {0, last - 3}, {0, last + 5}, {0, 0}, {2, last}, {last, last}, {last + 1, 1}, {0, 1000}})
+        expect(position, last_entry);
+
     const auto id = parseRecord<LogEntry>(read.entries[2].text).id;
-    EXPECT_TRUE(table.advanceRecovery(*zk, czxid, read, 3, id));
+    /// A key of a later version can say something about the earlier position.
+    auto with_key = read;
+    with_key.recovery.extensions.emplace_back("x-about: the earlier position");
+    EXPECT_TRUE(table.advanceRecovery(*zk, czxid, with_key, 3, id));
     /// Another replica with the same delta is too late.
     EXPECT_FALSE(table.advanceRecovery(*zk, czxid, read, 3, id));
     EXPECT_EQ(errorOf([&] { table.advanceRecovery(*zk, czxid, read, 0, id); }), ErrorCodes::CORRUPTED_DATA);
     const auto next = table.readRecoveryLog(*zk, czxid, 1);
     EXPECT_EQ(next.recovery.position, 3);
     EXPECT_EQ(next.recovery.id, id);
+    EXPECT_TRUE(next.recovery.extensions.empty());
     ASSERT_EQ(next.entries.size(), 1);
     EXPECT_EQ(next.entries[0].number, 4);
 
+    /// What comes before a lost entry is still there, unless somebody needs a later one.
     zk->remove(table.logPath(5));
-    EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid, 1 << 20); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1 << 20).entries.size(), 1);
+    EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid, 1 << 20, /*last_entry=*/ 6); }), ErrorCodes::CORRUPTED_DATA);
+}
+
+TEST_F(SharedMergeTreeRecoverableCleaningTest, LostLogEntry)
+{
+    for (size_t i = 1; i <= 10; ++i)
+        insert(i);
+    setRecovery(3);
+    const auto czxid = first.joined.marker_czxid;
+    const auto last = static_cast<Int64>(zk->getChildren(table.logPath()).size()) - 1;
+    auto get_time = [&](Int64 number)
+    {
+        Coordination::Stat stat;
+        EXPECT_TRUE(zk->exists(table.logPath(number), &stat));
+        return stat.ctime;
+    };
+    auto expect_found = [&](Int64 position, Int64 number)
+    {
+        const auto found = table.findEntryAfter(*zk, position);
+        ASSERT_TRUE(found);
+        EXPECT_EQ(found->number, number);
+        EXPECT_EQ(found->time_ms, get_time(number));
+    };
+
+    expect_found(3, 4);
+    EXPECT_FALSE(table.findEntryAfter(*zk, last));
+    EXPECT_NO_THROW(table.checkHasEntryAfter(*zk, czxid, 3, last));
+
+    zk->remove(table.logPath(4));
+    zk->remove(table.logPath(5));
+    expect_found(3, 6);
+    EXPECT_THROW(table.readRecoveryLog(*zk, czxid, 1 << 20), LostLogEntryException);
+    EXPECT_THROW(table.checkHasEntryAfter(*zk, czxid, 3, last), LostLogEntryException);
+    /// Somebody has written a delta meanwhile, or the table is another one.
+    EXPECT_NO_THROW(table.checkHasEntryAfter(*zk, czxid, 4, last));
+    EXPECT_NO_THROW(table.checkHasEntryAfter(*zk, czxid + 1, 3, last));
+    /// The table has stopped.
+    table.setReplaced(*zk, czxid, 1);
+    EXPECT_NO_THROW(table.checkHasEntryAfter(*zk, czxid, 3, last));
+    /// Somebody is removing the table.
+    zk->removeRecursive(table.logPath());
+    EXPECT_FALSE(table.findEntryAfter(*zk, 3));
 }
 
 TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsWrittenAfterReplacement)

@@ -2,6 +2,10 @@
 1
 1
 42
+-- the same with recovery: the object storage does not say either that it was dropped
+1
+1
+42
 -- a path that was written by hand
 	0
 theirs	0

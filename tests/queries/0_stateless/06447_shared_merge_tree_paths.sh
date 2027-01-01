@@ -83,7 +83,8 @@ incarnation=$(sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = 
 url=$(sql "SELECT concat(extract(value, 'endpoint: ([^\\n]*)'), '/', extract(value, 'bucket: ([^\\n]*)'), '/', extract(value, 'prefix: ([^\\n]*)'), '/recovery/$incarnation/table')
     FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables' AND name = '$incarnation'")
 object="s3('$(sed -E 's|([^:])/+|\1/|g' <<< "$url")', 'clickhouse', 'clickhouse', 'RawBLOB', 'data String')"
-data=$(sql "SELECT base64Encode(data) FROM $object")
+# Without its checksum, as an older version has written it. Otherwise only the checksum would not fit.
+data=$(sql "SELECT base64Encode(replaceRegexpOne(data, 'x-checksum: [0-9a-f]{32}\n$', '')) FROM $object")
 function replace_object()
 {
     sql "INSERT INTO FUNCTION $object SELECT $1 SETTINGS s3_truncate_on_insert = 1"

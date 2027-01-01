@@ -30,6 +30,7 @@ namespace ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int FAULT_INJECTED;
     extern const int TABLE_IS_READ_ONLY;
+    extern const int TIMEOUT_EXCEEDED;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
@@ -69,9 +70,14 @@ constexpr size_t min_entries_before_base = 1000;
 constexpr UInt64 default_period_seconds = 30;
 constexpr UInt64 min_retry_ms = 50;
 constexpr UInt64 max_retry_ms = 5'000;
+/// A query that has failed waits for the reason.
+constexpr UInt64 max_ms_of_explanation = 10'000;
 
 const String replaced_reason
     = "The table was recovered in another Keeper, and everything goes on there. Here it can only be read and dropped";
+
+constexpr auto lost_log_entry_advice
+    = "Nothing that comes after it gets into the object storage any more, see \"An entry of the log is missing\" in `RUNBOOK.md`";
 
 /// `SYSTEM RESTORE REPLICA` shows it too, because it can do nothing as long as Keeper has the nodes of the table.
 constexpr auto lost_entries_advice
@@ -209,7 +215,9 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::compare
                 "The object storage says that the table {} was dropped or recovered, but Keeper still has it, for example because it was "
                 "restored from an older snapshot. Whatever is written now would be lost, because the table cannot be recovered again",
                 table.getMarker().incarnation), .is_keeper_behind = true};
-        if (chain->id != *read.recovery.id)
+        /// If the object that has it is damaged, only the next delta can tell. The position is right in any case.
+        const bool is_id_known = !chain->damaged || !chain->id.empty();
+        if (is_id_known && chain->id != *read.recovery.id)
             return Problem{.reason = fmt::format(
                 "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
                 "snapshot. According to Keeper, the object storage has the log up to the entry {} with the id {}, but it does not. {}",
@@ -224,7 +232,8 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::compare
             .position = read.recovery.position,
             .base_position = chain->beginning,
             .deltas_after_base = chain->deltas,
-            .look_ns = now_ns};
+            .look_ns = now_ns,
+            .damaged = chain->damaged};
         return {};
     }
 }
@@ -233,7 +242,10 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
     zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid)
 {
     if (!table.hasRecovery())
+    {
+        was_checked = true;
         return {};
+    }
 
     std::optional<Problem> result;
     try
@@ -249,8 +261,24 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             last_look_for_end_ns = compared->look_ns;
             base_position = compared->base_position;
             deltas_after_base = compared->deltas_after_base;
-            position = compared->position;
+            {
+                std::lock_guard lock(checked_mutex);
+                if (checked_incarnation != table.getMarker().incarnation)
+                {
+                    damaged_object.clear();
+                    damaged_since_ms = 0;
+                }
+                checked_incarnation = table.getMarker().incarnation;
+                position = compared->position;
+            }
+            if (compared->damaged)
+            {
+                setDamagedObject(compared->damaged->name);
+                LOG_ERROR(log, "The table can be used, but not recovered if Keeper loses its data, because an object is damaged: {}",
+                    compared->damaged->error);
+            }
             generation = compared->generation;
+            was_checked = true;
             storage.showSignOfLife();
         }
     }
@@ -344,6 +372,22 @@ std::optional<String> SharedMergeTreeRecovery::writeEndOfDroppedTable(
             /// Whoever has written a delta after the last entry has read it from Keeper.
             if (const auto delta = read.is_replaced ? std::nullopt : objects.tryRead<Delta>(name))
                 return keep(describeEntry(delta->entries, {}));
+            if (!read.is_replaced)
+            {
+                /// If many entries are lost, the end of the log looks the same, and the table would come back without them. The entry of the drop
+                /// itself shows that, too.
+                const Int64 next = read.recovery.position + 1;
+                if (const auto found = table.findEntryAfter(keeper, read.recovery.position); found && found->number != next)
+                {
+                    /// These were several requests. Somebody else can have gone on with this meanwhile.
+                    const auto again
+                        = table.readRecoveryLog(keeper, dropping_czxid, /*max_bytes=*/ 0, /*last_entry=*/ 0, LogOf::DroppedTable);
+                    if (again.is_removed || again.version != read.version)
+                        continue;
+                    throw LostLogEntryException(ErrorCodes::CORRUPTED_DATA,
+                        "The log entry {} is missing, but {} exists", table.logPath(next), table.logPath(found->number));
+                }
+            }
             break;
         }
 
@@ -448,6 +492,41 @@ void SharedMergeTreeRecovery::lookBeforeDeletion(const Joined & current)
     look(current);
 }
 
+std::optional<String> SharedMergeTreeRecovery::findForeignDeletion(const Joined & current, const std::function<void()> & check_cancelled)
+{
+    if (!current.table->hasRecovery())
+        return {};
+    /// Many parts can ask at once, and the session finds out the rest.
+    if (has_problem)
+        return "Keeper and the object storage do not say the same about the table any more, see `zookeeper_exception` in `system.replicas`";
+
+    auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeRecovery::findForeignDeletion");
+    if (current.keeper->exists(current.table->replacedPath()))
+        return replaced_reason;
+    const auto check = [check_cancelled, watch = Stopwatch()]
+    {
+        check_cancelled();
+        if (watch.elapsedMilliseconds() >= max_ms_of_explanation)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "The object storage has not answered for {} seconds", max_ms_of_explanation / 1000);
+    };
+    const ThreadGroupSwitcher switcher(
+        makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
+    try
+    {
+        lookForEnd(current);
+        if (!generation)
+            throw Exception(ErrorCodes::ABORTED, "The table was not compared with the object storage yet");
+        look(current);
+    }
+    catch (const Exception & e)
+    {
+        if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY)
+            throw;
+        return e.message();
+    }
+    return {};
+}
+
 void SharedMergeTreeRecovery::compareBeforeSweep(const Joined & current)
 {
     if (!current.table->hasRecovery())
@@ -461,33 +540,56 @@ void SharedMergeTreeRecovery::compareBeforeSweep(const Joined & current)
     }
     if (!compared)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The recovery of the table is not on, so the objects that seem to belong to nobody stay");
+    if (compared->damaged)
+        setDamagedObject(compared->damaged->name);
+    std::lock_guard lock(checked_mutex);
+    if (!damaged_object.empty())
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The objects that seem to belong to nobody stay, because the object {} of the recovery is damaged", damaged_object);
 }
 
-bool SharedMergeTreeRecovery::lacksJoin(const Joined & current) const
+void SharedMergeTreeRecovery::advancePosition(const String & incarnation, Int64 new_position)
+{
+    std::lock_guard lock(checked_mutex);
+    if (checked_incarnation == incarnation && position < new_position)
+        position = new_position;
+}
+
+std::optional<Int64> SharedMergeTreeRecovery::findMissingJoin(const Joined & current) const
 {
     const auto read = current.table->readRecoveryLog(*current.keeper, current.epoch.marker_czxid, max_bytes_in_delta);
-    return std::ranges::any_of(read.entries, [](const auto & entry)
+    std::optional<Int64> result;
+    for (const auto & entry : read.entries)
     {
         if (entry.number <= first_join_entry)
-            return false;
+            continue;
         const auto type = parseRecord<LogEntry>(entry.text).type;
-        return type == "empty" || type == "close epoch";
-    });
+        if (type == "empty" || type == "close epoch")
+            result = entry.number;
+    }
+    /// More than one delta is missing, and a join can be behind the entries that were read. To write all is not more work than to read all.
+    if (const auto newest = storage.updater->getNewestEntry(); !read.entries.empty() && read.entries.back().number < newest)
+        result = newest;
+    return result;
 }
 
-bool SharedMergeTreeRecovery::writeDelta(const Joined & current)
+bool SharedMergeTreeRecovery::writeDelta(const Joined & current, Int64 last_entry, std::optional<Int32> * seen)
 {
     auto & keeper = *current.keeper;
     const auto & table = *current.table;
     const auto marker_czxid = current.epoch.marker_czxid;
 
-    auto read = table.readRecoveryLog(keeper, marker_czxid, max_bytes_in_delta);
+    auto read = table.readRecoveryLog(keeper, marker_czxid, max_bytes_in_delta, /*last_entry=*/ {}, SharedMergeTreeKeeper::LogOf::Table,
+        SharedMergeTreeKeeper::ExpectedRecoveryLog{.position = position, .last_entry = last_entry});
     if (read.is_replaced)
         throwReplaced();
     if (read.recovery.state != "on" || read.recovery.generation != generation)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The recovery of the table is {} in the generation {} instead of on in {}",
             read.recovery.state, read.recovery.generation, generation.load());
     position = read.recovery.position;
+    /// Another replica has written a delta, and no entry has come since that would have shown it.
+    if (seen && std::exchange(*seen, read.version) != read.version)
+        return false;
     if (read.entries.empty())
         return false;
 
@@ -531,6 +633,8 @@ bool SharedMergeTreeRecovery::writeDelta(const Joined & current)
     if (table.advanceRecovery(keeper, marker_czxid, read, last, parseRecord<LogEntry>(delta.entries.back().text).id))
     {
         position = last;
+        if (seen)
+            *seen = read.version + 1;
         last_written = last;
         ++deltas_after_base;
         LOG_DEBUG(log, "The object storage has the log up to the entry {}", last);
@@ -598,6 +702,29 @@ void SharedMergeTreeRecovery::writeBase(const Joined & current)
     removeReplacedRecoveryObjects(objects, generation, [&] { look(current); });
 }
 
+void SharedMergeTreeRecovery::checkHasNextEntry(const Joined & current, Int64 last_entry) const
+{
+    /// This node of Keeper can lag behind.
+    current.keeper->sync(current.table->tablePath());
+    if (const Int64 from = position; from < last_entry)
+        current.table->checkHasEntryAfter(*current.keeper, current.epoch.marker_czxid, from, last_entry);
+}
+
+String SharedMergeTreeRecovery::rememberLostEntry(const LostLogEntryException & e)
+{
+    auto message = fmt::format("{}. {}", e.message(), lost_log_entry_advice);
+    std::lock_guard lock(lost_entry_mutex);
+    lost_entry_after = position;
+    lost_entry_message = message;
+    return message;
+}
+
+String SharedMergeTreeRecovery::getLostEntry() const
+{
+    std::lock_guard lock(lost_entry_mutex);
+    return generation && lost_entry_after == position ? lost_entry_message : "";
+}
+
 void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void()> & check_cancelled)
 {
     if (!generation || position >= entry)
@@ -612,6 +739,7 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
     };
     size_t failures = 0;
     String last_error;
+    bool is_lost = false;
     try
     {
         while (true)
@@ -639,14 +767,23 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
             {
                 const ThreadGroupSwitcher switcher(
                     makeStoppableGroup(storage.getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
-                if (current && writeDelta(*current))
+                if (current && writeDelta(*current, std::max(entry, storage.updater->getNewestEntry())))
                 {
                     failures = 0;
                     continue;
                 }
-                /// The entry was committed, so this node of Keeper lags behind.
                 if (current)
-                    current->keeper->sync(current->table->tablePath());
+                    checkHasNextEntry(*current, entry);
+            }
+            catch (const LostLogEntryException & e)
+            {
+                is_lost = true;
+                throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION, "{}", rememberLostEntry(e));
+            }
+            catch (const DamagedRecoveryObjectException & e)
+            {
+                /// Somebody has to act first.
+                throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION, "{}", e.message());
             }
             catch (...)
             {
@@ -661,8 +798,11 @@ void SharedMergeTreeRecovery::waitForEntry(Int64 entry, const std::function<void
     {
         may_lack_join = true;
         task->schedule();
-        e.addMessage("The table has the log entry {}, but the object storage does not have it yet. "
-            "If Keeper is lost before that, a recovery can undo the change", entry);
+        if (is_lost)
+            e.addMessage("The table has the log entry {}, but the object storage does not get it. If Keeper is lost, a recovery undoes the change", entry);
+        else
+            e.addMessage("The table has the log entry {}, but the object storage does not have it yet. "
+                "If Keeper is lost before that, a recovery can undo the change", entry);
         if (!last_error.empty())
             e.addMessage("The last attempt has failed: {}", last_error);
         throw;
@@ -676,11 +816,78 @@ UInt64 SharedMergeTreeRecovery::getSecondsSince(Int64 time_ms)
 
 UInt64 SharedMergeTreeRecovery::getDelaySeconds() const
 {
-    const Int64 since_ms = missing_since_ms;
     /// Nobody writes without a session, and then the table is readonly.
-    if (!since_ms || position >= missing_entry || !storage.session->tryGetJoined())
+    if (!storage.session->tryGetJoined())
         return 0;
-    return getSecondsSince(since_ms);
+    const Int64 since_ms = missing_since_ms;
+    return std::max(since_ms && position < missing_entry ? getSecondsSince(since_ms) : 0, getDamagedSeconds());
+}
+
+UInt64 SharedMergeTreeRecovery::getDamagedSeconds() const
+{
+    const Int64 since_ms = damaged_since_ms;
+    return since_ms ? getSecondsSince(since_ms) : 0;
+}
+
+void SharedMergeTreeRecovery::setDamagedObject(const String & name)
+{
+    std::lock_guard lock(checked_mutex);
+    if (damaged_object == name)
+        return;
+    damaged_object = name;
+    /// If two objects are damaged, one server can find them in turn.
+    if (!damaged_since_ms)
+        damaged_since_ms = timeInMilliseconds(std::chrono::system_clock::now());
+}
+
+void SharedMergeTreeRecovery::lookAtDamagedObject(const Joined & current)
+{
+    if (!damaged_since_ms
+        || (since_look_at_damaged_object && since_look_at_damaged_object->elapsedMilliseconds() < periods_between_looks * getPeriodMs()))
+        return;
+    since_look_at_damaged_object.emplace();
+    String name;
+    {
+        std::lock_guard lock(checked_mutex);
+        name = damaged_object;
+    }
+    const auto & incarnation = current.table->getMarker().incarnation;
+    const auto objects = storage.getRecoveryObjects(incarnation);
+    if (isNeededAndDamaged(objects, generation, name))
+        return;
+
+    /// Often there is more than one, so read everything that a recovery needs. This happens only after a repair.
+    try
+    {
+        const auto table = objects.tryRead<TableObject>("table");
+        if (!table)
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "The object recovery/{}/table is missing", incarnation);
+        readRecoveryState(objects, *table, generation, [this]
+        {
+            if (stopped)
+                throw Exception(ErrorCodes::ABORTED, "The table is shut down");
+        });
+    }
+    catch (const DamagedRecoveryObjectException & e)
+    {
+        setDamagedObject(e.getObjectName());
+        LOG_ERROR(log, "The object {} of the recovery was repaired or replaced, but another one is damaged, so the table still cannot be recovered: {}",
+            name, e.message());
+        return;
+    }
+    catch (...)
+    {
+        tryLogCurrentException(log, fmt::format(
+            "The object {} of the recovery was repaired or replaced, but the rest cannot be read. Will look again", name));
+        return;
+    }
+
+    std::lock_guard lock(checked_mutex);
+    if (damaged_object != name)
+        return;
+    damaged_object.clear();
+    damaged_since_ms = 0;
+    LOG_INFO(log, "The object {} of the recovery is not damaged any more, or a newer state has replaced it", name);
 }
 
 void SharedMergeTreeRecovery::run()
@@ -705,40 +912,69 @@ void SharedMergeTreeRecovery::run()
         const auto current = storage.session->tryGetJoined();
         /// Before anything is read, because a statement can set it again meanwhile.
         const bool may_be_urgent = current && may_lack_join.exchange(false);
-        if (current && storage.updater->getPosition() > position)
+        if (current && seen_epoch != current->epoch.epoch)
         {
-            Coordination::Stat stat;
-            const auto recovery = parseRecord<Recovery>(current->keeper->get(current->table->recoveryPath(), &stat));
-            position = recovery.position;
-            /// Before the attempt to write, which can take long if the object storage does not answer.
-            if (missing_entry != recovery.position + 1 || !missing_since_ms)
+            seen_epoch = current->epoch.epoch;
+            seen_version.reset();
+            since_seen.restart();
+        }
+        /// Its own commits count, too: if an entry between them is lost, the replica cannot apply them, and its position stays.
+        const auto lacks_entry = [&] { return current && storage.updater->getNewestEntry() > position; };
+        if (lacks_entry())
+        {
+            /// Every replica looks at this, and the first one that sees no progress for long enough writes. After that, the others see
+            /// progress, so it is always the same one as long as it lives.
+            const auto seen = storage.updater->tryGetSeenRecovery(seen_epoch);
+            if (seen && (!seen_version || *seen_version < seen->version))
             {
-                missing_since_ms = current->table->findTimeOfEntryAfter(*current->keeper, recovery.position).value_or(0);
-                missing_entry = recovery.position + 1;
-            }
-            /// Every replica looks at this, and the first one that sees no progress for a whole period writes. After that, the others
-            /// see progress, so it is always the same one as long as it lives. Only a join does not wait: if Keeper starts with a copy from
-            /// before it, a `DROP TABLE` on another replica has to find it in the object storage.
-            const bool is_urgent = may_be_urgent && lacksJoin(*current);
-            if (!is_urgent && seen_version != stat.version)
-            {
-                seen_version = stat.version;
+                seen_version = seen->version;
                 since_seen.restart();
+                advancePosition(current->table->getMarker().incarnation, parseRecord<Recovery>(seen->record).position);
             }
-            else if (is_urgent || since_seen.elapsedMilliseconds() + next_run_ms / 2 >= period_ms)
+        }
+        /// Before the log is written, because nothing after that happens if an entry is lost.
+        if (current)
+            lookAtDamagedObject(*current);
+        if (lacks_entry())
+        {
+            const Int64 next_entry = position + 1;
+            /// Before the attempt to write, which can take long if the object storage does not answer.
+            if (missing_entry != next_entry || !missing_since_ms)
+            {
+                Int64 since_ms = 0;
+                if (missing_since_ms)
+                    since_ms = timeInMilliseconds(std::chrono::system_clock::now());
+                /// If the next entry is lost, the time of the first one after it.
+                else if (const auto found = current->table->findEntryAfter(*current->keeper, next_entry - 1))
+                    since_ms = found->time_ms;
+                missing_since_ms = since_ms;
+                missing_entry = next_entry;
+            }
+            /// Only a join does not wait for the period: if Keeper starts with a copy from before it, a `DROP TABLE` on another replica has to
+            /// find it in the object storage.
+            const auto missing_join = may_be_urgent ? findMissingJoin(*current) : std::nullopt;
+            /// The others leave the one that wrote the last delta enough time for the next one. With the same time for all, two of them that
+            /// have written at once would do so again in each period, because both begin to wait when they have finished.
+            const UInt64 wait_ms = last_written == position ? period_ms : period_ms + next_run_ms;
+            if (missing_join || since_seen.elapsedMilliseconds() + next_run_ms / 2 >= wait_ms)
             {
                 /// Otherwise a statement is writing. A thread of the pool does not wait for it, the next run looks again.
                 std::unique_lock lock(write_mutex, std::try_to_lock);
                 if (lock)
                 {
-                    /// After the object storage was away for some time, one delta is not enough.
-                    while (!stopped && storage.updater->getPosition() > position && writeDelta(*current))
+                    /// After the object storage was away for some time, one delta is not enough. But what comes meanwhile is for the next
+                    /// period, otherwise a table with many inserts would get a small delta after each large one.
+                    const auto last_entry = std::max(storage.updater->getNewestEntry(), missing_join.value_or(0));
+                    /// The delta of another replica can end before the join.
+                    auto * seen = missing_join ? nullptr : &seen_version;
+                    while (!stopped && last_entry > position && writeDelta(*current, last_entry, seen))
                         ;
-                    current->keeper->exists(current->table->recoveryPath(), &stat);
-                    seen_version = stat.version;
                     since_seen.restart();
+                    /// If many entries are lost, the log seems to end before them, and without this nobody would see an error.
+                    if (!stopped && last_entry > position)
+                        checkHasNextEntry(*current, last_entry);
                 }
-                else if (is_urgent)
+                else if (missing_join)
                     may_lack_join = true;
             }
         }
@@ -750,12 +986,24 @@ void SharedMergeTreeRecovery::run()
                 writeBase(*current);
                 since_base_failed.reset();
             }
+            catch (const DamagedRecoveryObjectException & e)
+            {
+                setDamagedObject(e.getObjectName());
+                since_base_failed.emplace();
+                throw;
+            }
             catch (...)
             {
                 since_base_failed.emplace();
                 throw;
             }
         }
+    }
+    catch (const LostLogEntryException & e)
+    {
+        /// Nobody can bring it back, so there is no hurry to try again.
+        LOG_ERROR(log, "{}", rememberLostEntry(e));
+        since_seen.restart();
     }
     catch (...)
     {

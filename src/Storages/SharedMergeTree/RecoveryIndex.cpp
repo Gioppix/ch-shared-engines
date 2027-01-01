@@ -2,6 +2,7 @@
 
 #include <Storages/SharedMergeTree/RecordValidation.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
+#include <Storages/SharedMergeTree/RecoveryRight.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <IO/SharedThreadPools.h>
 #include <Common/SetWithMemoryTracking.h>
@@ -33,7 +34,8 @@ std::optional<TableObject> readTable(
 }
 
 /// The incarnations in the index that were not simply dropped. Usually that is one at most, but the index has an entry for each table that
-/// was ever dropped at this path. So this reads as little as possible of them, and in parallel.
+/// was ever dropped at this path. So this reads as little as possible of them, and in parallel. A table that came back after it was dropped
+/// is not in the result, but its successor is, because that has an entry of its own.
 VectorWithMemoryTracking<String> readUnfinished(
     const String & table_path,
     const SharedMergeTreeRecoveryObjects & index,
@@ -103,7 +105,7 @@ RecoveryIndex readRecoveryIndex(
         if (real.contains(current))
             return;
 
-        std::optional<IncarnationEnd> previous_end;
+        std::optional<IncarnationDecision> previous_decision;
         std::optional<TableObject> previous_table;
         String previous;
         Predecessors history;
@@ -114,7 +116,7 @@ RecoveryIndex readRecoveryIndex(
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "Cycle in the successors of the table at {} at incarnation {}", table_path, current);
             const auto objects = get_objects(current);
             auto predecessors = objects.tryRead<Predecessors>("predecessors");
-            if (previous_end)
+            if (previous_decision)
             {
                 if (!predecessors || predecessors->predecessors.size() != history.predecessors.size() + 1
                     || predecessors->predecessors.back().incarnation != previous
@@ -128,26 +130,27 @@ RecoveryIndex readRecoveryIndex(
             else if (predecessors)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The first incarnation {} at {} has predecessors", current, table_path);
 
-            auto end = objects.tryRead<IncarnationEnd>("end");
-            auto table = readTable(objects, current, table_path, /*required=*/ !end);
-            if (previous_end && table && table->root_id != previous_end->root_id)
+            auto decision = readDecision(current, objects);
+            auto table = readTable(objects, current, table_path, /*required=*/ !decision);
+            if (previous_decision && table && table->root_id != previous_decision->root_id)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong root id of the successor {} at {}", current, table_path);
-            if (!end)
+            if (!decision)
             {
                 result.current.emplace(current, std::move(*table));
                 return;
             }
-            if (!end->successor)
-            {
-                if ((table && end->root_id != table->root_id) || (previous_end && end->root_id != previous_end->root_id))
-                    throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong root id of the dropped table {} at {}", current, table_path);
+            if (const auto & dropped_by = decision->dropped_by;
+                dropped_by && ((table && *dropped_by != table->root_id) || (previous_decision && *dropped_by != previous_decision->root_id)))
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "Wrong root id of the dropped table {} at {}", current, table_path);
+            /// This version has no statement that brings a dropped table back. But a later one can have done it, and the successor must not be
+            /// taken for an attempt that has lost: `CREATE` would make an empty table over it.
+            if (!decision->successor)
                 return;
-            }
 
             previous_table = std::move(table);
             previous = std::move(current);
-            current = *end->successor;
-            previous_end = std::move(end);
+            current = *decision->successor;
+            previous_decision = std::move(decision);
         }
     };
 

@@ -2,6 +2,7 @@
 #include <Storages/MergeTree/MergeTreePartInfo.h>
 #include <IO/ReadBufferFromString.h>
 #include <IO/ReadHelpers.h>
+#include <Common/SipHash.h>
 
 
 namespace DB::ErrorCodes
@@ -76,19 +77,66 @@ std::string_view Columns::next()
     return token;
 }
 
+namespace
+{
+
+std::string_view getChecksumKey(Checksum checksum)
+{
+    return checksum == Checksum::Required ? "checksum: " : "x-checksum: ";
+}
+
+void skipVersion(std::string_view & text)
+{
+    /// Only a valid number is a version that a newer server can have written. Anything else is damage.
+    constexpr std::string_view key = "format version: ";
+    const auto end = text.find('\n');
+    require(text.starts_with(key) && end != std::string_view::npos, "format version");
+    const auto version = number<UInt64>(text.substr(key.size(), end - key.size()));
+    if (version != 1)
+        throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown format version {} of a SharedMergeTree record", version);
+    text.remove_prefix(end + 1);
+}
+
+}
+
+void addChecksum(String & text, Checksum checksum)
+{
+    if (checksum == Checksum::None)
+        return;
+    const auto hash = sipHash128String(text);
+    text += getChecksumKey(checksum);
+    text += hash;
+    text += '\n';
+}
+
+void checkChecksum(std::string_view & text, Checksum checksum)
+{
+    if (checksum == Checksum::None)
+        return;
+    const auto key = getChecksumKey(checksum);
+    const auto content = text.substr(0, text.size() - std::min(text.size(), key.size() + 32 + 1));
+    const auto line = text.substr(content.size());
+    if (line.starts_with(key) && line.ends_with('\n') && content.ends_with('\n')
+        && line.substr(key.size(), 32) == sipHash128String(content.data(), content.size()))
+    {
+        text = content;
+        return;
+    }
+    /// If the key is anywhere else, something has changed around it.
+    if (checksum == Checksum::Optional && !text.contains(key))
+        return;
+    /// Another version can end in another way.
+    skipVersion(text);
+    if (!text.contains(key))
+        throw Exception(ErrorCodes::CORRUPTED_DATA,
+            "The record has no checksum: it was cut, or a test version from before the frozen format has written it");
+    throw Exception(ErrorCodes::CORRUPTED_DATA, "The checksum of the record does not fit, so it is damaged");
+}
+
 Reader::Reader(std::string_view text, Kind kind)
 {
     if (kind != Kind::Nested)
-    {
-        /// Only a valid number is a version that a newer server can have written. Anything else is damage.
-        constexpr std::string_view key = "format version: ";
-        const auto end = text.find('\n');
-        require(text.starts_with(key) && end != std::string_view::npos, "format version");
-        const auto version = number<UInt64>(text.substr(key.size(), end - key.size()));
-        if (version != 1)
-            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION, "Unknown format version {} of a SharedMergeTree record", version);
-        text.remove_prefix(end + 1);
-    }
+        skipVersion(text);
 
     while (!text.empty())
     {

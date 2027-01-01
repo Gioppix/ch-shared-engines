@@ -66,8 +66,8 @@ private:
     /// The only incarnation with this path that can be recovered.
     SharedMergeTree::TableObject findSource() const;
     void checkNotInUse(zkutil::ZooKeeper & keeper, const SharedMergeTree::TableObject & source) const;
-    /// Throws if this version does not know everything that the lost table uses. Then nothing has been changed yet, and a newer server can
-    /// recover it.
+    /// Throws if this version does not know everything that the lost table uses, or if an object of its state is damaged. Then nothing has
+    /// been changed yet: a newer server can recover it, and it goes on if its old Keeper comes back.
     void checkCanRead(const SharedMergeTree::TableObject & source);
 
     /// From here on, nothing can be committed or deleted in the lost table. Returns nothing if it has turned its recovery off.

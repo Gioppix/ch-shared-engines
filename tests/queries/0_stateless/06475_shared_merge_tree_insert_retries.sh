@@ -78,12 +78,12 @@ function get_epoch()
     sql "SELECT extract(value, 'epoch: ([0-9a-f]*)') FROM system.zookeeper WHERE path = '$path/$1/members' AND name = '1'"
 }
 
-# Each part is one object, so that the test can count the uploads.
+# Each part is one object, so that the test can count the uploads. $2: more settings
 function create()
 {
     # The cleaner must not remove entries of the log that the test looks at.
     sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '1') ORDER BY k
-        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0"
+        SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0${2:+, $2}"
 }
 
 # The replica stays without a session until the failpoint smt_session_pause is disabled.
@@ -138,7 +138,8 @@ sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
 wait
 sql "SELECT k FROM late"
 
-create t
+# With recovery, the object storage would get the log as it is at any moment, and the test changes it by hand.
+create t "shared_merge_tree_recovery_period_seconds = 0"
 epoch=$(get_epoch t)
 
 echo "-- the session is lost before the request"

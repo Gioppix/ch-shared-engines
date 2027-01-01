@@ -63,7 +63,14 @@ show 1
 before=$(get_entries_behind)
 for i in 1 2 3; do sql "INSERT INTO r1 VALUES ($i)"; done
 echo "$(($(get_entries_behind) - before)) more entries behind"
-sql "SELECT holds_cleaning FROM system.shared_merge_tree_epochs WHERE database = currentDatabase() AND table = 'r1' AND replica_name = '2'"
+# The first replica writes its own position only every 10 to 20 seconds. With recovery it has joined one entry earlier than the second one, so
+# until then it is the one that holds the log.
+for _ in {1..600}; do
+    holds=$(sql "SELECT holds_cleaning FROM system.shared_merge_tree_epochs WHERE database = currentDatabase() AND table = 'r1' AND replica_name = '2'")
+    [[ $holds == 0 ]] || break
+    sleep 0.1
+done
+echo "$holds"
 sql "SELECT log_max_index + 1 - log_pointer, absolute_delay, total_replicas, active_replicas, mapSort(replica_is_active), last_queue_update > now() - INTERVAL 1 HOUR,
         last_queue_update_exception, zookeeper_exception
     FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
