@@ -1,0 +1,17 @@
+{
+    "Rules": [
+        {
+            "ID": "abort-unfinished-uploads",
+            "Status": "Enabled",
+            "Filter": {},
+            "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+        },
+        {
+            "ID": "drop-deleted-versions",
+            "Status": "Enabled",
+            "Filter": {},
+            "NoncurrentVersionExpiration": { "NoncurrentDays": 7 },
+            "Expiration": { "ExpiredObjectDeleteMarker": true }
+        }
+    ]
+}
