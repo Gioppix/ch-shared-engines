@@ -3,6 +3,7 @@
 #include <Processors/Sinks/SinkToStorage.h>
 #include <Interpreters/InsertDeduplication.h>
 #include <Storages/MergeTree/InsertBlockInfo.h>
+#include <Storages/MutationCommands.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/StorageInMemoryMetadata.h>
@@ -36,9 +37,12 @@ private:
     {
         /// Declared first: it deletes the objects, so it must outlive the part and its uploads.
         SharedMergeTreePartAttemptPtr attempt;
+        /// With the structure of `metadata_snapshot`, also if the part has another one.
         BlockWithPartition block;
         /// Its tokens belong to the rows of `block`: one for a normal insert, and one for each query of an async insert.
         DeduplicationInfo::Ptr deduplication_info;
+        /// The structure of `temp_part`.
+        StorageMetadataPtr metadata;
         MergeTreeTemporaryPartPtr temp_part;
         UInt64 elapsed_ns = 0;
         ProfileEvents::Counters counters;
@@ -53,11 +57,14 @@ private:
 
     /// Object storage writes in the background, so the parts of one block are finished while the next one is prepared.
     void finishDelayedParts();
-    /// Returns false if no row is left, which can happen with `optimize_on_insert`.
+    /// Writes the rows with the structure `target_metadata`, also once more if there is a part already. Returns false if no row is left, which
+    /// can happen with `optimize_on_insert`.
     bool upload(NewPart & new_part);
+    /// An `ALTER` has changed the columns since the part was written, and `target_metadata` is the structure that it needs now.
+    struct Altered {};
     /// Returns the number of the log entry. If the rows of some tokens are already in the table, it inserts nothing and returns
-    /// these tokens. Then the part is gone, and the other rows need a new one.
-    std::variant<Int64, Strings> commit(NewPart & new_part);
+    /// these tokens. Then the part is gone, and the other rows need a new one. After `Altered`, all rows need a new one.
+    std::variant<Int64, Strings, Altered> commit(NewPart & new_part);
     enum class Refusal
     {
         /// This proves no duplicate.
@@ -66,6 +73,8 @@ private:
         BlockNumber,
         /// The table was altered since the part was written, but the part is still good.
         Metadata,
+        /// The same, but the part cannot be used any more.
+        Columns,
     };
     /// Sends the part once, with a new block number, and returns the number of its log entry, or why it can be sent again. Throws if
     /// it was not inserted for another reason, and also if nobody knows. In that case `insert` has to be resolved before anything
@@ -102,6 +111,7 @@ private:
     [[noreturn]] void throwEpochClosed(const SharedMergeTreeSession::Joined & joined, const String & part_name) const;
 
     StorageSharedMergeTree & storage;
+    /// The structure of all blocks of this insert.
     const StorageMetadataPtr metadata_snapshot;
     const size_t max_parts_per_block;
     const ContextPtr context;
@@ -114,7 +124,12 @@ private:
     /// Evaluated on the thread of the query, and thrown when the sink starts.
     std::exception_ptr too_many_parts_exception;
     bool has_consumed = false;
-    /// If the table was altered since the query has begun: the newest version for which the parts of this query were found good.
+    /// The structure for the parts. It differs from `metadata_snapshot` only if the table was altered since the insert has begun, in a way that
+    /// older parts need a mutation or get another TTL.
+    StorageMetadataPtr target_metadata;
+    /// What these `ALTER`s do to the columns of a block.
+    MutationCommands alters;
+    /// If the table was altered since `target_metadata`: the newest version for which parts with this structure were found good.
     std::optional<Int32> checked_metadata_version;
     std::vector<NewPart> delayed_parts;
 };
