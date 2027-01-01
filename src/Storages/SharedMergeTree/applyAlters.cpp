@@ -8,6 +8,7 @@
 #include <Interpreters/MaterializedColumnDependencies.h>
 #include <Interpreters/addMissingDefaults.h>
 #include <Interpreters/inplaceBlockConversions.h>
+#include <Parsers/ASTAlterQuery.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MutationCommands.h>
