@@ -977,20 +977,29 @@ class Audit:
                     self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
 
     def check_older_tokens(self, inc):
-        """The mutations that the lost incarnation has finished are not known, so its merges may have left no rows.
-        But what the first state had must be there, except for what a mutation in it can have deleted since."""
+        """Not all mutations of the lost incarnation are known, so its merges may have left no rows.
+        But what the first state had must be there, if no mutation in it was left to do for the part."""
         state, parts = self.first_states[inc]
         ranges = defaultdict(list)
         for kind, part in parts.values():
             if kind == "parts":
-                ranges[part.info.partition].append((part.info.first, part.info.last, 0))
-        ends = defaultdict(int)
+                # A part without rows can go at any time. Others have the mutations up to the version in the name.
+                version = part.info.mutation if int(part.metadata["rows"]) else -1
+                ranges[part.info.partition].append((part.info.first, part.info.last, version))
+        ends, marked = defaultdict(int), defaultdict(int)
         for _, text in state["mutation"]:
-            for partition, end in mutated_blocks(text).items():
-                ends[partition] = max(ends[partition], end)
+            # A lightweight delete only marks the rows. They go with the next merge, also long after this mutation.
+            for numbers in (ends, marked) if "_row_exists" in text else (ends,):
+                for partition, end in mutated_blocks(text).items():
+                    numbers[partition] = max(numbers[partition], end)
         for table, partition, blocks in self.older_tokens[inc]:
             lost = covered_blocks(blocks, ranges[partition])
-            if mutated := {block for block in lost if block < ends[partition]}:
+            mutated = {
+                block
+                for block, version in lost.items()
+                if version < 0 or max(block, version) < ends[partition] or block < marked[partition]
+            }
+            if mutated:
                 print(
                     f"no part for token blocks {sorted(mutated)} in {table}/{partition},"
                     " a mutation from before the recovery can have deleted their rows"
