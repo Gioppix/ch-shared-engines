@@ -425,6 +425,7 @@ class Audit:
         self.authors = {}
         # The objects of tables that have no node any more.
         self.removed = defaultdict(dict)
+        self.proofs = defaultdict(list)
         self.log_texts = defaultdict(dict)
         self.insert_tokens = {}
         self.errors = Findings()
@@ -1191,6 +1192,9 @@ class Audit:
             print(f"pending {path}")
             return True
         if inc not in self.tables and inc not in self.unregistered and inc not in self.lost:
+            if re.fullmatch(rf"scratch-{HEX}", name):
+                self.proofs[inc].append(path)
+                return True
             # The node of a dropped table goes last, and what was decided stays for ever.
             if not re.fullmatch(PERMANENT_NAME, name):
                 return False
@@ -1518,6 +1522,20 @@ class Audit:
                     print(f"permanent {path}")
                 else:
                     self.orphan(path, self.objects[path][1].timestamp())
+
+    def check_proofs(self):
+        """`CREATE` proves that conditions are respected before it writes anything else.
+
+        If it is killed there, this one object stays for ever, and nothing else has the id of this incarnation.
+        """
+        for inc, paths in sorted(self.proofs.items()):
+            others = [path for path in self.objects if inc in path and path not in paths]
+            for path in paths:
+                size, modified = self.objects[path][:2]
+                if len(paths) == 1 and size <= len("first") and not others:
+                    print(f"unfinished CREATE {inc} before its first object {path}")
+                else:
+                    self.orphan(path, modified.timestamp())
 
     def check_end(self, inc, path):
         """The decision how an incarnation ended. It is written before the registration of the dropped table."""
@@ -2277,6 +2295,7 @@ class Audit:
         self.check_marks()
         self.errors.about = None
         self.check_removed()
+        self.check_proofs()
         self.errors.about = SEVERAL_TABLES
         for reason in self.find_changes().values():
             raise ValueError(reason)
