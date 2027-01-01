@@ -69,13 +69,14 @@ function show_writers()
             AND message LIKE 'The object storage has the state base-%' ORDER BY event_time_microseconds)"
 }
 
+# $1: the replica, $2: its columns
 function create()
 {
-    sql "CREATE TABLE t_$1 (k UInt64) ENGINE = SharedMergeTree('$path', '$1') ORDER BY k
+    sql "CREATE TABLE t_$1 $2 ENGINE = SharedMergeTree('$path', '$1') ORDER BY k
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 1, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 }
 
-create 1
+create 1 "(k UInt64)"
 directory=$(sql "SELECT concat(extract(value, 'endpoint: ([^\n]*)'), '/', extract(value, 'bucket: ([^\n]*)'), '/', extract(value, 'prefix: ([^\n]*)'), '/recovery/', name)
     FROM system.zookeeper WHERE path = '/clickhouse/shared_merge_tree/tables'
         AND name = (SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path' AND name LIKE 'table-%') FORMAT TSV" | sed -E 's|([^:])/+|\1/|g')
@@ -99,7 +100,7 @@ sql "SELECT count() >= 4 FROM $(objects delta) WHERE position >= $before"
 sql "SELECT state, rows FROM system.shared_merge_tree_recoverable WHERE path = '$path'"
 
 echo "-- whoever has written the newest state writes the next one, also if only the other replica writes the log"
-create 2
+create 2 "AS t_1"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_base_limit_is_ten_entries"
 for _ in 1 2; do
     before=$(get_newest_base)
