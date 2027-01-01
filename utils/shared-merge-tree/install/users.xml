@@ -1,0 +1,19 @@
+<!-- Removes the user `default`, which has no password, and creates `admin`: /etc/clickhouse-server/users.d/admin.xml.
+     ADMIN_PASSWORD_SHA256 in the environment of the server is the output of: printf '%s' 'the password' | sha256sum | cut -d' ' -f1
+     Create all other users with CREATE USER ... ON CLUSTER my_cluster. -->
+<clickhouse>
+    <users>
+        <default remove="remove"/>
+        <admin>
+            <password_sha256_hex from_env="ADMIN_PASSWORD_SHA256"/>
+            <!-- Better only the addresses from which you administer the servers, and those of the servers. -->
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <access_management>1</access_management>
+            <named_collection_control>1</named_collection_control>
+        </admin>
+    </users>
+</clickhouse>

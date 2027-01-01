@@ -1,0 +1,104 @@
+<!-- What a server with SharedMergeTree tables needs in addition to the default configuration: /etc/clickhouse-server/config.d/shared.xml.
+     The same file on all servers. What differs, and everything that is secret, comes from the environment:
+
+       REPLICA               the name of this server, never used twice, for example server1
+       CLUSTER_SECRET        any long random text, the same on all servers
+       S3_ENDPOINT           bucket and prefix, for example https://my-bucket.s3.eu-central-1.amazonaws.com/clickhouse/
+       S3_REGION             for example eu-central-1
+       AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY    only if the machine has no role that may use the bucket
+-->
+<clickhouse>
+    <!-- Without this, the server only answers on its own machine. First put users.xml in place, which removes the user without a password. -->
+    <listen_host>0.0.0.0</listen_host>
+
+    <macros>
+        <shard>01</shard>
+        <replica from_env="REPLICA"/>
+    </macros>
+
+    <zookeeper>
+        <node>
+            <host>keeper1</host>
+            <port>9181</port>
+        </node>
+        <node>
+            <host>keeper2</host>
+            <port>9181</port>
+        </node>
+        <node>
+            <host>keeper3</host>
+            <port>9181</port>
+        </node>
+    </zookeeper>
+
+    <!-- For ON CLUSTER and clusterAllReplicas. With the secret, the servers need no password for each other. -->
+    <remote_servers>
+        <my_cluster>
+            <secret from_env="CLUSTER_SECRET"/>
+            <shard>
+                <internal_replication>true</internal_replication>
+                <replica>
+                    <host>server1</host>
+                    <port>9000</port>
+                </replica>
+                <replica>
+                    <host>server2</host>
+                    <port>9000</port>
+                </replica>
+            </shard>
+        </my_cluster>
+    </remote_servers>
+
+    <!-- Tables name the policy: SETTINGS storage_policy = 's3'. Do not make it the default: the log tables of each server would go to the bucket too. -->
+    <storage_configuration>
+        <disks>
+            <s3_objects>
+                <type>s3</type>
+                <endpoint from_env="S3_ENDPOINT"/>
+                <region from_env="S3_REGION"/>
+                <use_environment_credentials>1</use_environment_credentials>
+            </s3_objects>
+            <!-- Keeps what was read on the local disk. At most about 70 % of the disk. It can be lost at any time. -->
+            <s3_cache>
+                <type>cache</type>
+                <disk>s3_objects</disk>
+                <path>s3/</path>
+                <max_size>100Gi</max_size>
+            </s3_cache>
+        </disks>
+        <policies>
+            <s3>
+                <volumes>
+                    <main>
+                        <disk>s3_cache</disk>
+                    </main>
+                </volumes>
+            </s3>
+        </policies>
+    </storage_configuration>
+
+    <!-- The log tables of the server are on the local disk and would grow without end. Keep this from the first start on: after a change,
+         the server renames the old table, for example to query_log_0, and begins a new one. Then drop the old one yourself. -->
+    <query_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_log>
+    <query_thread_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_thread_log>
+    <query_views_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_views_log>
+    <query_metric_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_metric_log>
+    <part_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></part_log>
+    <text_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></text_log>
+    <trace_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></trace_log>
+    <instrumentation_trace_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></instrumentation_trace_log>
+    <metric_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></metric_log>
+    <asynchronous_metric_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></asynchronous_metric_log>
+    <error_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></error_log>
+    <processors_profile_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></processors_profile_log>
+    <asynchronous_insert_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></asynchronous_insert_log>
+    <background_schedule_pool_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></background_schedule_pool_log>
+    <backup_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></backup_log>
+    <blob_storage_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></blob_storage_log>
+    <s3queue_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></s3queue_log>
+    <aggregated_zookeeper_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></aggregated_zookeeper_log>
+    <zookeeper_connection_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></zookeeper_connection_log>
+    <iceberg_metadata_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></iceberg_metadata_log>
+    <delta_lake_metadata_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></delta_lake_metadata_log>
+    <opentelemetry_span_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></opentelemetry_span_log>
+</clickhouse>
