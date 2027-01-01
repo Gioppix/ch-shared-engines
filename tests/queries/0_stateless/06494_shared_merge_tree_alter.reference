@@ -32,9 +32,11 @@ k, c	k	d + toIntervalYear(1)
 -- an insert that has begun before the ALTER
 inserted
 1	2
-METADATA_MISMATCH
-METADATA_MISMATCH
+inserted
+inserted
 1	7
+2	3
+3	4
 -- two at the same time
 CANNOT_ASSIGN_ALTER
 i1	k UInt64 , d DateTime , a UInt64 7, y UInt64 

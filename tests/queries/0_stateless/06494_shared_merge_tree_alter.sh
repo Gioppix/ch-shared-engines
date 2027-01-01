@@ -110,7 +110,7 @@ sql "CREATE TABLE i1 (k UInt64, d DateTime) ENGINE = SharedMergeTree('$path/i', 
 sql "CREATE TABLE i2 (k UInt64, d DateTime) ENGINE = SharedMergeTree('$path/i', '2') ORDER BY k $settings"
 insert_and_alter i1 "SELECT 1, now()" "ALTER TABLE i2 ADD COLUMN a UInt64 DEFAULT k + 1"
 sql "SELECT k, a FROM i2 ORDER BY k"
-# A part that was written with the old TTL would never get the new one.
+# A part that was written with the old TTL would never get the new one. So these rows are written again, with the values that they have already.
 insert_and_alter i1 "(k, d) SELECT 2, now()" "ALTER TABLE i2 MODIFY TTL d + INTERVAL 1 YEAR"
 insert_and_alter i1 "(k, d) SELECT 3, now()" "ALTER TABLE i2 MODIFY COLUMN a UInt64 DEFAULT 7 TTL d + INTERVAL 1 YEAR"
 sql "OPTIMIZE TABLE i1 FINAL"

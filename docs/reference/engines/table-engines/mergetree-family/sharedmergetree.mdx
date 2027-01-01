@@ -117,9 +117,15 @@ ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout =
 
 ### Inserts during an ALTER {#inserts-during-an-alter}
 
-An `ALTER` that rewrites parts or changes a `TTL` stops the inserts that are running at this moment. They end with `METADATA_MISMATCH` and have to be repeated. Other changes, such as `ADD COLUMN`, `UPDATE` or `DELETE`, do not disturb them.
+An `ALTER` does not stop the inserts that are running at this moment. If it rewrites parts or changes a `TTL`, such an insert counts as executed before it: the server converts the rows in the same way as the parts that exist, and writes them once more. So a value of a dropped column is gone, and a renamed column has its values. The insert takes longer, but its rows are there once, and a client can repeat it as usual.
 
-**With `async_insert = 1` and `wait_for_async_insert = 0`, no client gets this error, and the rows are lost.** So use `wait_for_async_insert = 1`, the default, or stop these inserts before such an `ALTER`, and then run `SYSTEM FLUSH ASYNC INSERT QUEUE` on each server, because the rows can still be in its queue. `system.asynchronous_insert_log` shows the inserts that have failed, if this log is enabled on the server.
+An insert still ends with an error, and has to be repeated, in these cases:
+
+- A value cannot be converted to the new type of its column. Then the `ALTER` would also have failed for a part with this value.
+- The mutation of the `ALTER` was removed while the insert was running, by `KILL MUTATION` or because there were many newer ones (`METADATA_MISMATCH`).
+- The rows are still in the queue for asynchronous inserts when a column that they name is dropped or renamed (`NO_SUCH_COLUMN_IN_TABLE`).
+
+**With `async_insert = 1` and `wait_for_async_insert = 0`, no client gets such an error, and the rows are lost.** So use `wait_for_async_insert = 1`, the default, or stop these inserts before you drop or rename a column or change its type, and then run `SYSTEM FLUSH ASYNC INSERT QUEUE` on each server. `system.asynchronous_insert_log` shows the inserts that have failed, if this log is enabled on the server.
 
 ### In a Replicated database {#changes-in-a-replicated-database}
 
