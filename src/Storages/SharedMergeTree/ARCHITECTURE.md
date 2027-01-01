@@ -1099,7 +1099,7 @@ A `retired` node is checked again later. There can be 100,000 of them for months
 
 Records whose uids are in `T/cleaning` already come first. A batch needs four or five requests to Keeper, about as many as each entry needed before. Its requests to the object storage go one after the other. Several at once would be another source of partial failures, and S3 answers with 503 if too much comes at once.
 
-**If the object storage refuses something:** with an answer for each object, only the records of the refused ones stay. If a request fails as a whole, nothing of it is confirmed, and the rest of the round takes one record at a time, so that one key that spoils its request cannot hold back all others.
+**If the object storage refuses something:** with an answer for each object, only the records of the refused ones stay. If nothing of a batch can be finished, for example because a request fails as a whole, the same records are tried again at once, and they and all others of this round go one at a time. So one key that spoils its request each time cannot hold back the others.
 
 **Two cleaners at once** happen whenever one loses its lease and goes on. That is harmless, because these rules hold for both:
 

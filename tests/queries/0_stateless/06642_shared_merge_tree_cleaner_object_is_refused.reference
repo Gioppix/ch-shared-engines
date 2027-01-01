@@ -1,0 +1,8 @@
+-- one object is refused
+entries	1
+its parts are in the list	1
+parts	2
+the list is empty	1
+-- each request for the objects of several entries fails
+the list is empty	1
+402	39820

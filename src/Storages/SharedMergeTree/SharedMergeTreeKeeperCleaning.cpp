@@ -517,7 +517,7 @@ String SharedMergeTreeKeeper::recordPath(const Garbage & garbage) const
 }
 
 SharedMergeTreeKeeper::CleaningPlan SharedMergeTreeKeeper::beginCleaning(
-    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Garbage> & batch) const
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, std::span<const Garbage> batch) const
 {
     UnorderedSetWithMemoryTracking<std::string_view> uids;
     for (const auto & garbage : batch)

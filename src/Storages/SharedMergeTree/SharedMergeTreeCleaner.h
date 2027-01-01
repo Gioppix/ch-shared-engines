@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 
 
 namespace DB
@@ -152,9 +153,9 @@ private:
         Stop,
     };
     /// Records that go together, because each request takes long and can be for many of them.
-    using Batch = VectorWithMemoryTracking<Garbage>;
-    /// Takes the next ones from `position` on. At least one, however large it is.
-    Batch takeBatch(Batch & garbage, size_t & position, bool goes_alone) const;
+    using Batch = std::span<const Garbage>;
+    /// The first ones of `garbage`. At least one, however large it is.
+    Batch takeBatch(Batch garbage, bool goes_alone) const;
     struct RemovedRecords
     {
         VectorWithMemoryTracking<Int64> entries;
@@ -163,7 +164,7 @@ private:
         size_t parts = 0;
     };
     /// `removed` is also set after `Failed`: the others are finished.
-    Outcome removeBatch(const Joined & current, HeldLease & held, const Batch & batch, RemovedRecords & removed);
+    Outcome removeBatch(const Joined & current, HeldLease & held, Batch batch, RemovedRecords & removed);
     /// Afterwards the plan has only the records without any object left.
     Outcome deleteObjects(const Joined & current, HeldLease & held, SharedMergeTreeKeeper::CleaningPlan & plan);
     /// Not more objects than one request can delete. Afterwards the list has only the ones that the object storage has not confirmed.

@@ -166,6 +166,8 @@ namespace DB
     PAUSEABLE_ONCE(smt_cleaner_pause_after_requested_round) \
     REGULAR(smt_cleaner_many_entries_is_ten) \
     REGULAR(smt_cleaner_one_record_in_batch) \
+    REGULAR(smt_cleaner_first_object_is_refused) \
+    REGULAR(smt_cleaner_request_for_many_objects_fails) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \

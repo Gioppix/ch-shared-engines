@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <variant>
 
 
@@ -734,7 +735,7 @@ public:
     /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
     /// Throws `ZSESSIONEXPIRED` if another session has found one of the records. A write that grows.
     CleaningPlan beginCleaning(
-        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Garbage> & batch) const;
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, std::span<const Garbage> batch) const;
     /// Only after each object of the unreferenced parts is gone. The caller takes all records out of the plan for which that is not
     /// proven. They stay in Keeper, and their parts stay in the list. Returns false if another cleaner has changed the list or finished
     /// one of the records. Then call `beginCleaning` again: the division can be another one by now. A write that grows.
