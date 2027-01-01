@@ -49,22 +49,23 @@ void checkColumnsBesideNested(
     const auto & old_columns = old_metadata.getColumns();
     const auto & new_columns = new_metadata.getColumns();
 
-    /// Some tables have such columns since their `CREATE` or from an earlier version. They can be altered, but it must not become worse.
     const auto old_names = getColumnsBesideNested(old_columns);
     for (const auto & [name, member] : getColumnsBesideNested(new_columns))
     {
-        const auto old = old_names.find(name);
-        if (old == old_names.end())
+        /// `AlterCommands::validate` refuses the same for `ADD COLUMN`.
+        if (!old_columns.has(name) && old_columns.hasNested(name))
             throw Exception(ErrorCodes::DUPLICATE_COLUMN,
-                "The table cannot have the column {} beside the column {}, because that one belongs to the Nested structure {} "
-                "(setting `share_nested_offsets`). Use another name", backQuote(name), backQuote(member->name), backQuote(name));
+                "No column can get the name {}, because the column {} belongs to the Nested structure with this name "
+                "(setting `share_nested_offsets`). Use another name", backQuote(name), backQuote(member->name));
 
-        /// The arrays of a structure become one column `name` when a part is written, so no part could be written any more, and the mutation of
-        /// this `ALTER` would fail for ever.
-        if (isArray(member->type) && !isArray(old->second->type))
+        /// The arrays of a structure become one column `name` when a part is written. So no part could be written any more, and a mutation, like
+        /// the one of this `ALTER`, would fail for ever. Columns of other types do not disturb each other.
+        const auto old = old_names.find(name);
+        if (isArray(member->type) && (old == old_names.end() || !isArray(old->second->type)))
             throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
-                "The column {} cannot be an array, because it would belong to the Nested structure {}, and the table has a column with this name. "
-                "Rename the column {} first", backQuote(member->name), backQuote(name), backQuote(name));
+                "The column {} cannot be an array, because it would belong to the Nested structure {} (setting `share_nested_offsets`), and the "
+                "table has a column with this name. Use another name, or rename the column {} first",
+                backQuote(member->name), backQuote(name), backQuote(name));
     }
 
     /// The mutation of this `ALTER` has a `DROP COLUMN` for these. Readers, merges and the mutation itself take it for the whole structure.

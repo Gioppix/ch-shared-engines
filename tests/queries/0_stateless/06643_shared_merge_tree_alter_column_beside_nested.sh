@@ -7,8 +7,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 # The columns `a.*` belong to the `Nested` structure `a`. With a column `a` beside them, a mutation that removes the values of `a` takes the ones
-# of `a.*` along, and with an array `a.b` no part can be written any more. No `ALTER` may lead there, and the values have to stay in a table
-# that has such columns already.
+# of `a.*` along, and with an array `a.b` no part can be written any more. No `ALTER` may do that.
 # The tables are not dropped at the end: the merge gate compares them with the object storage after the test.
 
 function sql() { $CLICKHOUSE_CLIENT --async_insert 0 --alter_sync 2 --mutations_sync 2 --lock_acquire_timeout 10 -q "$1" 2>&1; }
@@ -39,11 +38,13 @@ for type in compact wide; do
     alter "new_$type" "RENAME COLUMN IF EXISTS x TO m"
     alter "new_$type" "ADD COLUMN z UInt8, RENAME COLUMN x TO n"
     alter "new_$type" "ADD COLUMN \`x.y\` Array(UInt64)"
-    alter "new_$type" "ADD COLUMN IF NOT EXISTS \`x.y\` String"
-    alter "new_$type" "ADD COLUMN z UInt8, ADD COLUMN \`z.y\` String"
+    alter "new_$type" "ADD COLUMN z UInt8, ADD COLUMN \`z.y\` Array(UInt64)"
     alter "new_$type" "RENAME COLUMN IF EXISTS w TO n"
+    alter "new_$type" "ADD COLUMN \`x.y\` String DEFAULT 'y'"
+    alter "new_$type" "DROP COLUMN x"
     alter "new_$type" "DROP COLUMN n"
     alter "new_$type" "RENAME COLUMN x TO n"
+    alter "new_$type" "DROP COLUMN n"
 
     echo "$type: a table that has both already"
     create "old_$type" "a UInt64, \`a.b\` String" "share_nested_offsets = 1"

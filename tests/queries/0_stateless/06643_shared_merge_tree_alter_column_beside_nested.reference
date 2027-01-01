@@ -8,24 +8,30 @@ compact: a new column with the name of a structure
   ADD COLUMN z UInt8, RENAME COLUMN x TO n: (DUPLICATE_COLUMN)
     [0, 10, [0], "20"]
     [1, 11, [0,1], "21"]
-  ADD COLUMN `x.y` Array(UInt64): (DUPLICATE_COLUMN)
+  ADD COLUMN `x.y` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, [0], "20"]
     [1, 11, [0,1], "21"]
-  ADD COLUMN IF NOT EXISTS `x.y` String: (DUPLICATE_COLUMN)
-    [0, 10, [0], "20"]
-    [1, 11, [0,1], "21"]
-  ADD COLUMN z UInt8, ADD COLUMN `z.y` String: (DUPLICATE_COLUMN)
+  ADD COLUMN z UInt8, ADD COLUMN `z.y` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, [0], "20"]
     [1, 11, [0,1], "21"]
   RENAME COLUMN IF EXISTS w TO n: done
     [0, 10, [0], "20"]
     [1, 11, [0,1], "21"]
+  ADD COLUMN `x.y` String DEFAULT 'y': done
+    [0, 10, [0], "20", "y"]
+    [1, 11, [0,1], "21", "y"]
+  DROP COLUMN x: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, [0], "20", "y"]
+    [1, 11, [0,1], "21", "y"]
   DROP COLUMN n: done
-    [0, 10, "20"]
-    [1, 11, "21"]
+    [0, 10, "20", "y"]
+    [1, 11, "21", "y"]
   RENAME COLUMN x TO n: done
-    [0, 10, "20"]
-    [1, 11, "21"]
+    [0, 10, "20", "y"]
+    [1, 11, "21", "y"]
+  DROP COLUMN n: done
+    [0, "20", "y"]
+    [1, "21", "y"]
 compact: a table that has both already
   DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, "[20]"]
@@ -81,24 +87,30 @@ wide: a new column with the name of a structure
   ADD COLUMN z UInt8, RENAME COLUMN x TO n: (DUPLICATE_COLUMN)
     [0, 10, [0], "20"]
     [1, 11, [0,1], "21"]
-  ADD COLUMN `x.y` Array(UInt64): (DUPLICATE_COLUMN)
+  ADD COLUMN `x.y` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, [0], "20"]
     [1, 11, [0,1], "21"]
-  ADD COLUMN IF NOT EXISTS `x.y` String: (DUPLICATE_COLUMN)
-    [0, 10, [0], "20"]
-    [1, 11, [0,1], "21"]
-  ADD COLUMN z UInt8, ADD COLUMN `z.y` String: (DUPLICATE_COLUMN)
+  ADD COLUMN z UInt8, ADD COLUMN `z.y` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, [0], "20"]
     [1, 11, [0,1], "21"]
   RENAME COLUMN IF EXISTS w TO n: done
     [0, 10, [0], "20"]
     [1, 11, [0,1], "21"]
+  ADD COLUMN `x.y` String DEFAULT 'y': done
+    [0, 10, [0], "20", "y"]
+    [1, 11, [0,1], "21", "y"]
+  DROP COLUMN x: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, [0], "20", "y"]
+    [1, 11, [0,1], "21", "y"]
   DROP COLUMN n: done
-    [0, 10, "20"]
-    [1, 11, "21"]
+    [0, 10, "20", "y"]
+    [1, 11, "21", "y"]
   RENAME COLUMN x TO n: done
-    [0, 10, "20"]
-    [1, 11, "21"]
+    [0, 10, "20", "y"]
+    [1, 11, "21", "y"]
+  DROP COLUMN n: done
+    [0, "20", "y"]
+    [1, "21", "y"]
 wide: a table that has both already
   DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, "[20]"]
