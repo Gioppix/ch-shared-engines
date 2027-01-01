@@ -893,6 +893,8 @@ StorageSharedMergeTree::ChangedStructure StorageSharedMergeTree::getChangedStruc
     const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
     ChangedStructure result{.metadata = current, .alters = {}};
     auto alters = updater->getMutations()->getCommandsOfAlters(written_with.getMetadataVersion(), result.metadata->getMetadataVersion());
+    /// But `activate` shows the structure first. If it had run between the two lines above, an `ALTER` could be missing here unnoticed.
+    updater->checkCurrent(joined);
     if (!alters)
         throw Exception(ErrorCodes::METADATA_MISMATCH,
             "Columns of the table were changed during the insert, and the mutation that did it is not known any more. Repeat the query");
