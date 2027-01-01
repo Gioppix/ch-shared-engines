@@ -766,7 +766,8 @@ void SharedMergeTreeSession::startRecovery(
         FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_recovery_starts);
         const auto start = objects.writeOnce(getGenerationStartName(recovery.generation), GenerationStart{beginning, {}});
 
-        /// It can be the state of somebody else. The own one ends with this entry, and `check_recovery` reads it before the table is joined.
+        /// It can be the state of somebody else. The own one ends with this entry. Before the table is joined, `check_recovery` reads it, too, but
+        /// if it is damaged, that is only reported, as for every later state.
         if (!is_own || start.first != beginning)
         {
             chain = readRecoveryChain(objects, recovery.generation);
