@@ -3505,10 +3505,13 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
 
     /// Each server that executes the statement would insert its rows into the same table. Nobody can know here whether these are the same rows
     /// on each server or rows of its own, for example of a local table, so it would also be wrong if only one server did it.
-    /// An entry in the log of a `Replicated` database was checked before it was written.
+    /// The first server of a `Replicated` database checks the statement before it writes an entry, and again when it executes the entry. Only
+    /// then it has executed all entries before this one, for example the one that creates the destination of a `Buffer`. It is not committed
+    /// yet, so an exception stops it for all servers. For the other servers it is too late.
     const bool is_for_several_servers = !create.cluster.empty() || getContext()->isDDLOrOnClusterInternal()
         || (database && database->getEngineName() == "Replicated");
-    if (is_for_several_servers && !is_restore_from_backup && !getContext()->getZooKeeperMetadataTransaction()
+    const auto txn = getContext()->getZooKeeperMetadataTransaction();
+    if (is_for_several_servers && !is_restore_from_backup && (!txn || txn->isInitialQuery())
         && create.isCreateQueryWithImmediateInsertSelect() && fillsSharedMergeTree(create, database, getContext()))
     {
         std::string_view way = "Create the table empty, for example with EMPTY AS SELECT";

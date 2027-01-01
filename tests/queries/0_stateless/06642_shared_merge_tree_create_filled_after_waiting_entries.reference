@@ -1,0 +1,13 @@
+-- the destination is a SharedMergeTree
+entries behind: 1
+into the same SharedMergeTree table
+EMPTY AS SELECT
+SUPPORT_IS_DISABLED
+target
+0
+-- the destination is another table
+entries behind: 1
+10
+-- the way that the message names
+0
+10
