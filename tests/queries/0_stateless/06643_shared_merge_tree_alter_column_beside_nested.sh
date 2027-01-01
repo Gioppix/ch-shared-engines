@@ -6,8 +6,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# The columns `a.*` belong to the `Nested` structure `a`. With a column `a` beside them, a mutation that removes the values of `a` takes the ones
-# of `a.*` along, and with an array `a.b` no part can be written any more. No `ALTER` may do that.
+# The columns `a.*` belong to the `Nested` structure `a`. With a column `a` beside them, a mutation that drops, clears or renames `a` can take the
+# values of `a.*` along, and with an array `a.b` no part can be written any more. No `ALTER` may do that.
 # The tables are not dropped at the end: the merge gate compares them with the object storage after the test.
 
 function sql() { $CLICKHOUSE_CLIENT --async_insert 0 --alter_sync 2 --mutations_sync 2 --lock_acquire_timeout 10 -q "$1" 2>&1; }
@@ -40,10 +40,9 @@ for type in compact wide; do
     alter "new_$type" "ADD COLUMN \`x.y\` Array(UInt64)"
     alter "new_$type" "ADD COLUMN z UInt8, ADD COLUMN \`z.y\` Array(UInt64)"
     alter "new_$type" "RENAME COLUMN IF EXISTS w TO n"
-    alter "new_$type" "ADD COLUMN \`x.y\` String DEFAULT 'y'"
-    alter "new_$type" "DROP COLUMN x"
     alter "new_$type" "DROP COLUMN n"
     alter "new_$type" "RENAME COLUMN x TO n"
+    alter "new_$type" "ADD COLUMN \`n.y\` String DEFAULT 'y'"
     alter "new_$type" "DROP COLUMN n"
 
     echo "$type: a table that has both already"
@@ -53,15 +52,28 @@ for type in compact wide; do
     alter "old_$type" "CLEAR COLUMN a"
     alter "old_$type" "CLEAR COLUMN a IN PARTITION tuple()"
     alter "old_$type" "MODIFY COLUMN a UInt64 ALIAS k"
+    alter "old_$type" "RENAME COLUMN a TO y"
     alter "old_$type" "MODIFY COLUMN \`a.b\` Array(UInt64)"
     alter "old_$type" "ADD COLUMN \`a.c\` Array(UInt64)"
     alter "old_$type" "ADD COLUMN \`a.c\` String DEFAULT 'c'"
     alter "old_$type" "RENAME COLUMN \`a.b\` TO \`a.d\`"
     alter "old_$type" "UPDATE a = 7 WHERE k = 1"
+    alter "old_$type" "DROP COLUMN \`a.c\`, DROP COLUMN a"
     echo "  the way out"
+    alter "old_$type" "ADD COLUMN d String"
+    alter "old_$type" "UPDATE d = \`a.d\` WHERE 1"
+    alter "old_$type" "DROP COLUMN \`a.c\`, DROP COLUMN \`a.d\`"
     alter "old_$type" "RENAME COLUMN a TO y"
-    alter "old_$type" "DROP COLUMN y"
-    alter "old_$type" "MODIFY COLUMN \`a.d\` Array(UInt64)"
+
+    # The part does not store `a` and `m.b`, so the mutation finds only the longer names there.
+    echo "$type: the part has only the structure"
+    create "late_$type" "a UInt64 ALIAS 1, \`a.b\` String, \`m.b\` UInt64 ALIAS 1, \`m.b.c\` String" "share_nested_offsets = 1"
+    sql "INSERT INTO late_$type SELECT number, toString(number + 20), toString(number + 30) FROM numbers(2)"
+    alter "late_$type" "MODIFY COLUMN a UInt64 DEFAULT 5, MODIFY COLUMN \`m.b\` UInt64 DEFAULT 6"
+    alter "late_$type" "RENAME COLUMN a TO y"
+    alter "late_$type" "DROP COLUMN a"
+    alter "late_$type" "RENAME COLUMN \`m.b\` TO \`m.y\`"
+    alter "late_$type" "DROP COLUMN \`m.b\`"
 
     echo "$type: independent names"
     create "independent_$type" "x UInt64, \`n.c\` Array(UInt64)" "share_nested_offsets = 0"

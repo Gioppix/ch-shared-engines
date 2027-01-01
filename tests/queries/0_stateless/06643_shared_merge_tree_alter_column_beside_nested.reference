@@ -17,21 +17,18 @@ compact: a new column with the name of a structure
   RENAME COLUMN IF EXISTS w TO n: done
     [0, 10, [0], "20"]
     [1, 11, [0,1], "21"]
-  ADD COLUMN `x.y` String DEFAULT 'y': done
-    [0, 10, [0], "20", "y"]
-    [1, 11, [0,1], "21", "y"]
-  DROP COLUMN x: (ALTER_OF_COLUMN_IS_FORBIDDEN)
-    [0, 10, [0], "20", "y"]
-    [1, 11, [0,1], "21", "y"]
   DROP COLUMN n: done
-    [0, 10, "20", "y"]
-    [1, 11, "21", "y"]
+    [0, 10, "20"]
+    [1, 11, "21"]
   RENAME COLUMN x TO n: done
+    [0, 10, "20"]
+    [1, 11, "21"]
+  ADD COLUMN `n.y` String DEFAULT 'y': done
     [0, 10, "20", "y"]
     [1, 11, "21", "y"]
-  DROP COLUMN n: done
-    [0, "20", "y"]
-    [1, "21", "y"]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "20", "y"]
+    [1, 11, "21", "y"]
 compact: a table that has both already
   DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, "[20]"]
@@ -43,6 +40,9 @@ compact: a table that has both already
     [0, 10, "[20]"]
     [1, 11, "[21]"]
   MODIFY COLUMN a UInt64 ALIAS k: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  RENAME COLUMN a TO y: (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, "[20]"]
     [1, 11, "[21]"]
   MODIFY COLUMN `a.b` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
@@ -60,16 +60,38 @@ compact: a table that has both already
   UPDATE a = 7 WHERE k = 1: done
     [0, 10, "[20]", "c"]
     [1, 7, "[21]", "c"]
-  the way out
-  RENAME COLUMN a TO y: done
+  DROP COLUMN `a.c`, DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, "[20]", "c"]
     [1, 7, "[21]", "c"]
-  DROP COLUMN y: done
-    [0, "[20]", "c"]
-    [1, "[21]", "c"]
-  MODIFY COLUMN `a.d` Array(UInt64): done
-    [0, [20], "c"]
-    [1, [21], "c"]
+  the way out
+  ADD COLUMN d String: done
+    [0, 10, "[20]", "c", ""]
+    [1, 7, "[21]", "c", ""]
+  UPDATE d = `a.d` WHERE 1: done
+    [0, 10, "[20]", "c", "[20]"]
+    [1, 7, "[21]", "c", "[21]"]
+  DROP COLUMN `a.c`, DROP COLUMN `a.d`: done
+    [0, 10, "[20]"]
+    [1, 7, "[21]"]
+  RENAME COLUMN a TO y: done
+    [0, 10, "[20]"]
+    [1, 7, "[21]"]
+compact: the part has only the structure
+  MODIFY COLUMN a UInt64 DEFAULT 5, MODIFY COLUMN `m.b` UInt64 DEFAULT 6: done
+    [0, 5, "20", 6, "30"]
+    [1, 5, "21", 6, "31"]
+  RENAME COLUMN a TO y: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 5, "20", 6, "30"]
+    [1, 5, "21", 6, "31"]
+  DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 5, "20", 6, "30"]
+    [1, 5, "21", 6, "31"]
+  RENAME COLUMN `m.b` TO `m.y`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 5, "20", 6, "30"]
+    [1, 5, "21", 6, "31"]
+  DROP COLUMN `m.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 5, "20", 6, "30"]
+    [1, 5, "21", 6, "31"]
 compact: independent names
   RENAME COLUMN x TO n: done
     [0, 10, [0]]
@@ -96,21 +118,18 @@ wide: a new column with the name of a structure
   RENAME COLUMN IF EXISTS w TO n: done
     [0, 10, [0], "20"]
     [1, 11, [0,1], "21"]
-  ADD COLUMN `x.y` String DEFAULT 'y': done
-    [0, 10, [0], "20", "y"]
-    [1, 11, [0,1], "21", "y"]
-  DROP COLUMN x: (ALTER_OF_COLUMN_IS_FORBIDDEN)
-    [0, 10, [0], "20", "y"]
-    [1, 11, [0,1], "21", "y"]
   DROP COLUMN n: done
-    [0, 10, "20", "y"]
-    [1, 11, "21", "y"]
+    [0, 10, "20"]
+    [1, 11, "21"]
   RENAME COLUMN x TO n: done
+    [0, 10, "20"]
+    [1, 11, "21"]
+  ADD COLUMN `n.y` String DEFAULT 'y': done
     [0, 10, "20", "y"]
     [1, 11, "21", "y"]
-  DROP COLUMN n: done
-    [0, "20", "y"]
-    [1, "21", "y"]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "20", "y"]
+    [1, 11, "21", "y"]
 wide: a table that has both already
   DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, "[20]"]
@@ -122,6 +141,9 @@ wide: a table that has both already
     [0, 10, "[20]"]
     [1, 11, "[21]"]
   MODIFY COLUMN a UInt64 ALIAS k: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  RENAME COLUMN a TO y: (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, "[20]"]
     [1, 11, "[21]"]
   MODIFY COLUMN `a.b` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
@@ -139,16 +161,38 @@ wide: a table that has both already
   UPDATE a = 7 WHERE k = 1: done
     [0, 10, "[20]", "c"]
     [1, 7, "[21]", "c"]
-  the way out
-  RENAME COLUMN a TO y: done
+  DROP COLUMN `a.c`, DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 10, "[20]", "c"]
     [1, 7, "[21]", "c"]
-  DROP COLUMN y: done
-    [0, "[20]", "c"]
-    [1, "[21]", "c"]
-  MODIFY COLUMN `a.d` Array(UInt64): done
-    [0, [20], "c"]
-    [1, [21], "c"]
+  the way out
+  ADD COLUMN d String: done
+    [0, 10, "[20]", "c", ""]
+    [1, 7, "[21]", "c", ""]
+  UPDATE d = `a.d` WHERE 1: done
+    [0, 10, "[20]", "c", "[20]"]
+    [1, 7, "[21]", "c", "[21]"]
+  DROP COLUMN `a.c`, DROP COLUMN `a.d`: done
+    [0, 10, "[20]"]
+    [1, 7, "[21]"]
+  RENAME COLUMN a TO y: done
+    [0, 10, "[20]"]
+    [1, 7, "[21]"]
+wide: the part has only the structure
+  MODIFY COLUMN a UInt64 DEFAULT 5, MODIFY COLUMN `m.b` UInt64 DEFAULT 6: done
+    [0, 5, "20", 6, "30"]
+    [1, 5, "21", 6, "31"]
+  RENAME COLUMN a TO y: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 5, "20", 6, "30"]
+    [1, 5, "21", 6, "31"]
+  DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 5, "20", 6, "30"]
+    [1, 5, "21", 6, "31"]
+  RENAME COLUMN `m.b` TO `m.y`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 5, "20", 6, "30"]
+    [1, 5, "21", 6, "31"]
+  DROP COLUMN `m.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 5, "20", 6, "30"]
+    [1, 5, "21", 6, "31"]
 wide: independent names
   RENAME COLUMN x TO n: done
     [0, 10, [0]]

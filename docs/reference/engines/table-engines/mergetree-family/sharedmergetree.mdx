@@ -172,14 +172,16 @@ ALTER TABLE events ADD COLUMN message LowCardinality(String);
 
 The columns `user.id` and `user.name` belong to the `Nested` structure `user`, unless the table was created with `share_nested_offsets = 0`. So an `ALTER` cannot add a column `user` beside them or give this name to another column. It ends with `DUPLICATE_COLUMN`. Use another name.
 
-The other way round, a table with a column `user` can get a column `user.id`, but not if it is an array. As long as the table has both, `DROP COLUMN user` and `CLEAR COLUMN user` end with `ALTER_OF_COLUMN_IS_FORBIDDEN`, because the values of `user.id` would be lost too. Rename the column first:
+The other way round, a table with a column `user` can get a column `user.id`, but not if it is an array. As long as the table has both, `user` cannot be dropped, cleared or renamed (`ALTER_OF_COLUMN_IS_FORBIDDEN`), because the values of `user.id` could be lost too. The same holds for `user.id` beside `user.id.hash`. Stop the inserts, copy the values into a column with another name, and drop the old one first:
 
 ```sql
-ALTER TABLE events RENAME COLUMN user TO old_user;
-ALTER TABLE events DROP COLUMN old_user;
+ALTER TABLE events ADD COLUMN user_id UInt64;
+ALTER TABLE events UPDATE user_id = `user.id` WHERE 1 SETTINGS mutations_sync = 2;
+ALTER TABLE events DROP COLUMN `user.id`;
+ALTER TABLE events DROP COLUMN user;
 ```
 
-A table can have both with an array `user.id` since its `CREATE` or from an earlier version. Nothing can be written to it: an `INSERT` ends with `ILLEGAL_COLUMN` and `Cannot add column user`. Rename `user` or drop `user.id`. This does not work if an earlier version has accepted a `RENAME COLUMN` to `user` in a table with rows: its mutation fails for ever, see `system.mutations`, and every other `ALTER` waits for it. If all parts of the table are compact (`part_type` in `system.parts`), copy the rows into a new table with `INSERT ... SELECT`. Do not copy from wide parts, because `user.id` is read from them as empty. The values are still in the parts, so keep the table.
+A table can have both with an array `user.id` since its `CREATE` or from an earlier version. Nothing can be written to it: an `INSERT` ends with `ILLEGAL_COLUMN` and `Cannot add column user`. Drop `user.id`. If it has values, copy them first as above. Neither works if an earlier version has accepted a `RENAME COLUMN` to `user` and the mutation of it fails for ever, see `system.mutations`, because every other `ALTER` waits for it. If all parts of such a table are compact (`part_type` in `system.parts`), copy the rows into a new table with `INSERT ... SELECT`. Do not copy from wide parts, because `user.id` is read from them as empty. The values are still in the parts, so keep the table.
 
 ### Columns with a projection, a TTL or an index {#columns-with-a-projection-a-ttl-or-an-index}
 

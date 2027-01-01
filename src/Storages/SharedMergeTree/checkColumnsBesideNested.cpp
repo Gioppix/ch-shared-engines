@@ -2,12 +2,14 @@
 
 #include <Core/Names.h>
 #include <DataTypes/IDataType.h>
+#include <DataTypes/NestedUtils.h>
 #include <Storages/AlterCommands.h>
 #include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Common/Exception.h>
-#include <Common/MapWithMemoryTracking.h>
 #include <Common/quoteString.h>
+
+#include <optional>
 
 namespace DB
 {
@@ -24,21 +26,24 @@ namespace SharedMergeTree
 namespace
 {
 
-/// The columns that have the name of a `Nested` structure, each with a column of this structure, an array if there is one. The name of the
-/// structure ends at the first point, as in `AlterConversions::isColumnDropped` and `Nested::splitName`.
-MapWithMemoryTracking<String, const ColumnDescription *> getColumnsBesideNested(const ColumnsDescription & columns)
+/// The columns `a` beside an array `a.b`.
+NameSet getColumnsBesideArrays(const ColumnsDescription & columns)
 {
-    MapWithMemoryTracking<String, const ColumnDescription *> result;
+    NameSet result;
     for (const auto & column : columns)
-    {
-        const auto point = column.name.find('.');
-        if (point == String::npos || !columns.has(column.name.substr(0, point)))
-            continue;
-        auto & member = result[column.name.substr(0, point)];
-        if (!member || (isArray(column.type) && !isArray(member->type)))
-            member = &column;
-    }
+        if (const auto structure = Nested::extractTableName(column.name);
+            isArray(column.type) && structure != column.name && columns.has(structure))
+            result.insert(structure);
     return result;
+}
+
+/// A stored column `name.*`.
+std::optional<String> findStoredMember(const ColumnsDescription & columns, const String & name)
+{
+    for (const auto & column : columns)
+        if (column.name.starts_with(name + ".") && columns.hasPhysical(column.name))
+            return column.name;
+    return {};
 }
 
 }
@@ -49,44 +54,41 @@ void checkColumnsBesideNested(
     const auto & old_columns = old_metadata.getColumns();
     const auto & new_columns = new_metadata.getColumns();
 
-    const auto old_names = getColumnsBesideNested(old_columns);
-    for (const auto & [name, member] : getColumnsBesideNested(new_columns))
+    const auto old_beside_arrays = getColumnsBesideArrays(old_columns);
+    for (const auto & column : new_columns)
     {
         /// `AlterCommands::validate` refuses the same for `ADD COLUMN`.
-        if (!old_columns.has(name) && old_columns.hasNested(name))
+        if (!old_columns.has(column.name) && old_columns.hasNested(column.name))
             throw Exception(ErrorCodes::DUPLICATE_COLUMN,
                 "No column can get the name {}, because the column {} belongs to the Nested structure with this name "
-                "(setting `share_nested_offsets`). Use another name", backQuote(name), backQuote(member->name));
+                "(setting `share_nested_offsets`). Use another name",
+                backQuote(column.name), backQuote(old_columns.getNested(column.name).front().name));
 
-        /// The arrays of a structure become one column `name` when a part is written. So no part could be written any more, and a mutation, like
-        /// the one of this `ALTER`, would fail for ever. Columns of other types do not disturb each other.
-        const auto old = old_names.find(name);
-        if (isArray(member->type) && (old == old_names.end() || !isArray(old->second->type)))
+        /// The arrays of a structure become one column with its name when a part is written. So no part could be written any more, and a mutation,
+        /// like the one of this `ALTER`, would fail for ever. Columns of other types do not disturb each other.
+        const auto structure = Nested::extractTableName(column.name);
+        if (isArray(column.type) && structure != column.name && new_columns.has(structure) && !old_beside_arrays.contains(structure))
             throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
                 "The column {} cannot be an array, because it would belong to the Nested structure {} (setting `share_nested_offsets`), and the "
-                "table has a column with this name. Use another name, or rename the column {} first",
-                backQuote(member->name), backQuote(name), backQuote(name));
+                "table has a column with this name. Use another name", backQuote(column.name), backQuote(structure));
     }
 
-    /// The mutation of this `ALTER` has a `DROP COLUMN` for these. Readers, merges and the mutation itself take it for the whole structure.
-    NameSet dropped;
+    /// A mutation takes `DROP COLUMN` and `RENAME COLUMN` of these for commands on the whole structure, at least in a part that does not store the
+    /// column itself. That can be any part: the column can be younger than the part, or its values have expired.
+    NameSet touched;
     for (const auto & command : commands)
-        if (!command.ignore && command.type == AlterCommand::DROP_COLUMN && old_columns.hasPhysical(command.column_name))
-            dropped.insert(command.column_name);
+        if (!command.ignore && ((command.type == AlterCommand::DROP_COLUMN && old_columns.hasPhysical(command.column_name))
+            || (command.type == AlterCommand::RENAME_COLUMN && old_columns.has(command.column_name))))
+            touched.insert(command.column_name);
     for (const auto & name : getColumnsLeftInParts(commands, old_metadata, new_metadata))
-        dropped.insert(name);
+        touched.insert(name);
 
-    for (const auto & name : dropped)
-    {
-        if (!old_names.contains(name))
-            continue;
-        for (const auto & column : new_columns.getAllPhysical())
-            if (column.name.starts_with(name + "."))
-                throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
-                    "The values of the column {} cannot be removed, because the values of the column {} would be lost too: it belongs to the "
-                    "Nested structure {} (setting `share_nested_offsets`). Rename the column {} first",
-                    backQuote(name), backQuote(column.name), backQuote(name), backQuote(name));
-    }
+    for (const auto & name : touched)
+        if (const auto member = findStoredMember(new_columns, name); member && findStoredMember(old_columns, name))
+            throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
+                "The column {} cannot be dropped, cleared, renamed or become an ALIAS, because the values of the column {} could be lost: it "
+                "belongs to the Nested structure {} (setting `share_nested_offsets`). Copy them into a column with another name, and drop {} first",
+                backQuote(name), backQuote(*member), backQuote(name), backQuote(*member));
 }
 
 }
