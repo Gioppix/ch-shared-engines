@@ -12,8 +12,9 @@
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/logger_useful.h>
 
+#include <base/EnumReflection.h>
+
 #include <mutex>
-#include <magic_enum.hpp>
 
 #include "config.h"
 
@@ -321,7 +322,7 @@ void SharedMergeTreeRecoveryObjects::checkConditionalWritesOnce() const
 {
     static ProvenStorages proven;
 
-    const auto place = fmt::format("{} {} {}", magic_enum::enum_name(storage->getType()), storage->getDescription(), storage->getObjectsNamespace());
+    const auto place = fmt::format("{} {} {}", storage->getType(), storage->getDescription(), storage->getObjectsNamespace());
     if (proven.contains(place))
         return;
     checkConditionalWrites();
