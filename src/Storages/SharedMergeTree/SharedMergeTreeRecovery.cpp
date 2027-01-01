@@ -702,7 +702,7 @@ void SharedMergeTreeRecovery::writeBase(const Joined & current)
     });
     if (!chain)
     {
-        LOG_DEBUG(log, "No new state is needed, the object storage already has one at the position {}", base_position.load());
+        LOG_DEBUG(log, "No new state is needed yet, the newest one in the object storage is at the position {}", base_position.load());
         return;
     }
 
