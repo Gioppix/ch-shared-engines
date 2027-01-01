@@ -25,7 +25,7 @@ namespace
 std::optional<TableObject> readTable(
     const SharedMergeTreeRecoveryObjects & objects, const String & incarnation, const String & table_path, bool required)
 {
-    auto table = objects.tryRead<TableObject>("table");
+    auto table = objects.tryRead<TableObject>("table", /*is_expected=*/ required);
     if (!table && required)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "Missing recovery/{}/table for the table at {}", incarnation, table_path);
     if (table && (table->incarnation != incarnation || table->table_path != table_path))
@@ -61,7 +61,7 @@ VectorWithMemoryTracking<String> readUnfinished(
         check_cancelled();
         runner.enqueueAndKeepTrack([&, &one = current]
         {
-            one.entry = index.tryRead<RecoveryIndexEntry>(one.name);
+            one.entry = index.tryRead<RecoveryIndexEntry>(one.name, /*is_expected=*/ true);
             if (!one.entry || one.entry->table_path == table_path)
                 one.end = get_objects(one.name).tryRead<IncarnationEnd>("end");
         });

@@ -17,5 +17,7 @@ bool isObjectDeletionEnabled();
 /// Returns the objects for which the storage behind all caches has confirmed that they do not exist any more. These are none
 /// while the deletion is switched off.
 StoredObjects removeObjects(ObjectStoragePtr storage, const StoredObjects & objects);
+/// The same, but `removed` also has what was confirmed before an exception. S3 throws if it refuses only one of many objects.
+void removeObjects(ObjectStoragePtr storage, const StoredObjects & objects, StoredObjects & removed);
 
 }

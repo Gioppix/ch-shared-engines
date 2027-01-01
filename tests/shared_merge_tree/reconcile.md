@@ -65,6 +65,8 @@ The checker prints `not deleted <incarnation> <key> bytes=<size>` for each retai
 
 The checker lists `<root>/creating`. Each fence must be an empty ephemeral node named `create-<number>` with the padding used for sequential nodes. An inventory alone cannot tell whether Keeper assigned that name or the client chose it.
 
+A `CREATE` with recovery first writes an object `scratch-<id>` to prove that the service respects conditions. If the server is killed before it deletes this object, a single object of 5 bytes stays for ever. The checker then prints `unfinished CREATE ... before its first object`, but only if the object is not larger and no other object in the bucket has the id of this incarnation. Otherwise it is an orphan.
+
 An `unfinished CREATE` notice may persist across audits. Time alone never makes it safe to remove a marker left after a lost reply. The same final inventory can result from removing the registry entry too soon at the end of a drop. To distinguish these cases, observe the order of deletions during the test.
 
 An object of a registered table must come from a known epoch, even if the object is new. Each retained log entry also needs an open or proven closed author. Entry zero has a fresh, closed author and its first fence id. A `close epoch` entry additionally requires proof that its target is closed. The checker recognizes both individual and compacted closure records.

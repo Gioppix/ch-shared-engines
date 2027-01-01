@@ -2715,6 +2715,35 @@ class AuditTest(unittest.TestCase):
         }
         return first
 
+    def test_proof_of_a_killed_create(self):
+        inc = "9" * 32
+        name = f"scratch-{'8' * 32}"
+        proof = f"recovery/{inc}/{name}"
+        with patch.dict(self.objects, {proof: b"first"}):
+            status, text = self.audit()
+            self.assertEqual(status, 0, text)
+            self.assertIn(f"unfinished CREATE {inc} before its first object {proof}\n", self.output.getvalue())
+
+            # Only what such a `CREATE` can leave. Everything else with the same incarnation is a fault, and the proof, too.
+            for key in (
+                f"recovery/{inc}/scratch-{'7' * 32}",
+                f"recovery/{inc}/first-0000000001-{0:020d}-{'7' * 32}",
+                f"recovery/{inc}/end",
+                f"recovery/{inc}/unknown",
+                f"recovery_index/{zlib.crc32(b'/t'):08x}/{inc}",
+                f"00/{inc}/{EPOCH}/i0/0",
+            ):
+                with self.subTest(key=key), patch.dict(self.objects, {key: b"x"}):
+                    status, text = self.audit()
+                    self.assertEqual(status, 1, text)
+                    self.assertIn(f"orphan {proof}", text)
+                    self.assertIn(f"orphan {key}", text)
+        for key, content in ((proof, b"longer"), (f"recovery/{inc}/scratch-x", b"first")):
+            with self.subTest(key=key, content=content), patch.dict(self.objects, {key: content}):
+                status, text = self.audit()
+                self.assertEqual(status, 1, text)
+                self.assertIn(f"orphan {key}", text)
+
     def test_recovery_objects(self):
         first = self.turn_recovery_on()
         directory = f"recovery/{INC}/"
@@ -3290,9 +3319,36 @@ class AuditTest(unittest.TestCase):
             with patch.dict(self.objects):
                 self.objects.pop(deltas[1])
                 self.assertIn("is at 3, but its chain has the ends [1]", self.audit()[1])
-            # All of this is below the next base. A slow server has written the delta again, with an earlier end.
+            # The state before the next base is a second copy, with everything since then.
+            older = f"{directory}base-0000000001-{1:020d}-{'5' * 32}"
             self.put_base(3, last_id, [("part", new)])
-            self.objects.pop(f"{directory}segment-0000000001-{1:020d}-{'5' * 32}-0")
+            self.assertEqual(self.audit(), (0, ""))
+            segment = older.replace("base-", "segment-") + "-0"
+            for path, message in ((deltas[1], "there is no delta after 1"), (segment, f"missing {segment.removeprefix(directory)}")):
+                with self.subTest(message=message), patch.dict(self.objects):
+                    self.objects.pop(path)
+                    self.assertIn(message, self.audit()[1])
+            with patch.dict(self.objects):
+                self.put_delta(UID, {2: texts[2]})
+                self.assertIn("there is no delta after 2", self.audit()[1])
+            with patch.dict(self.objects):
+                self.put_delta(UID + "1", {2: texts[2], 3: texts[3]})
+                self.assertIn(f"follows {UID}1, but the second copy has {UID} there", self.audit()[1])
+            with patch.dict(self.objects):
+                self.put_base(3, last_id + "1", [("part", new)])
+                self.assertIn(f"its deltas lead to 3 with the id {last_id}", self.audit()[1])
+            # A base that arrives late counts as the second copy if it is newer. Of what is older, anything can be missing.
+            with patch.dict(self.objects):
+                middle = read_log(texts[2], 2).id
+                self.put_base(2, middle, [("part", old)], "7" * 32)
+                self.assertIn("there is no delta after 2", self.audit()[1])
+                self.put_delta(middle, {3: texts[3]})
+                self.objects.pop(segment)
+                self.objects.pop(deltas[1])
+                self.assertEqual(self.audit(), (0, ""))
+            # Without a state before it, all of this is ignored. A slow server has written the delta again, with an earlier end.
+            self.objects.pop(older)
+            self.objects.pop(segment)
             self.objects[f"{directory}segment-0000000001-{2:020d}-{'8' * 32}-7"] = b"cut"
             self.put_delta(UID, {2: texts[2]})
             self.assertEqual(self.audit(), (0, ""))
@@ -3555,7 +3611,6 @@ class AuditTest(unittest.TestCase):
         size = len(self.objects[last])
         clone += f"dep: {uid}\t{INC}\t1\t{size}\ndep: {EPOCH}-i7\t{other}\t1\t4\n"
         with patch.dict(self.objects):
-            self.objects.pop(delta)
             self.put_base(3, uid, [("detached", clone)])
             self.assertEqual(self.audit(expect_retained_drops=True), (0, ""))
             self.objects.pop(last)

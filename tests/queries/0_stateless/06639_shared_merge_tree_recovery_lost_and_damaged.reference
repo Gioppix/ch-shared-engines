@@ -1,0 +1,18 @@
+-- the object that comes next is damaged
+(UNKNOWN_STATUS_OF_TRANSACTION)
+1
+-- an entry is lost, with two others before it
+4
+(UNKNOWN_STATUS_OF_TRANSACTION)
+2 0
+-- a new replica
+(UNKNOWN_STATUS_OF_TRANSACTION)
+0
+['1','2']
+-- the newest object is damaged, too
+5	15
+(UNKNOWN_STATUS_OF_TRANSACTION)
+0	1
+-- the end of the table
+(CORRUPTED_DATA)
+0

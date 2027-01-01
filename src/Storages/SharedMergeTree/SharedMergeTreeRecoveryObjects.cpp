@@ -9,7 +9,12 @@
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/Exception.h>
 #include <Common/Hex.h>
+#include <Common/SetWithMemoryTracking.h>
 #include <Common/logger_useful.h>
+
+#include <base/EnumReflection.h>
+
+#include <mutex>
 
 #include "config.h"
 
@@ -37,6 +42,27 @@ namespace
 
 /// The largest objects are bases with the names of all parts.
 constexpr size_t max_object_size = 1024 * 1024 * 1024;
+
+/// The object storages that have refused a write because of its condition.
+class ProvenStorages
+{
+public:
+    bool contains(const String & place) const
+    {
+        std::lock_guard lock(mutex);
+        return places.contains(place);
+    }
+
+    void add(const String & place)
+    {
+        std::lock_guard lock(mutex);
+        places.insert(place);
+    }
+
+private:
+    mutable std::mutex mutex;
+    SetWithMemoryTracking<String> places TSA_GUARDED_BY(mutex);
+};
 
 String makeScratchName()
 {
@@ -80,12 +106,14 @@ SharedMergeTreeRecoveryObjects::SharedMergeTreeRecoveryObjects(
     chassert(directory.ends_with('/'));
 }
 
-void SharedMergeTreeRecoveryObjects::addObject(Exception & e, const String & name) const
+void SharedMergeTreeRecoveryObjects::throwWithObject(Exception & e, const String & name) const
 {
     e.addMessage("while reading the object {}{}", directory, name);
-    if (e.code() == ErrorCodes::CORRUPTED_DATA)
-        e.addMessage("If the bucket keeps versions, bring back the last good one of this object. Otherwise change and delete nothing, "
-            "and see \"An object of the recovery is damaged\" in `RUNBOOK.md`");
+    if (e.code() != ErrorCodes::CORRUPTED_DATA)
+        throw; /// NOLINT(cert-err60-cpp)
+    e.addMessage("If the bucket keeps versions, bring back the last good one of this object. Otherwise change and delete nothing, "
+        "and see \"An object of the recovery is damaged\" in `RUNBOOK.md`");
+    throw DamagedRecoveryObjectException(e, name);
 }
 
 void SharedMergeTreeRecoveryObjects::writeIfAbsent(const String & name, const String & content) const
@@ -178,23 +206,31 @@ bool SharedMergeTreeRecoveryObjects::remove(const VectorWithMemoryTracking<Strin
     return true;
 }
 
-std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const String & name) const
+std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const String & name, bool is_expected) const
 {
     auto settings = read_settings;
     settings.enable_filesystem_cache = false;
 
     const String path = directory + name;
-    auto metadata = storage->tryGetObjectMetadata(path, /*with_tags=*/ false);
-    if (!metadata)
-        return {};
+    std::optional<ObjectMetadata> metadata;
+    if (!is_expected)
+    {
+        metadata = storage->tryGetObjectMetadata(path, /*with_tags=*/ false);
+        if (!metadata)
+            return {};
+    }
 
-    String content;
+    SmallObjectDataWithMetadata object;
     try
     {
-        content = storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size).data;
+        object = storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), settings, max_object_size);
     }
     catch (...)
     {
+        /// It can be missing. But it can also have been written since this request, for example by another server that creates the same table,
+        /// and then the error says nothing about the object that is there now.
+        if (is_expected)
+            return tryReadContent(name, /*is_expected=*/ false);
         /// States and deltas are deleted when a newer state has replaced them, also between these two requests.
         if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
             return {};
@@ -202,16 +238,18 @@ std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const Strin
     }
 
     /// A state without its last lines looks like the state of a smaller table, so a connection that ends early must not go unnoticed.
-    /// The size can also differ because the object was deleted and written again between the requests.
-    if (content.size() != metadata->size_bytes)
+    /// The size can also differ because the object was deleted and written again between the requests, or because the reply has only the
+    /// size of the rest, after the connection was lost and the object storage was asked for it.
+    const auto expected_size = metadata ? metadata->size_bytes : object.metadata.size_bytes;
+    if (object.data.size() != expected_size)
     {
         metadata = storage->tryGetObjectMetadata(path, /*with_tags=*/ false);
         if (!metadata)
             return {};
-        if (content.size() != metadata->size_bytes)
-            throw Exception(ErrorCodes::CANNOT_READ_ALL_DATA, "Read {} bytes of {}, which has {}", content.size(), path, metadata->size_bytes);
+        if (object.data.size() != metadata->size_bytes)
+            throw Exception(ErrorCodes::CANNOT_READ_ALL_DATA, "Read {} bytes of {}, which has {}", object.data.size(), path, metadata->size_bytes);
     }
-    return content;
+    return std::move(object.data);
 }
 
 String SharedMergeTreeRecoveryObjects::writeContentOnce(const String & name, const String & content) const
@@ -229,7 +267,7 @@ String SharedMergeTreeRecoveryObjects::writeContentOnce(const String & name, con
     }
 
     /// Either it was refused because the object exists, or the reply is lost. In both cases the object says what was decided.
-    if (auto decided = tryReadContent(name))
+    if (auto decided = tryReadContent(name, /*is_expected=*/ isRefusedByCondition(error)))
         return *decided;
     std::rethrow_exception(error);
 }
@@ -275,13 +313,24 @@ void SharedMergeTreeRecoveryObjects::checkConditionalWrites() const
         if (!isRefusedByCondition(error))
             throw;
     }
-    const auto content = tryReadContent(name);
+    const auto content = tryReadContent(name, /*is_expected=*/ true);
     tryRemoveScratch(name);
 
     if (!error || content != first)
         throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
             "The object storage {} does not refuse to write an object that exists already, although the request has this condition. "
             "Recovery of SharedMergeTree tables is not possible with it", storage->getDescription());
+}
+
+void SharedMergeTreeRecoveryObjects::checkConditionalWritesOnce() const
+{
+    static ProvenStorages proven;
+
+    const auto place = fmt::format("{} {} {}", storage->getType(), storage->getDescription(), storage->getObjectsNamespace());
+    if (proven.contains(place))
+        return;
+    checkConditionalWrites();
+    proven.add(place);
 }
 
 }

@@ -145,6 +145,8 @@ public:
             const zkutil::ZooKeeperPtr &, const SharedMergeTreeKeeper::OpenResult &, const std::function<void()> & check_cancelled)> finish_recovery;
         /// Whether `check_recovery` has to look again.
         std::function<bool()> has_recovery_problem;
+        /// See `SharedMergeTreeRecovery::findForeignDeletion`.
+        std::function<std::optional<String>(const Joined &)> find_foreign_deletion;
         /// Reads the parts in the new epoch. Returns the number of the last entry of the log that they contain.
         std::function<Int64(const Joined &)> load;
         /// The parts that were loaded become the parts of the table. Called before anybody else gets the new epoch.
@@ -297,8 +299,8 @@ private:
     using OpenResult = SharedMergeTreeKeeper::OpenResult;
     using JoinMode = SharedMergeTreeKeeper::JoinMode;
 
-    /// Writes the first state of a new table to the object storage, and turns recovery on.
-    void startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const;
+    /// Writes the first state of a new table to the object storage, and turns recovery on. `is_own`: this statement has created the table.
+    void startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened, bool is_own) const;
 
     OpenResult open(zkutil::ZooKeeper & keeper) const;
 

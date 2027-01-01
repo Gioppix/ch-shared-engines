@@ -102,6 +102,7 @@ namespace DB
     ONCE(smt_create_table_throw_before_recovery_is_on) \
     ONCE(smt_create_table_throw_before_recovery_starts) \
     PAUSEABLE_ONCE(smt_create_table_pause_before_recovery_check) \
+    PAUSEABLE_ONCE(smt_create_table_pause_before_recovery_starts) \
     REGULAR(smt_join_throw_before_request) \
     REGULAR(smt_join_out_of_memory) \
     REGULAR(smt_disconnect_like_crash) \
@@ -162,9 +163,16 @@ namespace DB
     REGULAR(smt_dropped_table_throw_after_index) \
     REGULAR(smt_dropped_table_throw_after_chain) \
     REGULAR(smt_dropped_table_throw_after_marker) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_announcement) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_deletion) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_last_objects) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_finish) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_requested_round) \
     REGULAR(smt_cleaner_many_entries_is_ten) \
+    REGULAR(smt_cleaner_one_record_in_batch) \
+    REGULAR(smt_cleaner_first_object_is_refused) \
+    REGULAR(smt_cleaner_request_for_many_objects_fails) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \

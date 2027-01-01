@@ -86,7 +86,8 @@ if [[ ${3-} == --recovery-only ]]; then
     check ByPosition 12 'Invariant SelectedBase is violated'
     check FirstHop 12 'Invariant I31 is violated'
     check EarlyDelete 12 'Invariant Frozen is violated'
-    check NoRetry 13 'Temporal property EventuallyOwned was violated'
+    # It violates both temporal properties, and TLC reports the one that it finds first, so the configuration has only one of them.
+    check NoRetry 13 'Temporal property EventuallyOwned was violated' Fault SuccessorOwned
     check MissEnd 13 'Temporal property EventuallyPublished was violated'
     check StopOnDecision 13 'Temporal property EventuallyPublished was violated'
 
@@ -579,10 +580,14 @@ check Overwrite 12 'Invariant Listed is violated'
 check NoPublishVersion 12 'Invariant Listed is violated'
 check NoFinishVersion 12 'Invariant Listed is violated'
 check NoRecord 12 'Invariant Backed is violated'
+check OneRecord 12 'Invariant Backed is violated'
+check FinishAll 12 'Invariant Tracked is violated'
+check ForgetRefused 12 'Invariant Listed is violated'
 check NoPublishMarker 12 'Invariant Backed is violated'
 check NoFinishMarker 12 'Invariant NewTable is violated'
 check RetireProbe 12 'Invariant NoRetireWitness is violated'
 check RetryProbe 12 'Invariant NoRetryWitness is violated'
+check PartProbe 12 'Invariant NoPartWitness is violated'
 
 model=AlterOrder
 check None 0 'Model checking completed. No error has been found.'

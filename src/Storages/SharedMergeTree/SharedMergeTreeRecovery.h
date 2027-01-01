@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Common/Logger_fwd.h>
@@ -53,23 +54,33 @@ public:
     bool isOn() const { return generation != 0; }
     /// Before that, nobody knows whether the table has recovery.
     bool wasChecked() const { return was_checked; }
-    /// For how many seconds the object storage lacks an entry of the log. `run` finds that out, so it can be some seconds old.
+    /// For how many seconds the table cannot be recovered completely: the object storage lacks an entry of the log, or an object is damaged. `run`
+    /// finds that out, so it can be some seconds old.
     UInt64 getDelaySeconds() const;
+    /// Since when this server knows that an object is damaged which a recovery would need. 0 if there is none.
+    UInt64 getDamagedSeconds() const;
     /// The same for an entry that was committed at this moment, by the clock of Keeper.
     static UInt64 getSecondsSince(Int64 time_ms);
+    /// Which entry of the log Keeper has lost, as long as the object storage would need it next. Otherwise empty.
+    String getLostEntry() const;
 
     /// Before each commit. A recovery waits for ten periods before it looks for the last inserts, so nobody commits for longer than that
     /// without a look. Usually it is not longer ago, and then this costs nothing.
     void lookBeforeCommit();
     /// After the last read that decides which objects can go, and before they are deleted.
     void lookBeforeDeletion(const Joined & current);
+    /// After an object of a part was not found, although the epoch that protects it is open. Returns why somebody outside of this Keeper could
+    /// delete it. Nothing means that nobody was allowed to: a recovery closes the generation before anybody there deletes. Throws if that is
+    /// not known, for example because the object storage does not answer for some seconds.
+    std::optional<String> findForeignDeletion(const Joined & current, const std::function<void()> & check_cancelled);
     /// After the list of the objects that belong to nobody, and before they are deleted. A delta can arrive after `check`, from a server that has
     /// read the log before Keeper has started with an older copy of its data. It names parts that this Keeper does not know. But objects that
     /// are at least one day old belong to a commit whose delta has arrived by now.
     void compareBeforeSweep(const Joined & current);
 
     /// Returns when the object storage has this entry, so that a recovery does not undo it. The entry is committed, so nothing that this
-    /// throws may make the caller do the same again. If the table cannot go on, this is `UNKNOWN_STATUS_OF_TRANSACTION`.
+    /// throws may make the caller do the same again. If the table cannot go on, or if Keeper has lost an entry before this one, this is
+    /// `UNKNOWN_STATUS_OF_TRANSACTION`.
     void waitForEntry(Int64 entry, const std::function<void()> & check_cancelled);
 
     /// After the last replica has left the table, and before anything else is removed from Keeper. Writes the rest of the log, and then that
@@ -103,6 +114,8 @@ private:
         size_t deltas_after_base = 0;
         /// When the end of the generation was read.
         UInt64 look_ns = 0;
+        /// The last object that Keeper knows. The table can be used, but not recovered.
+        std::optional<SharedMergeTree::DamagedRecoveryObject> damaged;
     };
 
     /// Sets neither `compared` nor a problem if the recovery is not on.
@@ -115,6 +128,11 @@ private:
     /// Returns false if there are none. If another replica was faster, its delta counts. With `seen`, only if `T/recovery` still has this
     /// version, otherwise it returns false. `seen` gets the present one.
     bool writeDelta(const Joined & current, Int64 last_entry, std::optional<Int32> * seen = nullptr);
+    /// After `writeDelta` has written nothing, although `last_entry` was committed. Throws `LostLogEntryException` if Keeper has lost the entry that
+    /// comes next. `readRecoveryLog` finds that only if a later entry is in the same request.
+    void checkHasNextEntry(const Joined & current, Int64 last_entry) const;
+    /// For `getLostEntry`. Returns the message with what follows from it.
+    String rememberLostEntry(const LostLogEntryException & e);
     /// The position of a table only goes up. That of another incarnation at the same path means nothing here.
     void advancePosition(const String & incarnation, Int64 new_position);
     /// The last entry of a replica that has joined, if the object storage lacks it. Its statement did not wait for that until the end. If more
@@ -122,8 +140,11 @@ private:
     std::optional<Int64> findMissingJoin(const Joined & current) const;
     /// Whether recovery would have to read many deltas.
     bool isBaseDue() const;
-    /// Replaces all deltas by a new state, and deletes what is older.
+    /// Replaces all deltas by a new state, and deletes what is older than the state before.
     void writeBase(const Joined & current);
+    /// Remembers it, and since when, until `lookAtDamagedObject` finds that it was repaired or replaced.
+    void setDamagedObject(const String & name);
+    void lookAtDamagedObject(const Joined & current);
     /// Throws if the generation was closed.
     void look(const Joined & current);
     /// Throws if the table was dropped or recovered. Then only an older copy of Keeper still has it.
@@ -147,6 +168,15 @@ private:
     /// at which `run` has seen it, so up to a third of the period later.
     std::atomic<Int64> missing_entry = 0;
     std::atomic<Int64> missing_since_ms = 0;
+    /// An object of the chain that is damaged, with `checked_mutex`, and when it was found. Until it is repaired, no new state can be written.
+    String damaged_object;
+    std::atomic<Int64> damaged_since_ms = 0;
+    /// Only for `run`.
+    std::optional<Stopwatch> since_look_at_damaged_object;
+    mutable std::mutex lost_entry_mutex;
+    /// The position from which nothing could be written any more. With another one, the message does not count.
+    Int64 lost_entry_after = -1;
+    String lost_entry_message;
     /// The start of the last look that has found nothing, by the monotonic clock.
     std::atomic<UInt64> last_look_ns = 0;
     /// The same for `end`, which can arrive after the comparison.
