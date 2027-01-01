@@ -67,9 +67,10 @@ function wait_for_mutations()
     echo "timeout: mutations"
 }
 
+# `MOVE PARTITION` is refused if one of the tables can be recovered.
 for replica in 1 2; do
     sql "CREATE TABLE r$replica (p UInt64, k UInt64, v UInt64, s String) ENGINE = SharedMergeTree('$path', '$replica') PARTITION BY p ORDER BY k
-        SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, max_bytes_to_merge_at_max_space_in_pool = 1"
+        SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, enable_block_number_column = 1, enable_block_offset_column = 1, max_bytes_to_merge_at_max_space_in_pool = 1"
 done
 
 echo "-- DROP PARTITION: the update begins again and also changes the row that came after the drop"
@@ -168,7 +169,7 @@ show 4
 
 echo "-- and so does MOVE PARTITION"
 sql "CREATE TABLE moved AS r1 ENGINE = SharedMergeTree('${path}_moved', '1') PARTITION BY p ORDER BY k
-    SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1"
+    SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, enable_block_number_column = 1, enable_block_offset_column = 1"
 sql "OPTIMIZE TABLE r2 PARTITION 4 FINAL"
 start smt_move_partition_pause_before_commit "ALTER TABLE r2 MOVE PARTITION 4 TO TABLE moved"
 sql "UPDATE r1 SET s = 'newest' WHERE p = 4"

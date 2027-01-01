@@ -11,8 +11,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # A lightweight UPDATE with two replicas, and what the other statements do with its patch parts.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
-# No merges in the background, so that a patch part stays until a statement applies it.
-settings="storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, max_bytes_to_merge_at_max_space_in_pool = 1,
+# No merges in the background, so that a patch part stays until a statement applies it. `MOVE PARTITION` is refused if a table can be recovered.
+settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, enable_block_number_column = 1, enable_block_offset_column = 1, max_bytes_to_merge_at_max_space_in_pool = 1,
     cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_backup_mutations_timeout = 0"
 
 function sql()
