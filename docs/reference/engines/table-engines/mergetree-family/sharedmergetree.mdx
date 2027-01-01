@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is not finished. Do not keep data in it that you cannot load again. Some statements are refused, see [What is not supported](#what-is-not-supported).
+The engine is new. It was tested on ARM servers only, mostly with a stand-in for Amazon S3, and for some hours with Amazon S3. So keep a [backup](#back-up-a-table) of everything that you cannot load again. Some statements are refused, see [What is not supported](#what-is-not-supported).
 </Note>
 
 ## Create a table {#create-a-table}
@@ -360,7 +360,7 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10;
   ```
 
 - The object storage has to support conditional writes (`If-None-Match`). `CREATE` tests this and is refused otherwise.
-- Statements that change the columns, or remove or change data, such as `ALTER TABLE ... ADD COLUMN`, `DROP PARTITION` or `ALTER TABLE ... UPDATE`, return only after the object storage has got them. So each of them takes longer by about the time of one write and one short read there. `CREATE TABLE` for the first replica sends about 30 small requests, nearly all one after the other, and can take about a second. `SELECT` does not become slower.
+- Statements that change the columns, or remove or change data, such as `ALTER TABLE ... ADD COLUMN`, `DROP PARTITION` or `ALTER TABLE ... UPDATE`, return only after the object storage has got them. So each of them takes longer by about the time of one write and one short read there. `CREATE TABLE` for the first replica sends 13 small requests, nearly all one after the other, and can take about half a second. The first table after a start of the server needs a few more. `SELECT` does not become slower.
 - **Inserts do not wait. After a complete loss of ClickHouse Keeper, confirmed inserts of about the last 30 seconds (the time in the setting) come back only when you attach the parts that are offered,** see step 9 below and [Unconfirmed inserts](#unconfirmed-inserts). While the object storage is slow or refuses writes, these are the inserts of a longer time. `recovery_delay` in `system.shared_merge_tree_epochs` shows how long.
 - `shared_merge_tree_orphaned_objects_lifetime` has to be at least one day for such a table. Otherwise `CREATE` is refused, also if the shorter time comes from the configuration of the server. A loss that nobody notices in this time costs the inserts that Keeper has forgotten.
 - Recovery needs more requests to the object storage: about one `PUT` and one `GET` for each table in each period in which something has changed, one `PUT` more for an insert into a table with projections, and at least one `PUT` and one `HEAD` for each statement that has to wait. Its objects are small and are replaced all the time, so `system.blob_storage_log` also shows deletions in the directory `recovery`.

@@ -2,7 +2,7 @@
 
 For the person who operates servers with `SharedMergeTree` tables. Each part says what you see, what it means, and what to do. The statements themselves are explained on the page for users, `docs/reference/engines/table-engines/mergetree-family/sharedmergetree.mdx`. The reasons are in `ARCHITECTURE.md`.
 
-**State on 2026-12-30.** The engine is not finished. The formats are frozen. If ClickHouse Keeper has lost its data, a table can be restored if it was created with recovery, which is the default (`shared_merge_tree_recovery_period_seconds` = 30). All others need a backup: those that were created with 0, or before this was the default. `BACKUP` and `RESTORE` are explained on the page for users. Numbers without a source are defaults of settings. Measured ones say when and how.
+**State on 2027-01-01.** The formats are frozen. What was tested and what was not is at the top of the page for users. If ClickHouse Keeper has lost its data, a table can be restored if it was created with recovery, which is the default (`shared_merge_tree_recovery_period_seconds` = 30). All others need a backup: those that were created with 0, or before this was the default. `BACKUP` and `RESTORE` are explained on the page for users. Numbers without a source are defaults of settings. Measured ones say when and how.
 
 ## Never do this
 
