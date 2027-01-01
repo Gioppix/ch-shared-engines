@@ -1553,7 +1553,7 @@ protected:
 
     RecoveryChain read() const
     {
-        auto chain = readRecoveryChain(makeObjects(), 1);
+        auto chain = readRecoveryChain(makeObjects(), 1, ReadChain::UntilEnd);
         EXPECT_TRUE(chain);
         return std::move(*chain);
     }
@@ -1627,7 +1627,7 @@ protected:
 
     FoldedState readState() const
     {
-        return readRecoveryState(makeObjects(), TableObject{root_a, "/table", "/root", root_b, 16, 1, {}}, 1, [] {});
+        return readRecoveryState(makeObjects(), TableObject{root_a, "/table", "/root", root_b, 16, 1, {}}, 1, ReadChain::UntilEnd, [] {});
     }
 
     void removeReplaced() const { removeReplacedRecoveryObjects(makeObjects(), 1, [] {}); }
@@ -1680,6 +1680,115 @@ protected:
         EXPECT_EQ(serializeRecord(withSegment(std::move(recovered))), serializeRecord(stateAt(position)));
     }
 };
+
+/// Others can write deltas faster than one reader can follow them. Only a recovery goes on until there is no next one.
+TEST_F(SharedMergeTreeRecoveryBase, DeltasThatComeMeanwhile)
+{
+    Int64 last = 5;
+    storage->on_read = [&](const std::string & path)
+    {
+        if (!path.contains("/delta-") || last == 9)
+            return;
+        writeDelta(last, last + 1);
+        ++last;
+    };
+    const auto chain = readRecoveryChain(makeObjects(), 1, ReadChain::Listed);
+    ASSERT_TRUE(chain);
+    EXPECT_EQ(chain->position, 5);
+    EXPECT_EQ(chain->deltas_after_end, 2);
+    EXPECT_EQ(last, 7);
+    EXPECT_EQ(read().position, 9);
+    storage->on_read = {};
+    expectEverything(9);
+}
+
+/// A new base needs only the chain up to a position that Keeper has shown.
+TEST_F(SharedMergeTreeRecoveryBase, FixedEnd)
+{
+    writeDelta(5, 7);
+    VectorWithMemoryTracking<BaseCandidate> asked;
+    std::function<bool()> is_due = [] { return true; };
+    const auto read_for_base = [&](Int64 position, size_t max_deltas = 100)
+    {
+        asked.clear();
+        return readRecoveryChainForBase(makeObjects(), 1, position, max_deltas, [&](const BaseCandidate & found)
+        {
+            asked.push_back(found);
+            return is_due();
+        });
+    };
+    const auto expect_candidate = [&](const BaseCandidate & expected)
+    {
+        ASSERT_FALSE(asked.empty());
+        EXPECT_EQ(asked.back().beginning, expected.beginning);
+        EXPECT_EQ(asked.back().end, expected.end);
+        EXPECT_EQ(asked.back().deltas, expected.deltas);
+        EXPECT_EQ(asked.back().deltas_after_end, expected.deltas_after_end);
+    };
+    const auto expect_error = [&](Int64 position, std::string_view text)
+    {
+        try
+        {
+            read_for_base(position);
+            ADD_FAILURE() << "No delta ends at " << position;
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::CORRUPTED_DATA);
+            EXPECT_TRUE(e.message().contains(text)) << e.message();
+        }
+    };
+
+    /// The names are enough to know that none is needed.
+    Names reads;
+    storage->on_read = [&](const std::string & path) { reads.push_back(path.substr(path.rfind('/') + 1)); };
+    is_due = [] { return false; };
+    EXPECT_FALSE(read_for_base(5));
+    expect_candidate({.beginning = 0, .end = 5, .deltas = 2, .deltas_after_end = 1});
+    EXPECT_EQ(reads, Names{getGenerationStartName(1)});
+    storage->on_read = {};
+    is_due = [] { return true; };
+
+    /// Not more deltas than fit into memory.
+    auto chain = read_for_base(7, /*max_deltas=*/ 1);
+    expect_candidate({.beginning = 0, .end = 2, .deltas = 1, .deltas_after_end = 2});
+    ASSERT_TRUE(chain);
+    EXPECT_EQ(chain->position, 2);
+    EXPECT_EQ(chain->deltas_after_end, 2);
+
+    expect_error(6, "none that ends at 6");
+    expect_error(9, "only up to the entry 7");
+
+    /// Somebody else is faster, and deletes what was already read.
+    bool is_replaced = false;
+    storage->on_read = [&](const std::string & path)
+    {
+        if (!path.ends_with(getDeltaName(1, 2)) || std::exchange(is_replaced, true))
+            return;
+        writeState(false, 2, 'a');
+        remove(getDeltaName(1, 0));
+    };
+    chain = read_for_base(5);
+    storage->on_read = {};
+    EXPECT_EQ(asked.size(), 2);
+    expect_candidate({.beginning = 2, .end = 5, .deltas = 1, .deltas_after_end = 1});
+    ASSERT_TRUE(chain);
+    EXPECT_EQ(chain->position, 5);
+    EXPECT_EQ(chain->deltas.size(), 1);
+
+    /// Keeper and the chain have gone on.
+    const auto base = writeRecoveryBase(makeObjects(), std::move(*chain), recoveryAt(7), window, definition);
+    ASSERT_TRUE(base);
+    EXPECT_EQ(base->position, 5);
+    expectEverything(7);
+
+    /// Nothing is left to do at this position, or before it.
+    for (const Int64 position : {2, 5})
+    {
+        EXPECT_FALSE(read_for_base(position));
+        expect_candidate({.beginning = 5, .end = position, .deltas = 0, .deltas_after_end = 1});
+    }
+}
 
 /// This version keeps the keys of later versions, but only as long as the state is the same.
 TEST_F(SharedMergeTreeRecoveryBase, KeyOfALaterVersion)
@@ -1915,7 +2024,7 @@ TEST_F(SharedMergeTreeRecoveryBase, RefusesAnIncompleteOrForeignState)
 {
     const auto objects = makeObjects();
     const TableObject table{root_b, "/table", "/root", root_a, 16, 1, {}};
-    EXPECT_THROW(readRecoveryState(objects, table, 1, [] {}), Exception);
+    EXPECT_THROW(readRecoveryState(objects, table, 1, ReadChain::UntilEnd, [] {}), Exception);
     remove(getDeltaName(1, 0));
     EXPECT_THROW(readState(), Exception);
     remove(getGenerationStartName(1));
@@ -1953,11 +2062,11 @@ TEST_F(SharedMergeTreeRecoveryChain, ManyDeltas)
 
 TEST_F(SharedMergeTreeRecoveryChain, FromDeltaToDelta)
 {
-    EXPECT_FALSE(readRecoveryChain(makeObjects(), 1));
+    EXPECT_FALSE(readRecoveryChain(makeObjects(), 1, ReadChain::UntilEnd));
     writeState(true, 3, 'e');
     const auto first = writeState(true, 0, 'd');
     /// Candidates never count by themselves.
-    EXPECT_FALSE(readRecoveryChain(makeObjects(), 1));
+    EXPECT_FALSE(readRecoveryChain(makeObjects(), 1, ReadChain::UntilEnd));
     start(first);
     expectState(0);
     writeDelta(0, 2);

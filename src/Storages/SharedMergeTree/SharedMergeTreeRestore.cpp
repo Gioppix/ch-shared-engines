@@ -315,7 +315,7 @@ void SharedMergeTreeRestore::checkCanRead(const TableObject & source)
         return;
     /// Also the segments with the records of all parts. If one of them is damaged and the table was closed already, it could not go on under
     /// its old Keeper either, if that came back. They are read again later, because the table can still change until it is closed.
-    readRecoveryState(objects, source, *generation, callbacks.check_cancelled);
+    readRecoveryState(objects, source, *generation, ReadChain::Listed, callbacks.check_cancelled);
     readable_source = source.incarnation;
 }
 
@@ -375,7 +375,8 @@ std::optional<FirstState> SharedMergeTreeRestore::fixState(
         if (!epoch)
             return {};
 
-        auto lost = readRecoveryState(callbacks.get_recovery_objects(record.source), source, generation, callbacks.check_cancelled);
+        auto lost = readRecoveryState(
+            callbacks.get_recovery_objects(record.source), source, generation, ReadChain::UntilEnd, callbacks.check_cancelled);
 
         /// The state proves that the objects exist, but a cleaner that still works for this root can delete those of a dropped table to which
         /// the lost one has no reference any more. The requests that build the tree check this again, this only saves the work before.

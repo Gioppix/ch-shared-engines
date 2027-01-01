@@ -730,7 +730,7 @@ void SharedMergeTreeSession::startRecovery(
     const auto objects = callbacks.get_recovery_objects(table.getMarker().incarnation);
 
     /// If this statement has created the table, somebody else can only have been faster a moment ago, and then `writeOnce` returns that state.
-    auto chain = is_own ? std::nullopt : readRecoveryChain(objects, recovery.generation);
+    auto chain = is_own ? std::nullopt : readRecoveryChain(objects, recovery.generation, ReadChain::UntilEnd);
     String beginning;
     Int64 position = recovery.position;
     String id = *recovery.id;
@@ -770,7 +770,7 @@ void SharedMergeTreeSession::startRecovery(
         /// if it is damaged, that is only reported, as for every later state.
         if (!is_own || start.first != beginning)
         {
-            chain = readRecoveryChain(objects, recovery.generation);
+            chain = readRecoveryChain(objects, recovery.generation, ReadChain::UntilEnd);
             if (!chain)
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the table at {} was written, but it is not there",
                     getGenerationStartName(recovery.generation), identity.table_path);

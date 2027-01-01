@@ -27,8 +27,18 @@ struct RecoveryChain
     /// The last position, and the `id` of the entry there.
     Int64 position = 0;
     String id;
+    /// How many deltas the last listing has from there on. Only if the reader stops before the real end.
+    size_t deltas_after_end = 0;
 
     FoldedState fold(UInt64 token_window) &&;
+};
+
+/// While the table is in use, others can write deltas faster than one reader can follow them, and then there is always a next one. So only a recovery,
+/// which has closed the generation before, goes on to the real end. Everybody else stops where the first listing ends.
+enum class ReadChain : uint8_t
+{
+    Listed,
+    UntilEnd,
 };
 
 /// The generation from which the table can be recovered: the newest one that has started, unless the table has turned its recovery off.
@@ -38,12 +48,31 @@ std::optional<UInt64> findRecoverableGeneration(const SharedMergeTreeRecoveryObj
 /// The only function that decides which objects count. Recovery, new bases, the comparison with Keeper and audits have to agree on it, see
 /// "There is only one chain" in `RECOVERY.md`. Returns nothing if the generation has not started. Throws if something is missing or
 /// does not fit.
-std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation);
+std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, ReadChain until);
+
+/// A base that could be written, from the names of the objects alone.
+struct BaseCandidate
+{
+    /// The position of the newest state.
+    Int64 beginning = 0;
+    /// The position of the new base, and how many deltas lie before it and after it.
+    Int64 end = 0;
+    size_t deltas = 0;
+    size_t deltas_after_end = 0;
+};
+
+/// The chain for a new base. It ends at `position`, which Keeper has to have shown before this call: then it is the end of a delta, and the first listing
+/// has everything up to it. With more than `max_deltas` before that, it ends after so many, because all of them are in memory. Reads nothing but the names
+/// and returns nothing if `is_due` says that no base is needed. It is asked again if somebody else writes a newer base meanwhile.
+std::optional<RecoveryChain> readRecoveryChainForBase(
+    const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 position, size_t max_deltas,
+    const std::function<bool(const BaseCandidate &)> & is_due);
 
 /// Read a generation that has started, including the records of all live and detached parts. The result has no segments:
 /// every record is in `records`. Does not write any object, also if a newer base replaces the one that is being read.
 FoldedState readRecoveryState(
-    const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, const std::function<void()> & check_cancelled);
+    const SharedMergeTreeRecoveryObjects & objects, const TableObject & table, UInt64 generation, ReadChain until,
+    const std::function<void()> & check_cancelled);
 
 struct DamagedRecoveryObject
 {
