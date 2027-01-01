@@ -35,6 +35,15 @@ sql "SELECT arrayJoin(['S3PutObject', 'S3GetObject', 'S3HeadObject', 'S3ListObje
     FROM system.query_log
     WHERE current_database = currentDatabase() AND event_date >= yesterday() AND query_id = '$id' AND type = 'QueryFinish'"
 
+echo "-- three replicas are created at once: each statement looks for the first state, which another one is about to write"
+for i in {1..8}; do
+    for replica in 1 2 3; do
+        create "at_once_$i" "$replica" &
+    done
+    wait
+done
+sql "SELECT count(), sum(is_readonly), min(total_replicas) FROM system.replicas WHERE database = currentDatabase() AND table LIKE 'at\\_once\\_%'"
+
 echo "-- another replica is faster with the first state, and has rows already"
 sql "SYSTEM ENABLE FAILPOINT smt_create_table_pause_before_recovery_starts"
 create t 1 1 &

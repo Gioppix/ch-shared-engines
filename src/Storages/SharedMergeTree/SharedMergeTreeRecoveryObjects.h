@@ -58,7 +58,8 @@ public:
     /// Only its time matters. The only object that is written again and again.
     void touch(const String & name) const { writeContent(name, {}); }
 
-    /// `is_expected` only saves a request: an object that is there then needs one instead of two, and one that is missing two instead of one.
+    /// `is_expected` only saves a request, and the result is the same: an object that is there then needs one instead of two, and one that is
+    /// missing two instead of one.
     template <typename T>
     std::optional<T> tryRead(const String & name, bool is_expected = false) const
     {

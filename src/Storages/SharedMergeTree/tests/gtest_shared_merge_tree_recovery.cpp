@@ -73,6 +73,8 @@ public:
     mutable size_t lists = 0;
     /// Called before an object is read, after it was listed or found.
     std::function<void(const std::string &)> on_read;
+    /// Called after an object could not be read, before anybody knows.
+    std::function<void()> on_failed_read;
     /// The size in the reply is smaller by this, as if the connection was lost after so many bytes and only the rest was asked for.
     size_t read_before_lost_connection = 0;
     mutable size_t metadata_requests = 0;
@@ -125,7 +127,17 @@ public:
             on_read(object.remote_path);
         if (fail_reads)
             throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot read");
-        auto result = LocalObjectStorage::readSmallObjectAndGetObjectMetadata(object, read_settings, max_size_bytes, read_hint);
+        SmallObjectDataWithMetadata result;
+        try
+        {
+            result = LocalObjectStorage::readSmallObjectAndGetObjectMetadata(object, read_settings, max_size_bytes, read_hint);
+        }
+        catch (...)
+        {
+            if (on_failed_read)
+                on_failed_read();
+            throw;
+        }
         result.metadata.size_bytes -= read_before_lost_connection;
         if (cut_last_line)
             result.data.resize(result.data.rfind('\n', result.data.size() - 2) + 1);
@@ -446,10 +458,16 @@ TEST_F(SharedMergeTreeRecoveryObjectsTest, OneRequestForAnExpectedObject)
     EXPECT_FALSE(objects.tryRead<IncarnationEnd>("after-drop", /*is_expected=*/ true));
     EXPECT_EQ(storage->metadata_requests, 2);
 
+    /// Somebody else writes it after the first request.
+    storage->on_failed_read = [&] { objects.write("after-drop", AfterDrop{"deleted", root_a, {}, {}}); };
+    EXPECT_TRUE(objects.tryRead<AfterDrop>("after-drop", /*is_expected=*/ true));
+    EXPECT_EQ(storage->metadata_requests, 3);
+    storage->on_failed_read = {};
+
     /// The reply does not have the size of the whole object.
     storage->read_before_lost_connection = 1;
     EXPECT_EQ(objects.tryRead<IncarnationEnd>("end", /*is_expected=*/ true), dropped);
-    EXPECT_EQ(storage->metadata_requests, 3);
+    EXPECT_EQ(storage->metadata_requests, 4);
 
     /// Nobody may take an error for a missing object.
     storage->fail_reads = true;

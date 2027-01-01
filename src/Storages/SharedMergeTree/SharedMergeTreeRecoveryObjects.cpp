@@ -227,7 +227,11 @@ std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const Strin
     }
     catch (...)
     {
-        /// States and deltas are deleted when a newer state has replaced them, also after they were listed or found.
+        /// It can be missing. But it can also have been written since this request, for example by another server that creates the same table,
+        /// and then the error says nothing about the object that is there now.
+        if (is_expected)
+            return tryReadContent(name, /*is_expected=*/ false);
+        /// States and deltas are deleted when a newer state has replaced them, also between these two requests.
         if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
             return {};
         throw;
