@@ -755,7 +755,8 @@ std::variant<Int64, Strings, SharedMergeTreeSink::Altered> SharedMergeTreeSink::
                 tokens.empty()
                     ? "If the insert is repeated, its rows can be there twice, because it is not deduplicated"
                     : "The insert can be repeated without changes. Rows that are there already are not inserted again, as long as their "
-                      "tokens are kept (settings `replicated_deduplication_window` and `replicated_deduplication_window_seconds`)");
+                      "tokens are kept (settings `replicated_deduplication_window` and `replicated_deduplication_window_seconds`). If an `ALTER` has "
+                      "changed the type of a column since then, this is only so for an insert with an `insert_deduplication_token`");
         }
         if (getCurrentExceptionCode() == ErrorCodes::KEEPER_EXCEPTION)
             throw Exception(ErrorCodes::KEEPER_EXCEPTION, "The part {} was not inserted, because the request to Keeper has failed: {}",

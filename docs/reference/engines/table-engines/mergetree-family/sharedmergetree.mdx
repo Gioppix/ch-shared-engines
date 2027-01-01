@@ -119,11 +119,11 @@ ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout =
 
 ### Inserts during an ALTER {#inserts-during-an-alter}
 
-An `ALTER` does not stop the inserts that are running at this moment. If it rewrites parts or changes a `TTL`, such an insert counts as executed before it: the server converts the rows in the same way as the parts that exist, and writes them once more. So a value of a dropped column is gone, and a renamed column has its values. If `optimize_on_insert` merges the rows, it does so with the new columns. The insert takes longer, but its rows are there once, and a client can repeat it as usual.
+An `ALTER` does not stop the inserts that are running at this moment. If it rewrites parts or changes a `TTL`, such an insert counts as executed before it: the server converts the rows in the same way as the parts that exist, and writes them once more. So a value of a dropped column is gone, and a renamed column has its values. If `optimize_on_insert` merges the rows, it does so with the new columns. The insert takes longer, but its rows are there once, and a client can repeat it as usual. But if the type of a column was changed, a repeated insert is only recognized by its `insert_deduplication_token`. Without one, the table compares the values, and they are different now.
 
 An insert still ends with an error, and has to be repeated, in these cases:
 
-- A value cannot be converted to the new type of its column. Then the `ALTER` would also have failed for a part with this value.
+- A value cannot be converted to the new type of its column. Then the `ALTER` would also have failed for a part with this value. If it is in an asynchronous insert, all inserts of the same flush end with this error.
 - The server does not know any more what the `ALTER` has done (`METADATA_MISMATCH`). Its mutation was removed while the insert was running, by `KILL MUTATION` or because there were many newer ones, or the server was away from Keeper for so long that it has read the whole table again.
 - It was a `CLEAR COLUMN`, and there was another `ALTER` during the same insert (`METADATA_MISMATCH`).
 - The rows are still in the queue for asynchronous inserts when a column that they name is dropped or renamed (`NO_SUCH_COLUMN_IN_TABLE`).

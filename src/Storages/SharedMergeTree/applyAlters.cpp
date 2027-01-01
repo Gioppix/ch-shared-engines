@@ -8,6 +8,7 @@
 #include <Interpreters/MaterializedColumnDependencies.h>
 #include <Interpreters/addMissingDefaults.h>
 #include <Interpreters/inplaceBlockConversions.h>
+#include <Storages/AlterCommands.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
 #include <Storages/MutationCommands.h>
 #include <Storages/StorageInMemoryMetadata.h>
@@ -79,8 +80,9 @@ void apply(ChangedColumns & columns, const MutationCommand & command, bool share
                 it->column.name = command.rename_to;
             return;
         case MutationCommand::READ_COLUMN:
+            /// Not `command.data_type`: it lacks the modifier `NULL` of `MODIFY COLUMN c UInt64 NULL`.
             if (it != columns.end())
-                it->types.push_back(command.data_type);
+                it->types.push_back(AlterCommand::parse(command.ast().get(), /*stored_definition=*/ true).value().data_type);
             return;
         case MutationCommand::DROP_INDEX:
         case MutationCommand::DROP_PROJECTION:
@@ -105,7 +107,9 @@ Block convert(const BlockWithPartition & rows, Int32 version, const MutationComm
     for (const auto & command : alters)
     {
         /// `CLEAR ... IN PARTITION` can be in one `ALTER` with other commands.
-        if (command.has_partition && !(command.partition_ids && command.partition_ids->contains(rows.partition_id)))
+        if (command.has_partition && !command.partition_ids)
+            throwNotPossible(fmt::format("the partition of the command {} is not known", command.ast_text));
+        if (command.has_partition && !command.partition_ids->contains(rows.partition_id))
             continue;
         apply(columns, command, share_nested_offsets, new_columns);
         if (command.type == MutationCommand::DROP_COLUMN && command.clear)
