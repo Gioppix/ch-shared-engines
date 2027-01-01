@@ -30,7 +30,7 @@ The names and ports are known only inside of these containers, so put `docker co
 | 1 bucket in the same region, only for these servers | the size of the data, and what was merged or deleted in the last 7 days | part 4 |
 
 - **Names:** the machines find each other as `server1`, `server2`, `keeper1` to `keeper3`. Use your own names in the files, or put these into the DNS.
-- **Network:** clients use the ports 9000 and 8123 of the servers. The servers use 9000 of each other and 9181 of Keeper, and the Keeper nodes use 9234 of each other. **Keeper has no password, so let nobody else reach it.** The connections are not encrypted here. If others can listen in your network, configure TLS first, as for every ClickHouse.
+- **Network:** clients use the ports 9000 and 8123 of the servers. The servers use 9000 and 9009 of each other and 9181 of Keeper, and the Keeper nodes use 9234 of each other. **Keeper and the port 9009 ask for no password, so let nobody else reach them.** Over 9009 the servers copy the parts of `ReplicatedMergeTree` tables. The default configuration also opens 9004 and 9005, for clients with the protocols of MySQL and PostgreSQL. The connections are not encrypted here. If others can listen in your network, configure TLS first, as for every ClickHouse.
 - **Clocks:** all machines need synchronized clocks (NTP).
 
 ## 2. The program
@@ -84,24 +84,41 @@ At its start, a server writes an `<Error>` about `server.key` into its log. It b
 
 ## 4. The bucket
 
+- **Names first:** replace `my-bucket` and the prefix `clickhouse/` in `bucket-policy.json` and `bucket-deny-delete.json` by those in `S3_ENDPOINT`. With a wrong name there, nothing complains, and the brake below does nothing.
 - **Rights:** `bucket-policy.json` has the five that the servers need, and no more. Give them to a role of the machines, or to a user with a key.
 - **Versions: on.** They are the only way back if an object was deleted by mistake. The runbook says how ("An object is missing"). On AWS this needs the right `s3:DeleteObjectVersion`, which the servers do not get. With MinIO, `s3:DeleteObject` was enough, so there the key of a server can also delete old versions for good.
 - **Lifecycle:** `bucket-lifecycle.json` ends unfinished uploads after 7 days, and removes versions that were deleted or replaced 7 days ago. **Never add a rule that expires current objects.** Their age does not say whether they are needed.
 - **The 7 days are the time in which you have to notice that an object is missing.** Nobody notices it in a partition that is not read, and a server that still has the object in its cache does not notice it either, not even with `CHECK TABLE` or `BACKUP` (tried on 2027-01-01). A full `BACKUP` has to read everything, so it gets the data or names the object that is missing. An incremental one does not read what its base has. So make a full one more often than every 7 days, or choose a larger number, also if nobody looks for longer, for example in holidays. The price is the storage of everything that merges have replaced in that time, several times the inserted data.
-- **The brake:** `bucket-deny-delete.json` forbids all deletion. It is the first step in most emergencies, so try it once now: switch it on, restart a server, and switch it off again. **It does not stop the lifecycle rule,** because S3 runs that itself. So if something was deleted or damaged by mistake, also disable the rule for old versions, as shown below, and enable it again at the end.
-- **The brake with `compose.yaml`:** `docker compose exec minio mc admin policy attach s3 deny-delete --user clickhouse`, and `detach` instead of `attach` to switch it off.
+- **The brake:** `bucket-deny-delete.json` forbids all deletion. It is the first step in most emergencies, so try it once now: switch it on, **check with the key or role of the servers that it works,** restart a server, and switch it off again. The check is to write an object and to delete it, and the deletion has to be refused with `AccessDenied`. The commands are below. **It does not stop the lifecycle rule,** because S3 runs that itself. So if something was deleted or damaged by mistake, also disable the rule for old versions, as shown below, and enable it again at the end.
+- **The brake with `compose.yaml`:** `docker compose exec minio mc admin policy attach s3 deny-delete --user clickhouse`, and `detach` instead of `attach` to switch it off. The check, which has to end with `Access Denied`:
+
+  ```bash
+  docker compose exec minio sh -c 'export MC_HOST_c=http://clickhouse:$MINIO_ROOT_PASSWORD@localhost:9000
+      echo test | mc pipe c/my-bucket/clickhouse/brake-test && mc rm c/my-bucket/clickhouse/brake-test'
+  ```
 - **Nothing else writes there,** and no second Keeper ever works on it. **So never start a copy of a server or of Keeper from a snapshot,** also not as a test environment. The copy would delete objects that the original needs.
 
-The rights and the brake were tried with MinIO. These commands for AWS were not tried:
+These are the commands for AWS. We have tried the rights, the brake and the commands with `aws s3` and `aws s3api` on MinIO, the ones with `aws iam` not at all. MinIO refuses the first rule of `bucket-lifecycle.json`, so leave it out there. For a user instead of a role, it is `put-user-policy --user-name`. Once, at the beginning:
 
 ```bash
 aws s3api put-bucket-versioning --bucket my-bucket --versioning-configuration Status=Enabled
 aws s3api put-bucket-lifecycle-configuration --bucket my-bucket --lifecycle-configuration file://bucket-lifecycle.json
 aws iam put-role-policy --role-name my-role --policy-name clickhouse --policy-document file://bucket-policy.json
-aws iam put-role-policy --role-name my-role --policy-name deny-delete --policy-document file://bucket-deny-delete.json   # the brake on
-sed '/drop-deleted-versions/,$s/Enabled/Disabled/' bucket-lifecycle.json > keep-versions.json                                # and no old version is removed
+```
+
+The brake:
+
+```bash
+# On: nothing is deleted, and no old version is removed.
+aws iam put-role-policy --role-name my-role --policy-name deny-delete --policy-document file://bucket-deny-delete.json
+sed '/drop-deleted-versions/,$s/Enabled/Disabled/' bucket-lifecycle.json > keep-versions.json
 aws s3api put-bucket-lifecycle-configuration --bucket my-bucket --lifecycle-configuration file://keep-versions.json
-aws iam delete-role-policy --role-name my-role --policy-name deny-delete                                                 # and off
+# The check, with the role of the servers, for example on one of them. The second command has to end with AccessDenied.
+echo test | aws s3 cp - s3://my-bucket/clickhouse/brake-test
+aws s3 rm s3://my-bucket/clickhouse/brake-test
+# Off.
+aws iam delete-role-policy --role-name my-role --policy-name deny-delete
+aws s3api put-bucket-lifecycle-configuration --bucket my-bucket --lifecycle-configuration file://bucket-lifecycle.json
 ```
 
 ## 5. The first table

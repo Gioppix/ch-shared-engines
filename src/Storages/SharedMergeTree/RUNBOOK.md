@@ -347,7 +347,7 @@ For example because somebody has removed them, and the other tables work. **Do n
 
 `SYSTEM RESTORE REPLICA` reads everything that it needs before it changes anything. If one byte of an object is wrong, or if an object is missing, it stops with `CORRUPTED_DATA` and names the object, below `recovery/<incarnation>/`. Nothing was recovered or closed then, and you can repeat the statement when the object is repaired. **No object is left out by itself,** because nobody would know which rows are missing. **Copy the whole directory `recovery/<incarnation>` before you change anything in it, for example to `recovery/<incarnation>-copy`, and delete nothing.** Never leave a copy of one object under another name in the directory itself: the servers read the names there, and an unknown one that begins with `base-` makes the table readonly.
 
-1. **Always first:** if the bucket has a lifecycle rule that removes old versions, disable it, and enable it again when the table is recovered. Then, if the bucket keeps versions, bring back the last good version of this object (see "An object is missing" in "Too much is deleted"), and repeat the statement. If Keeper still has the table, look at `system.shared_merge_tree_recoverable` instead. **Do that after each repair:** often more than one object is damaged, and an error names only one.
+1. **Always first:** if the bucket has a lifecycle rule that removes old versions, disable it, and enable it again when the table is recovered. Then, if the bucket keeps versions, bring back the last good version of this object, and repeat the statement. If it is missing, see "An object is missing" in "Too much is deleted". If it is damaged, copy the good version over it: `aws s3api copy-object --bucket my-bucket --key KEY --copy-source "my-bucket/KEY?versionId=VERSION_ID"`. If Keeper still has the table, look at `system.shared_merge_tree_recoverable` instead. **Do that after each repair:** often more than one object is damaged, and an error names only one.
 2. If it does not, it depends on the object:
 
 | Object | What you can do |
@@ -463,16 +463,25 @@ After that:
 
 - **`DROP TABLE` by mistake:** `UNDROP TABLE db.events` on each server on which the table was dropped, within 8 minutes, in an `Atomic` database and only after a `DROP TABLE` without `SYNC`. Do this before the three steps. Later there is no way back.
 - **`DROP PARTITION` or `TRUNCATE` by mistake:** "Restore a dropped partition" on the page for users, within one day.
-- **An object is missing:** the error says "The specified key does not exist" and names it after "while reading key". If the bucket keeps versions, an administrator of the bucket brings it back by removing the delete marker, and the next query works again. Tried on 2027-01-01 with MinIO, the commands for AWS were not tried:
+- **An object is missing:** the error says "The specified key does not exist" and names the object after "while reading key".
+  1. **Clear no cache, and replace no server, until everything is back.** The cache of a server can have the last copy. Such a server answers as if nothing were missing, also `CHECK TABLE` and `BACKUP`. Reading other data can push the object out of the cache, so do not wait.
+  2. **Look what is missing,** with a query that reads past the cache and leaves it as it is. Each run names one object. For a large table, run it for one partition after the other, with `WHERE _partition_id = '202701'`. `CHECK TABLE` is no help here, also not with this setting.
 
-```bash
-aws s3api list-object-versions --bucket my-bucket --prefix KEY --query 'DeleteMarkers[?IsLatest].VersionId'
-aws s3api delete-object --bucket my-bucket --key KEY --version-id ID_OF_THE_DELETE_MARKER
-mc ls --versions s3/my-bucket/KEY                                     # the same with MinIO, the marker is the line with DEL
-mc rm --version-id ID_OF_THE_DELETE_MARKER s3/my-bucket/KEY
-```
+     ```sql
+     SELECT * FROM db.events FORMAT Null SETTINGS enable_filesystem_cache = 0;
+     ```
 
-  Often more than one is missing. `CHECK TABLE` names one for each damaged part, but a server with the object in its cache finds nothing. So run `SYSTEM DROP FILESYSTEM CACHE` before, on the server on which you check.
+  3. **If the bucket keeps versions,** an administrator of the bucket removes the delete markers, and the next query works again. `DIRECTORY` is the name of the object without the part after the last `/`, so this shows everything that is missing beside it, too:
+
+     ```bash
+     aws s3api list-object-versions --bucket my-bucket --prefix DIRECTORY/ --query 'DeleteMarkers[?IsLatest].[Key,VersionId]' --output text
+     aws s3api delete-object --bucket my-bucket --key KEY --version-id VERSION_ID        # for each line
+     ```
+
+     Look at the list before: what the cleaner has deleted rightly can be there as well. To bring that back does no harm, but it costs storage.
+  4. **If there is no old version any more,** look for a server on which the query of step 2 works *without* the setting. It still has the rows in its cache. Copy them there at once into a new table, with `INSERT INTO db.saved SELECT * FROM db.events`. If no server has them, restore the table from the backup.
+
+  Steps 2 and 4 were tried on 2027-01-01 with one server, step 3 with two servers, and its commands on MinIO.
 - **`DROP DETACHED` by mistake:** the objects stay for 8 minutes, and after that as long as the deletion is stopped, but no tool brings the parts back yet. Ask somebody who knows the engine.
 - **Switch the deletion on again** in the order 3, 2, 1, the lifecycle rule last and only when you need no old version any more, and look at `last_cleaning_error` after some minutes. **While it is off, every merge leaves an entry in the log of its table.** Inserts are delayed at 100,000 entries and refused at 200,000. With one merge per second in a table, the first limit is reached after a bit more than one day. So watch `SharedMergeTreeMaxLogEntries` as long as the deletion is off.
 
