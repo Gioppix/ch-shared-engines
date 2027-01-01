@@ -3,6 +3,7 @@
 #include <Processors/Sinks/SinkToStorage.h>
 #include <Interpreters/InsertDeduplication.h>
 #include <Storages/MergeTree/InsertBlockInfo.h>
+#include <Storages/MutationCommands.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartAttempt.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSession.h>
 #include <Storages/StorageInMemoryMetadata.h>
