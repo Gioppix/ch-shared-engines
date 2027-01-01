@@ -171,7 +171,7 @@ private:
         if (!generation)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The table has no state in the object storage, or has turned its recovery off");
 
-        const auto [state, records] = readRecoveryState(objects, row.table, *generation, check_cancelled);
+        const auto [state, records] = readRecoveryState(objects, row.table, *generation, ReadChain::Listed, check_cancelled);
         row.generation = *generation;
         row.position = state.position;
         row.parts = state.parts.size();

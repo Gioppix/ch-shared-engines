@@ -122,6 +122,8 @@ private:
     std::optional<Problem> compare(
         zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, std::optional<Compared> & compared) const;
     void run();
+    /// What can take long, apart from `run`: meanwhile the log has to be written, and somebody has to look for the end of the generation.
+    void runForBase();
     UInt64 getPeriodMs() const;
 
     /// With `write_mutex`. Writes the next entries of the log up to `last_entry`, or as many as fit into one delta, and moves the position.
@@ -138,8 +140,11 @@ private:
     /// The last entry of a replica that has joined, if the object storage lacks it. Its statement did not wait for that until the end. If more
     /// than one delta is missing, the newest entry, because nobody looks whether it has one.
     std::optional<Int64> findMissingJoin(const Joined & current) const;
-    /// Whether recovery would have to read many deltas.
+    /// Whether this replica has to write a new state, as far as it knows.
     bool isBaseDue() const;
+    /// Whether recovery would have to read many deltas. Whoever has written the newest state writes the next one, and the others only if twice as
+    /// much is due. That only saves work: if two write at once, it does no harm.
+    bool isEnoughForBase(Int64 beginning, Int64 end, size_t deltas) const;
     /// Replaces all deltas by a new state, and deletes what is older than the state before.
     void writeBase(const Joined & current);
     /// Remembers it, and since when, until `lookAtDamagedObject` finds that it was repaired or replaced.
@@ -171,7 +176,7 @@ private:
     /// An object of the chain that is damaged, with `checked_mutex`, and when it was found. Until it is repaired, no new state can be written.
     String damaged_object;
     std::atomic<Int64> damaged_since_ms = 0;
-    /// Only for `run`.
+    /// Only for `runForBase`.
     std::optional<Stopwatch> since_look_at_damaged_object;
     mutable std::mutex lost_entry_mutex;
     /// The position from which nothing could be written any more. With another one, the message does not count.
@@ -192,13 +197,17 @@ private:
     Stopwatch since_seen;
     /// `run` has to call `findMissingJoin`: the session is new, or a statement has given up.
     std::atomic<bool> may_lack_join = false;
-    /// The time since the last attempt to write a base has failed. It is not repeated at once, because it reads all deltas.
+    /// `runForBase` has to write a new state if one is due.
+    std::atomic<bool> wants_base = false;
+    /// Only for `runForBase`: the time since the last attempt to write a base has failed. It is not repeated at once, because it reads all deltas.
     std::optional<Stopwatch> since_base_failed;
 
     /// The position of the newest state in the object storage, and how many deltas follow it. Another replica can have written a newer
     /// one since. Whoever wants to write a base finds that out.
     std::atomic<Int64> base_position = 0;
     std::atomic<size_t> deltas_after_base = 0;
+    /// The position of the last state that this replica has written. After a failure or a restart it is as all others.
+    std::atomic<Int64> last_own_base = -1;
     /// Of the table that this process has written to the index by path.
     String indexed_incarnation;
     /// Where the last delta ends that this replica has written.
@@ -206,6 +215,7 @@ private:
 
     std::atomic<bool> stopped = false;
     BackgroundSchedulePoolTaskHolder task;
+    BackgroundSchedulePoolTaskHolder base_task;
 };
 
 }
