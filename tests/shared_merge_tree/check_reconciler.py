@@ -2715,6 +2715,35 @@ class AuditTest(unittest.TestCase):
         }
         return first
 
+    def test_proof_of_a_killed_create(self):
+        inc = "9" * 32
+        name = f"scratch-{'8' * 32}"
+        proof = f"recovery/{inc}/{name}"
+        with patch.dict(self.objects, {proof: b"first"}):
+            status, text = self.audit()
+            self.assertEqual(status, 0, text)
+            self.assertIn(f"unfinished CREATE {inc} before its first object {proof}\n", self.output.getvalue())
+
+            # Only what such a `CREATE` can leave. Everything else with the same incarnation is a fault, and the proof, too.
+            for key in (
+                f"recovery/{inc}/scratch-{'7' * 32}",
+                f"recovery/{inc}/first-0000000001-{0:020d}-{'7' * 32}",
+                f"recovery/{inc}/end",
+                f"recovery/{inc}/unknown",
+                f"recovery_index/{zlib.crc32(b'/t'):08x}/{inc}",
+                f"00/{inc}/{EPOCH}/i0/0",
+            ):
+                with self.subTest(key=key), patch.dict(self.objects, {key: b"x"}):
+                    status, text = self.audit()
+                    self.assertEqual(status, 1, text)
+                    self.assertIn(f"orphan {proof}", text)
+                    self.assertIn(f"orphan {key}", text)
+        for key, content in ((proof, b"longer"), (f"recovery/{inc}/scratch-x", b"first")):
+            with self.subTest(key=key, content=content), patch.dict(self.objects, {key: content}):
+                status, text = self.audit()
+                self.assertEqual(status, 1, text)
+                self.assertIn(f"orphan {key}", text)
+
     def test_recovery_objects(self):
         first = self.turn_recovery_on()
         directory = f"recovery/{INC}/"
