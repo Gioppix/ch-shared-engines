@@ -135,7 +135,7 @@ Block convert(const BlockWithPartition & rows, const MutationCommands & alters, 
         String placeholder = "_rows";
         while (new_columns.has(placeholder))
             placeholder += "_";
-        const DataTypePtr type = std::make_shared<DataTypeUInt8>();
+        const DataTypePtr type = make_intrusive<DataTypeUInt8>();
         const ColumnPtr zeros = type->createColumn()->cloneResized(num_rows);
         result.insert(ColumnWithTypeAndName(zeros, type, placeholder));
     }
