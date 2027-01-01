@@ -890,7 +890,8 @@ StorageSharedMergeTree::ChangedStructure StorageSharedMergeTree::getChangedStruc
 {
     updater->waitForHead(joined, check_cancelled);
     /// In this order, because the updater shows a mutation before the structure of its `ALTER`.
-    ChangedStructure result{getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true), {}};
+    const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
+    ChangedStructure result{.metadata = current, .alters = {}};
     auto alters = updater->getMutations()->getCommandsOfAlters(written_with.getMetadataVersion(), result.metadata->getMetadataVersion());
     if (!alters)
         throw Exception(ErrorCodes::METADATA_MISMATCH,
