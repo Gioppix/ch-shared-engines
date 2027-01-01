@@ -1099,7 +1099,12 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteStep(const Joined 
     UnorderedSetWithMemoryTracking<std::string_view> confirmed;
     for (const auto & object : removed)
         confirmed.insert(object.remote_path);
-    fiu_do_on(FailPoints::smt_cleaner_first_object_is_refused, { confirmed.erase(step.front().remote_path); });
+    fiu_do_on(FailPoints::smt_cleaner_first_object_is_refused,
+    {
+        /// Not in the request for the last objects, otherwise an object of another record is refused there.
+        if (step.front().remote_path.ends_with("/0"))
+            confirmed.erase(step.front().remote_path);
+    });
     /// Then the answer does not say which object is left.
     if (!error.empty() && confirmed.size() == step.size())
         confirmed.clear();
