@@ -287,7 +287,8 @@ bool SharedMergeTreeSink::upload(NewPart & new_part)
         block.block = std::make_shared<Block>(*new_part.block.block);
     else
         block = applyAlters(
-            new_part.block, alters, target_metadata, (*storage.getSettings())[MergeTreeSetting::share_nested_offsets], storage.getContext(), context);
+            new_part.block, metadata_snapshot->getMetadataVersion(), alters, target_metadata,
+            (*storage.getSettings())[MergeTreeSetting::share_nested_offsets], storage.getContext(), context);
     new_part.metadata = target_metadata;
 
     /// The epoch is the one from the beginning of the upload. If it is closed before the commit, the commit is refused.

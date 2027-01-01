@@ -5,6 +5,7 @@
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/ExpressionActionsSettings.h>
+#include <Interpreters/MaterializedColumnDependencies.h>
 #include <Interpreters/addMissingDefaults.h>
 #include <Interpreters/inplaceBlockConversions.h>
 #include <Storages/MergeTree/MergeTreeDataWriter.h>
@@ -51,13 +52,14 @@ using ChangedColumns = VectorWithMemoryTracking<ChangedColumn>;
 }
 
 /// As `ColumnsDescription::remove`: either the column with this name, or else the whole `Nested` structure.
-void drop(ChangedColumns & columns, const String & name, bool share_nested_offsets, const ColumnsDescription & new_columns)
+void drop(ChangedColumns & columns, const MutationCommand & command, bool share_nested_offsets, const ColumnsDescription & new_columns)
 {
+    const auto & name = command.column_name;
     if (std::erase_if(columns, [&](const auto & changed) { return changed.column.name == name; }) || !share_nested_offsets)
         return;
 
     for (const auto & changed : columns)
-        if (changed.column.name.starts_with(name + ".") && new_columns.has(changed.column.name))
+        if (!command.clear && changed.column.name.starts_with(name + ".") && new_columns.has(changed.column.name))
             /// Either it was dropped and added again, or a column with the name of the structure alone was added and dropped.
             throwNotPossible(fmt::format("nobody knows whether {} was dropped together with {}", changed.column.name, name));
     std::erase_if(columns, [&](const auto & changed) { return changed.column.name.starts_with(name + "."); });
@@ -70,7 +72,7 @@ void apply(ChangedColumns & columns, const MutationCommand & command, bool share
     switch (command.type)
     {
         case MutationCommand::DROP_COLUMN:
-            drop(columns, command.column_name, share_nested_offsets, new_columns);
+            drop(columns, command, share_nested_offsets, new_columns);
             return;
         case MutationCommand::RENAME_COLUMN:
             if (it != columns.end())
@@ -91,18 +93,37 @@ void apply(ChangedColumns & columns, const MutationCommand & command, bool share
     }
 }
 
-Block convert(const BlockWithPartition & rows, const MutationCommands & alters, const StorageInMemoryMetadata & metadata, bool share_nested_offsets,
-    const ContextPtr & storage_context, const ContextPtr & query_context)
+Block convert(const BlockWithPartition & rows, Int32 version, const MutationCommands & alters, const StorageInMemoryMetadata & metadata,
+    bool share_nested_offsets, const ContextPtr & storage_context, const ContextPtr & query_context)
 {
     const auto & new_columns = metadata.getColumns();
     ChangedColumns columns;
     for (const auto & column : *rows.block)
         columns.push_back({column, {}});
 
+    NameSet cleared;
     for (const auto & command : alters)
+    {
         /// `CLEAR ... IN PARTITION` can be in one `ALTER` with other commands.
-        if (!command.has_partition || (command.partition_ids && command.partition_ids->contains(rows.partition_id)))
-            apply(columns, command, share_nested_offsets, new_columns);
+        if (command.has_partition && !(command.partition_ids && command.partition_ids->contains(rows.partition_id)))
+            continue;
+        apply(columns, command, share_nested_offsets, new_columns);
+        if (command.type == MutationCommand::DROP_COLUMN && command.clear)
+            cleared.insert(command.column_name);
+    }
+
+    if (!cleared.empty())
+    {
+        /// The mutation has calculated the `MATERIALIZED` columns that read a cleared one again, with the structure of its `ALTER`. Nobody knows
+        /// that structure any more if there was another `ALTER` before or after it.
+        if (metadata.getMetadataVersion() != version + 1)
+            throwNotPossible("a `CLEAR COLUMN` was not the only `ALTER`");
+        const MaterializedColumnDependencies dependencies(new_columns, storage_context);
+        std::erase_if(columns, [&](const auto & changed)
+        {
+            return !dependencies.findColumnsToRecalculate(changed.column.name, cleared).empty();
+        });
+    }
 
     Block result;
     size_t max_types = 0;
@@ -151,13 +172,13 @@ Block convert(const BlockWithPartition & rows, const MutationCommands & alters, 
 }
 
 BlockWithPartition applyAlters(
-    const BlockWithPartition & rows, const MutationCommands & alters, const StorageMetadataPtr & metadata, bool share_nested_offsets,
+    const BlockWithPartition & rows, Int32 version, const MutationCommands & alters, const StorageMetadataPtr & metadata, bool share_nested_offsets,
     const ContextPtr & storage_context, const ContextPtr & query_context)
 {
     try
     {
         auto parts = MergeTreeDataWriter::splitBlockIntoParts(
-            convert(rows, alters, *metadata, share_nested_offsets, storage_context, query_context), /*max_parts=*/ 0, metadata, query_context);
+            convert(rows, version, alters, *metadata, share_nested_offsets, storage_context, query_context), /*max_parts=*/ 0, metadata, query_context);
         /// No `ALTER` can do this, see `checkAlterOfDerivedData`. The deduplication tokens and the other parts of the insert depend on it.
         if (parts.size() != 1 || parts.front().partition_id != rows.partition_id)
             throwNotPossible(fmt::format("they would leave the partition {}", rows.partition_id));

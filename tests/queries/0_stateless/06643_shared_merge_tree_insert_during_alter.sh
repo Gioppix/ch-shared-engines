@@ -20,7 +20,7 @@ pause=smt_insert_pause_before_commit
 function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 --select_sequential_consistency 1 \
-        --alter_sync 2 --mutations_sync 2 --materialize_ttl_after_modify 1 "${@:2}" -q "$1" 2>&1
+        --alter_sync 2 --mutations_sync 2 --materialize_ttl_after_modify 1 --asterisk_include_materialized_columns 1 "${@:2}" -q "$1" 2>&1
 }
 
 trap 'sql "SYSTEM DISABLE FAILPOINT $pause"; rm -f "$out"' EXIT
@@ -92,6 +92,7 @@ run type "k UInt64, a String, n Nullable(UInt64), e Enum('x' = 1)" "('WHO', 1, '
     "MODIFY COLUMN a UInt64, MODIFY COLUMN n UInt64 DEFAULT 100" "MODIFY COLUMN a UInt8, RENAME COLUMN n TO m" "MODIFY COLUMN e Enum('x' = 1, 'y' = 2)"
 run nested "k UInt64, n Nested(x UInt64, y String), t Tuple(x UInt8, y UInt8), INDEX i t.x TYPE minmax" "('WHO', 1, [1], ['a'], (3, 4)), ('WHO', 2, [], [], (5, 6))" \
     "RENAME COLUMN n.y TO n.z, DROP COLUMN n.x, DROP INDEX i" "RENAME COLUMN t TO u" "ADD COLUMN \`t.x\` UInt8 DEFAULT 9"
+run clear "k UInt64, a UInt64, m UInt64 MATERIALIZED a * 2, n String MATERIALIZED concat('m', toString(m))" "('WHO', 1, 10), ('WHO', 2, 20)" "CLEAR COLUMN a"
 run key "k UInt64, a UInt64" "('WHO', 1, 10), ('WHO', 2, 20)" "ADD COLUMN l UInt64, MODIFY ORDER BY (who, k, l)" "DROP COLUMN a"
 
 echo "-- all columns are new"

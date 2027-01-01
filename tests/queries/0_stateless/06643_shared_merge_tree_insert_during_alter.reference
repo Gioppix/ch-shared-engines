@@ -29,6 +29,11 @@ before	[(1,['a'],(3,4),9),(2,[],(5,6),9)]
 during	[(1,['a'],(3,4),9),(2,[],(5,6),9)]
 before	[(1,['a'],(3,4),9),(2,[],(5,6),9)]
 during	[(1,['a'],(3,4),9),(2,[],(5,6),9)]
+-- CLEAR COLUMN a
+before	[(1,0,0,'m0'),(2,0,0,'m0')]
+during	[(1,0,0,'m0'),(2,0,0,'m0')]
+before	[(1,0,0,'m0'),(2,0,0,'m0')]
+during	[(1,0,0,'m0'),(2,0,0,'m0')]
 -- ADD COLUMN l UInt64, MODIFY ORDER BY (who, k, l) DROP COLUMN a
 before	[(1,0),(2,0)]
 during	[(1,0),(2,0)]
