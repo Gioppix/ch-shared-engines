@@ -712,6 +712,7 @@ void SharedMergeTreeRecovery::writeBase(const Joined & current)
 
     const Stopwatch watch;
     const auto beginning = chain->beginning;
+    const auto beginning_position = chain->state.position;
     const auto deltas_after_end = chain->deltas_after_end;
     const auto base = writeRecoveryBase(
         objects, std::move(*chain), read.recovery, (*storage.getSettings())[MergeTreeSetting::replicated_deduplication_window],
@@ -731,7 +732,7 @@ void SharedMergeTreeRecovery::writeBase(const Joined & current)
         LOG_DEBUG(log, "The older states and deltas stay. {}", problem->reason);
         return;
     }
-    removeReplacedRecoveryObjects(objects, generation, [&] { look(current); });
+    removeReplacedRecoveryObjects(objects, generation, beginning_position, [&] { look(current); });
 }
 
 void SharedMergeTreeRecovery::checkHasNextEntry(const Joined & current, Int64 last_entry) const

@@ -20,6 +20,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <thread>
@@ -1630,7 +1631,10 @@ protected:
         return readRecoveryState(makeObjects(), TableObject{root_a, "/table", "/root", root_b, 16, 1, {}}, 1, ReadChain::UntilEnd, [] {});
     }
 
-    void removeReplaced() const { removeReplacedRecoveryObjects(makeObjects(), 1, [] {}); }
+    void removeReplaced(Int64 own_beginning = std::numeric_limits<Int64>::max()) const
+    {
+        removeReplacedRecoveryObjects(makeObjects(), 1, own_beginning, [] {});
+    }
 
     Names list(const String & prefix) const
     {
@@ -1904,6 +1908,31 @@ TEST_F(SharedMergeTreeRecoveryBase, LateObjects)
     EXPECT_EQ(list(getSegmentName(next, 0)).size(), 1);
 }
 
+/// Keeper can start with an older copy while two other replicas are writing bases. Then the delta at its position has to stay, otherwise the servers write
+/// it again with other entries, and nobody notices that Keeper has lost the old ones.
+TEST_F(SharedMergeTreeRecoveryBase, BasesOfOthersAfterTheOwnOne)
+{
+    writeDelta(5, 7);
+    const auto own = writeState(false, 5, 'a');
+    writeState(false, 7, 'b');
+    writeDelta(7, 9);
+    writeState(false, 9, 'c');
+    const auto all = list("");
+
+    /// The own base has replaced the first state, so nobody has a position below that one.
+    removeReplaced(0);
+    EXPECT_EQ(list(""), all);
+    /// The next one has replaced the own one.
+    removeReplaced(5);
+    EXPECT_EQ(list("delta-"), (Names{getDeltaName(1, 5), getDeltaName(1, 7)}));
+    EXPECT_EQ(list("base-").front(), own);
+    EXPECT_TRUE(list("first-").empty());
+    expectEverything(9);
+    removeReplaced(7);
+    EXPECT_EQ(list("delta-"), Names{getDeltaName(1, 7)});
+    expectEverything(9);
+}
+
 TEST_F(SharedMergeTreeRecoveryBase, MissingSegment)
 {
     auto base = writeBase(5);
@@ -2039,7 +2068,7 @@ TEST_F(SharedMergeTreeRecoveryBase, NothingIsDeleted)
     ASSERT_TRUE(writeBase(7));
     const auto all = list("");
     EXPECT_THROW(
-        removeReplacedRecoveryObjects(makeObjects(), 1, [] { throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "closed"); }), Exception);
+        removeReplacedRecoveryObjects(makeObjects(), 1, 7, [] { throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "closed"); }), Exception);
     EXPECT_EQ(list(""), all);
 
     setObjectDeletionEnabled(false);

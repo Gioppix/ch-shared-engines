@@ -46,11 +46,12 @@ function objects()
 last_entry="(SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$path/log')"
 position="(SELECT toUInt64(extract(value, 'position: ([0-9]+)')) FROM system.zookeeper WHERE path = '$path' AND name = 'recovery')"
 
-# Each of these statements returns when the object storage has the log up to it. $1: the replica, $2: how many
+# Each of these statements adds one entry to the log, and returns when the object storage has it. $1: the replica, $2: how many
+columns=0
 function alter()
 {
     for ((i = 0; i < $2; ++i)); do
-        sql "ALTER TABLE t_$1 MODIFY COMMENT '$1 $RANDOM $i'"
+        sql "ALTER TABLE t_$1 ADD COLUMN c$((++columns)) UInt8"
     done
 }
 
@@ -88,7 +89,7 @@ sql "SYSTEM DISABLE FAILPOINT smt_recovery_write_base_always"
 before=$(sql "SELECT $position")
 alter 1 3
 # No statement waits for the entry of an insert.
-sql "INSERT INTO t_1 SELECT number FROM numbers(10)"
+sql "INSERT INTO t_1 (k) SELECT number FROM numbers(10)"
 wait_for "SELECT $position = $last_entry"
 sql "SELECT $position > $before"
 sql "SYSTEM NOTIFY FAILPOINT smt_recovery_pause_before_base"

@@ -128,8 +128,9 @@ std::optional<FirstState> readFirstState(
 /// Deletes all states, segments and deltas below the newest state but one. Only the newest one counts, also if an older one arrives later. The one
 /// before it is a second copy, in case that the newest one is damaged. Nothing at the same position is deleted: of two bases there, the one with the
 /// smaller id counts, and it can be the later one. `look` is called before the deletion, and throws if somebody has begun to recover the table.
-/// Whoever begins later finds the new base.
+/// Whoever begins later finds the new base. Nothing above `own_beginning` is deleted either, the position of the state that the caller has replaced: if Keeper
+/// starts with an older copy, and newer bases of others arrive after that, the delta at the position of this copy has to stay. It shows what was lost.
 void removeReplacedRecoveryObjects(
-    const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, const std::function<void()> & look);
+    const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 own_beginning, const std::function<void()> & look);
 
 }

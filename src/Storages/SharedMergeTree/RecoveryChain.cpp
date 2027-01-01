@@ -674,7 +674,7 @@ bool isNeededAndDamaged(const SharedMergeTreeRecoveryObjects & objects, UInt64 g
 }
 
 void removeReplacedRecoveryObjects(
-    const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, const std::function<void()> & look)
+    const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 own_beginning, const std::function<void()> & look)
 {
     const auto first = tryReadFirst(objects, generation);
     if (!first)
@@ -699,7 +699,7 @@ void removeReplacedRecoveryObjects(
 
     /// After the kind, all of these names go on with the generation and the position, both with a fixed length.
     constexpr std::string_view delta_kind = "delta-";
-    const auto limit = getDeltaName(generation, *kept).substr(delta_kind.size());
+    const auto limit = getDeltaName(generation, std::min(*kept, own_beginning)).substr(delta_kind.size());
     const auto prefix = limit.substr(0, limit.rfind('-') + 1);
     Names replaced;
     for (const auto & name : names)
