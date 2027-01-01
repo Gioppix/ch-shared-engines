@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/applyAlters.h>
 
+#include <DataTypes/DataTypesNumber.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/ExpressionActions.h>
 #include <Interpreters/ExpressionActionsSettings.h>
@@ -126,6 +127,16 @@ Block convert(const BlockWithPartition & rows, const MutationCommands & alters, 
     performRequiredConversions(result, all_columns, storage_context, new_columns);
 
     size_t num_rows = rows.block->rows();
+    if (result.empty())
+    {
+        /// Each column of the insert was dropped. Defaults cannot be calculated for a block without columns, and somebody has to know the number of
+        /// rows. It is not among the columns of the table, so it is not in the result.
+        String placeholder = "_rows";
+        while (new_columns.has(placeholder))
+            placeholder += "_";
+        const auto type = std::make_shared<DataTypeUInt8>();
+        result.insert({type->createColumnConstWithDefaultValue(num_rows)->convertToFullColumnIfConst(), type, placeholder});
+    }
     const ExpressionActions add_defaults(
         addMissingDefaults(result, all_columns, new_columns, query_context, /*null_as_default=*/ false, share_nested_offsets),
         ExpressionActionsSettings(query_context));
