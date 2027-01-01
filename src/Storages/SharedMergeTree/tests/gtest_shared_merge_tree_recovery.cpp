@@ -64,6 +64,8 @@ public:
     std::atomic<size_t> writes = 0;
     bool fail_reads = false;
     bool fail_removes = false;
+    /// The answer to a deletion says that it is left, like the one of S3: an exception after all others are gone.
+    String refused_object;
     /// The connection ends before the last line of each object, and nobody notices.
     bool cut_last_line = false;
     /// Called before each listing, with its number.
@@ -106,7 +108,11 @@ public:
     {
         if (fail_removes)
             throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot delete");
-        LocalObjectStorage::removeObjectsIfExist(objects, successful_objects);
+        auto accepted = objects;
+        const bool is_refused = std::erase_if(accepted, [&](const auto & object) { return object.remote_path == refused_object; });
+        LocalObjectStorage::removeObjectsIfExist(accepted, successful_objects);
+        if (is_refused)
+            throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot delete {}", refused_object);
     }
 
     SmallObjectDataWithMetadata readSmallObjectAndGetObjectMetadata( /// NOLINT
@@ -127,6 +133,27 @@ public:
             on_metadata(path);
         return result;
     }
+};
+
+/// Like a cache: it forgets its copies, confirms everything, and the objects are still there.
+class CachingStorage final : public LocalObjectStorage
+{
+public:
+    CachingStorage(ObjectStoragePtr underlying_, const String & path)
+        : LocalObjectStorage(LocalObjectStorageSettings("test", path, /*read_only_=*/ false)), underlying(std::move(underlying_))
+    {
+    }
+
+    void removeObjectsIfExist(const StoredObjects & objects, StoredObjects * successful_objects) override /// NOLINT
+    {
+        if (successful_objects)
+            *successful_objects = objects;
+    }
+
+    ObjectStoragePtr getUnderlying() override { return underlying; }
+
+private:
+    const ObjectStoragePtr underlying;
 };
 
 class SharedMergeTreeRecoveryObjectsTest : public ::testing::Test
@@ -373,6 +400,29 @@ TEST_F(SharedMergeTreeRecoveryIndex, RefusesIncompleteOrInconsistentHistory)
     ASSERT_TRUE(read().current.contains(successor));
     objects(successor).writeOnce("end", IncarnationEnd{"successor", root_a, initial, {}});
     EXPECT_THROW(read(), Exception);
+}
+
+TEST_F(SharedMergeTreeRecoveryObjectsTest, RefusalKeepsWhatIsConfirmed)
+{
+    StoredObjects objects;
+    for (const String & name : {"a", "b", "c"})
+        objects.emplace_back(directory->path() + "/" + name);
+    const auto & refused = storage->refused_object = objects[1].remote_path;
+    const auto cache = std::make_shared<CachingStorage>(storage, directory->path());
+    for (const ObjectStoragePtr & top : {ObjectStoragePtr(storage), ObjectStoragePtr(cache)})
+    {
+        for (const auto & object : objects)
+            std::ofstream(object.remote_path) << 'x';
+        StoredObjects removed;
+        EXPECT_THROW(removeObjects(top, objects, removed), Exception);
+        ASSERT_EQ(removed.size(), 2);
+        for (const auto & object : removed)
+        {
+            EXPECT_NE(object.remote_path, refused);
+            EXPECT_FALSE(std::filesystem::exists(object.remote_path));
+        }
+        EXPECT_TRUE(std::filesystem::exists(refused));
+    }
 }
 
 TEST_F(SharedMergeTreeRecoveryObjectsTest, TheFirstOneDecides)

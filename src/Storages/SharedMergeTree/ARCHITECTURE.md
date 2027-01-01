@@ -1094,10 +1094,10 @@ A `retired` node is checked again later. There can be 100,000 of them for months
 
 **How much a batch takes.** At most 1,000 uids, 1,000 objects, and 1,000 operations of a multi (one for each record, each uid and each of its `deps`). So it needs at most two requests to delete, and both multis stay small. A record is never split, so one that is larger goes alone. Two more limits:
 
-- After step 1, a record that would bring `T/cleaning` above 1,000 uids leaves the batch. The first one stays if the list has not more than 1,000.
+- After step 1, a record that would bring `T/cleaning` above 1,000 uids leaves the batch. The first one stays if the list has not more than 1,000. One that has a uid in the list already always stays: it can get another uid without references after it was begun, and `findGarbage` offers only such records while the list is too long, so nothing would ever leave the list.
 - A batch has not more objects than `shared_merge_tree_max_deleted_objects_per_hour` still allows, except if it is one record.
 
-Records whose uids are in `T/cleaning` already come first. A batch needs four or five requests to Keeper, about as many as each entry needed before. Its requests to the object storage go one after the other. Several at once would be another source of partial failures, and S3 answers with 503 if too much comes at once.
+Records whose uids are in `T/cleaning` already come first. A batch needs four or five requests to Keeper, about as many as each entry needed before. Its requests to the object storage go one after the other. Several at once would be another source of partial failures, and S3 answers with 503 if too much comes at once. On GCS, and on a service without `DeleteObjects`, each object needs a request of its own. There a batch is up to 1,000 requests, and the lease, the brake and a stop of the table are looked at only before the first one, as for one large record.
 
 **If the object storage refuses something:** with an answer for each object, only the records of the refused ones stay. If nothing of a batch can be finished, for example because a request fails as a whole, the same records are tried again at once, one at a time. So one key that spoils its request each time cannot hold back the others.
 
