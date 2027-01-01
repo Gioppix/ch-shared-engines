@@ -3640,7 +3640,9 @@ class AuditTest(unittest.TestCase):
             "/t/recovery": f"generation: 1\nstate: on\nposition: 4\nid: {EPOCH}-f4\n",
         }
         parts = [("part", text.removeprefix("format version: 1\n")) for text in (self.nodes["/t/parts/p_2_2_1"], part)]
-        feature = "feature: recovery draft\n"
+        # The older state and the deltas have to lead to the base, too, with the same features.
+        self.put_delta(UID.replace("-i0", "-i1"), {4: encode(self.nodes["/t/log/log-0000000004"])})
+        feature = "feature: recovery\n"
         with patch.dict(self.objects):
             self.put_base(4, f"{EPOCH}-f4", parts, change=lambda text: text.replace(feature, feature + "feature: lightweight updates\n"))
             self.assertEqual(self.audit(), (0, ""))

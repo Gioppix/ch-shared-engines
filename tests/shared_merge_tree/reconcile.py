@@ -694,7 +694,7 @@ class Audit:
     def read_recovery(self, inc, table, features, closed, registered, entries):
         path = f"{table}/recovery"
         fields = self.k.fields(path, {"generation": 1, "state": 1, "position": 1}, {"id": 1})
-        if "recovery draft" not in features:
+        if "recovery" not in features:
             require(
                 fields == {"generation": "0", "state": "off", "position": "0"},
                 f"unsupported recovery mode {table}",

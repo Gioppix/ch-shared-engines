@@ -1,9 +1,9 @@
 [(0,10),(1,11),(2,12),(3,26),(4,4)]
-['recovery draft','lightweight updates']
+['recovery','lightweight updates']
 1
 -- recovered
 [(0,10),(1,11),(2,12),(3,26),(4,4)]
-['recovery draft','lightweight updates']
+['recovery','lightweight updates']
 1
 [(0,10),(1,11),(2,12),(3,27),(4,5)]
 -- merged
