@@ -7,9 +7,10 @@
 #include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Common/Exception.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/quoteString.h>
 
-#include <optional>
+#include <fmt/ranges.h>
 
 namespace DB
 {
@@ -37,13 +38,14 @@ NameSet getArraysBesideColumns(const ColumnsDescription & columns)
     return result;
 }
 
-/// A stored column `name.*`.
-std::optional<String> findStoredMember(const ColumnsDescription & columns, const String & name)
+/// The stored columns `name.*`, with quotes for a message.
+VectorWithMemoryTracking<String> getStoredMembers(const ColumnsDescription & columns, const String & name)
 {
+    VectorWithMemoryTracking<String> result;
     for (const auto & column : columns)
         if (column.name.starts_with(name + ".") && columns.hasPhysical(column.name))
-            return column.name;
-    return {};
+            result.push_back(backQuote(column.name));
+    return result;
 }
 
 }
@@ -83,6 +85,26 @@ void checkColumnsBesideNested(
                 "this name (setting `share_nested_offsets`). Use another name for one of them", backQuote(name), backQuote(structure));
     }
 
+    /// `DROP COLUMN a` and `CLEAR COLUMN a` without a column `a` are commands on the whole structure.
+    for (const auto & command : commands)
+    {
+        if (command.type != AlterCommand::DROP_COLUMN || command.ignore || old_columns.has(command.column_name))
+            continue;
+        const auto members = getStoredMembers(old_columns, command.column_name);
+
+        /// A mutation that copies the files of a wide part does not find a column with this name and changes nothing.
+        if (command.clear && !members.empty())
+            throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
+                "The Nested structure {} cannot be cleared as a whole. Clear its columns one by one: {}",
+                backQuote(command.column_name), fmt::join(members, ", "));
+
+        /// The table loses only the columns that stand next to each other, but the parts lose all of them.
+        if (!command.clear && !members.empty() && !getStoredMembers(new_columns, command.column_name).empty())
+            throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
+                "The Nested structure {} cannot be dropped as a whole, because there are other columns between its columns, or the same ALTER adds "
+                "a column to it. Drop its columns one by one: {}", backQuote(command.column_name), fmt::join(members, ", "));
+    }
+
     /// A mutation takes `DROP COLUMN` and `RENAME COLUMN` of these for commands on the whole structure, at least in a part that does not store the
     /// column itself. That can be any part: the column can be younger than the part, or its values have expired.
     NameSet touched;
@@ -94,11 +116,11 @@ void checkColumnsBesideNested(
         touched.insert(name);
 
     for (const auto & name : touched)
-        if (const auto member = findStoredMember(new_columns, name); member && findStoredMember(old_columns, name))
+        if (const auto members = getStoredMembers(new_columns, name); !members.empty() && !getStoredMembers(old_columns, name).empty())
             throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
                 "The column {} cannot be dropped, cleared, renamed or become an ALIAS, because the values of the column {} could be lost: it "
                 "belongs to the Nested structure {} (setting `share_nested_offsets`). Copy them into a column with another name, and drop {} first",
-                backQuote(name), backQuote(*member), backQuote(name), backQuote(*member));
+                backQuote(name), members.front(), backQuote(name), members.front());
 }
 
 }
