@@ -1,0 +1,58 @@
+-- DROP COLUMN a
+before	[(1,'x'),(2,'y')]
+during	[(1,'x'),(2,'y')]
+before	[(1,'x'),(2,'y')]
+during	[(1,'x'),(2,'y')]
+-- asynchronous, and no client waits for the error
+-- DROP COLUMN a
+before	[(1,'x'),(2,'y')]
+during	[(1,'x'),(2,'y')]
+before	[(1,'x'),(2,'y')]
+during	[(1,'x'),(2,'y')]
+-- DROP COLUMN a ADD COLUMN a String DEFAULT concat(b, '!') AFTER k
+before	[(1,'x!','x'),(2,'y!','y')]
+during	[(1,'x!','x'),(2,'y!','y')]
+before	[(1,'x!','x'),(2,'y!','y')]
+during	[(1,'x!','x'),(2,'y!','y')]
+-- RENAME COLUMN a TO x ADD COLUMN a UInt8 DEFAULT 7 RENAME COLUMN b TO c ADD COLUMN b UInt64 DEFAULT x + 1
+before	[(1,10,'x',7,11),(2,20,'y',7,21)]
+during	[(1,10,'x',7,11),(2,20,'y',7,21)]
+before	[(1,10,'x',7,11),(2,20,'y',7,21)]
+during	[(1,10,'x',7,11),(2,20,'y',7,21)]
+-- MODIFY COLUMN a UInt64, MODIFY COLUMN n UInt64 DEFAULT 100 MODIFY COLUMN a UInt8, RENAME COLUMN n TO m MODIFY COLUMN e Enum('x' = 1, 'y' = 2)
+before	[(1,10,100,'x'),(2,20,2,'x')]
+during	[(1,10,100,'x'),(2,20,2,'x')]
+before	[(1,10,100,'x'),(2,20,2,'x')]
+during	[(1,10,100,'x'),(2,20,2,'x')]
+-- RENAME COLUMN n.y TO n.z, DROP COLUMN n.x, DROP INDEX i RENAME COLUMN t TO u ADD COLUMN `t.x` UInt8 DEFAULT 9
+before	[(1,['a'],(3,4),9),(2,[],(5,6),9)]
+during	[(1,['a'],(3,4),9),(2,[],(5,6),9)]
+before	[(1,['a'],(3,4),9),(2,[],(5,6),9)]
+during	[(1,['a'],(3,4),9),(2,[],(5,6),9)]
+-- ADD COLUMN l UInt64, MODIFY ORDER BY (who, k, l) DROP COLUMN a
+before	[(1,0),(2,0)]
+during	[(1,0),(2,0)]
+before	[(1,0),(2,0)]
+during	[(1,0),(2,0)]
+-- all columns are new
+5
+5
+-- the old TTL deletes nothing any more, and the new one does
+during	1
+during	2
+-- an insert of several blocks, the first one is committed before
+during	0	0
+during	1	10
+during	2	20
+during	3	30
+-- one flush of three inserts: one is in the table already, and one is added by another client after the ALTER
+during	1	10
+during	2	20
+during	3	30
+-- a client repeats its insert, and a view gets the rows once
+during	1	10
+during	1	11
+-- it ends with an error if a value does not fit, or if nobody knows what the ALTER has done. Nothing is inserted
+(CANNOT_PARSE_TEXT)
+(METADATA_MISMATCH)
+during	1	0

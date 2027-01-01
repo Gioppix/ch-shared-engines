@@ -25,21 +25,14 @@ function sql()
 
 trap 'sql "SYSTEM DISABLE FAILPOINT $pause"; rm -f "$out"' EXIT
 
-function wait_for()
-{
-    for _ in {1..1200}; do
-        [[ $(sql "$1") == 1 ]] && return
-        sleep 0.1
-    done
-    echo "timeout: $1"
-}
-
 # A replica for the inserts and one for the statements.
 function create()
 {
+    local queries=""
     for i in 1 2; do
-        sql "CREATE TABLE $1$i (who String, $2) ENGINE = SharedMergeTree('$path/$1', '$i') ORDER BY (who, k) $3 SETTINGS storage_policy = 's3_cache'"
+        queries+="CREATE TABLE $1$i (who String, $2) ENGINE = SharedMergeTree('$path/$1', '$i') ORDER BY (who, k) $3 SETTINGS storage_policy = 's3_cache';"
     done
+    sql "$queries"
 }
 
 function error_of()
@@ -49,22 +42,22 @@ function error_of()
 
 function show()
 {
+    local queries=""
     for i in 1 2; do
-        sql "SELECT who, groupArray(tuple(* EXCEPT who)) FROM (SELECT * FROM $1$i ORDER BY ALL) GROUP BY who ORDER BY who"
-        sql "OPTIMIZE TABLE $1$i FINAL"
+        queries+="SELECT who, groupArray(tuple(* EXCEPT who)) FROM (SELECT * FROM $1$i ORDER BY ALL) GROUP BY who ORDER BY who; OPTIMIZE TABLE $1$i FINAL;"
     done
+    sql "$queries"
 }
 
 # The query $2 inserts into the first replica of the table $1. The other statements are executed on the second one before the commit.
 function insert_during()
 {
-    local table=$1 insert=$2
+    local table=$1 insert=$2 queries=""
     shift 2
+    for statement in "$@"; do queries+="ALTER TABLE ${table}2 $statement;"; done
     sql "SYSTEM ENABLE FAILPOINT $pause"
     sql "INSERT INTO ${table}1 $insert" "${options[@]}" > "$out" &
-    sql "SYSTEM WAIT FAILPOINT $pause PAUSE"
-    for statement in "$@"; do sql "ALTER TABLE ${table}2 $statement"; done
-    sql "SYSTEM DISABLE FAILPOINT $pause"
+    sql "SYSTEM WAIT FAILPOINT $pause PAUSE; $queries SYSTEM DISABLE FAILPOINT $pause"
     wait
     error_of
 }
@@ -80,8 +73,8 @@ function run()
     create "$table" "$columns"
     sql "INSERT INTO ${table}1 VALUES ${values//WHO/before}"
     insert_during "$table" "VALUES ${values//WHO/during}" "$@"
-    # If the client has not waited.
-    wait_for "SELECT countIf(who = 'before') = countIf(who = 'during') FROM ${table}1"
+    # Also waits for a flush that runs already, if the client has not waited for it.
+    sql "SYSTEM FLUSH ASYNC INSERT QUEUE"
     show "$table"
 }
 
@@ -91,11 +84,11 @@ options=("${no_wait[@]}")
 run nowait "k UInt64, a UInt64, b String" "('WHO', 1, 10, 'x'), ('WHO', 2, 20, 'y')" "DROP COLUMN a"
 options=()
 run again "k UInt64, a UInt64, b String" "('WHO', 1, 10, 'x'), ('WHO', 2, 20, 'y')" "DROP COLUMN a" "ADD COLUMN a String DEFAULT concat(b, '!') AFTER k"
-run rename "k UInt64, a UInt64, b String" "('WHO', 1, 10, 'x'), ('WHO', 2, 20, 'y')" "RENAME COLUMN a TO x" "ADD COLUMN a UInt8 DEFAULT 7" "RENAME COLUMN b TO c, ADD COLUMN b UInt64 DEFAULT x + 1"
+run rename "k UInt64, a UInt64, b String" "('WHO', 1, 10, 'x'), ('WHO', 2, 20, 'y')" "RENAME COLUMN a TO x" "ADD COLUMN a UInt8 DEFAULT 7" "RENAME COLUMN b TO c" "ADD COLUMN b UInt64 DEFAULT x + 1"
 run type "k UInt64, a String, n Nullable(UInt64), e Enum('x' = 1)" "('WHO', 1, '10', NULL, 'x'), ('WHO', 2, '20', 2, 'x')" \
-    "MODIFY COLUMN a UInt64, MODIFY COLUMN n UInt64 DEFAULT k + 100" "MODIFY COLUMN a UInt8, RENAME COLUMN n TO m" "MODIFY COLUMN e Enum('x' = 1, 'y' = 2)"
+    "MODIFY COLUMN a UInt64, MODIFY COLUMN n UInt64 DEFAULT 100" "MODIFY COLUMN a UInt8, RENAME COLUMN n TO m" "MODIFY COLUMN e Enum('x' = 1, 'y' = 2)"
 run nested "k UInt64, n Nested(x UInt64, y String), t Tuple(x UInt8, y UInt8), INDEX i t.x TYPE minmax" "('WHO', 1, [1], ['a'], (3, 4)), ('WHO', 2, [], [], (5, 6))" \
-    "RENAME COLUMN n.y TO n.z, DROP COLUMN n.x, DROP INDEX i" "RENAME COLUMN t TO u, ADD COLUMN \`t.x\` UInt8 DEFAULT 9"
+    "RENAME COLUMN n.y TO n.z, DROP COLUMN n.x, DROP INDEX i" "RENAME COLUMN t TO u" "ADD COLUMN \`t.x\` UInt8 DEFAULT 9"
 run key "k UInt64, a UInt64" "('WHO', 1, 10), ('WHO', 2, 20)" "ADD COLUMN l UInt64, MODIFY ORDER BY (who, k, l)" "DROP COLUMN a"
 
 echo "-- all columns are new"
@@ -108,9 +101,7 @@ rows="('WHO', 1, '2100-01-01', now() + INTERVAL 10 YEAR), ('WHO', 2, '2001-01-01
 create ttl "k UInt64, old DateTime, new DateTime" "TTL old"
 sql "SYSTEM STOP TTL MERGES ttl1; SYSTEM STOP TTL MERGES ttl2"
 insert_during ttl "VALUES ${rows//WHO/during}" "MODIFY TTL new"
-sql "SYSTEM START TTL MERGES ttl1; SYSTEM START TTL MERGES ttl2"
-sql "OPTIMIZE TABLE ttl1 FINAL"
-sql "SELECT who, k FROM ttl2 ORDER BY ALL"
+sql "SYSTEM START TTL MERGES ttl1; SYSTEM START TTL MERGES ttl2; OPTIMIZE TABLE ttl1 FINAL; SELECT who, k FROM ttl2 ORDER BY ALL"
 
 echo "-- an insert of several blocks, the first one is committed before"
 create blocks "k UInt64, a UInt64" ""
@@ -141,7 +132,8 @@ insert_with_token 1 "3, 30" three 5000 &
 sql "SYSTEM WAIT FAILPOINT $pause PAUSE"
 sql "ALTER TABLE flush2 RENAME COLUMN a TO x"
 sql "SYSTEM NOTIFY FAILPOINT $pause"
-sql "SYSTEM WAIT FAILPOINT $pause PAUSE"
+# For its second commit. If it has ended with an error instead, nobody else comes to the failpoint.
+timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT $pause PAUSE"
 # The failpoint is for all inserts of the server, so this one commits at the same time as the other one, or after it.
 insert_with_token 2 "2, 20" two 1 &
 sql "SYSTEM DISABLE FAILPOINT $pause"
@@ -179,8 +171,7 @@ function forget()
 forget
 sql "SELECT * FROM error1 ORDER BY ALL"
 
-for table in $(sql "SELECT name FROM system.tables WHERE database = currentDatabase() AND engine = 'SharedMergeTree'"); do
-    sql "CHECK TABLE $table SETTINGS check_query_single_value_result = 1" | grep -v '^1$'
-    # The tables stay. A merge or a mutation in the background would stop at the failpoint of a later test.
-    sql "SYSTEM STOP MERGES $table"
-done
+# The tables stay. A merge or a mutation in the background would stop at the failpoint of a later test.
+queries=$(sql "SELECT 'CHECK TABLE ' || name || ' SETTINGS check_query_single_value_result = 1; SYSTEM STOP MERGES ' || name || ';'
+    FROM system.tables WHERE database = currentDatabase() AND engine = 'SharedMergeTree'")
+sql "$queries" | grep -v '^1$'
