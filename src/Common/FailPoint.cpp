@@ -137,6 +137,7 @@ namespace DB
     REGULAR(smt_recovery_write_base_always) \
     REGULAR(smt_recovery_base_limit_is_ten_entries) \
     PAUSEABLE_ONCE(smt_recovery_pause_before_base) \
+    PAUSEABLE(smt_recovery_pause_in_comparison) \
     PAUSEABLE(smt_insert_pause_before_commit) \
     PAUSEABLE_ONCE(smt_insert_pause_before_send) \
     PAUSEABLE(smt_insert_pause_before_resolve) \

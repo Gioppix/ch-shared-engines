@@ -43,6 +43,7 @@ namespace FailPoints
     extern const char smt_recovery_write_base_always[];
     extern const char smt_recovery_base_limit_is_ten_entries[];
     extern const char smt_recovery_pause_before_base[];
+    extern const char smt_recovery_pause_in_comparison[];
 }
 
 namespace MergeTreeSetting
@@ -204,19 +205,25 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::compare
             continue;
         }
 
-        const auto chain = readRecoveryChainEnd(objects, read.recovery.generation, read.recovery.position);
+        auto chain = readRecoveryChainEnd(objects, read.recovery.generation, read.recovery.position);
         /// If the table was not only dropped but also cleaned, nothing else is left.
         const bool has_end = chain ? chain->has_end : objects.tryRead<IncarnationEnd>(incarnation_end_name).has_value();
         if (!chain && !has_end)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The object storage does not have the beginning of the generation {}, "
                 "although the recovery of the table is on", read.recovery.generation);
 
+        FailPointInjection::pauseFailPoint(FailPoints::smt_recovery_pause_in_comparison);
         /// Only what Keeper shows after the end of the chain was seen proves that something is missing.
         keeper.sync(table.tablePath());
         const auto last_entry = !chain || chain->entries.empty() ? read.recovery.position : chain->entries.back().number;
         const auto found = table.readRecoveryLog(keeper, marker_czxid, max_bytes_in_delta, last_entry);
-        if (found.is_replaced || found.version != read.version)
+        if (found.is_replaced)
             continue;
+        /// Under load there is always a new position, so to read everything again after each one would never end.
+        if (found.version != read.version
+            && (has_end || found.version < read.version || !moveRecoveryChainEnd(*chain, read.recovery, found.recovery)))
+            continue;
+        const auto & recovery = found.recovery;
 
         /// In the Keeper in which it was dropped, the table was not there any more before `end` was written.
         if (has_end)
@@ -226,19 +233,19 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::compare
                 table.getMarker().incarnation), .is_keeper_behind = true};
         /// If the object that has it is damaged, only the next delta can tell. The position is right in any case.
         const bool is_id_known = !chain->damaged || !chain->id.empty();
-        if (is_id_known && chain->id != *read.recovery.id)
+        if (is_id_known && chain->id != *recovery.id)
             return Problem{.reason = fmt::format(
                 "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
                 "snapshot. According to Keeper, the object storage has the log up to the entry {} with the id {}, but it does not. {}",
-                read.recovery.position, *read.recovery.id, lost_entries_advice), .is_keeper_behind = true};
+                recovery.position, *recovery.id, lost_entries_advice), .is_keeper_behind = true};
         if (!startsWith(found.entries, chain->entries))
             return Problem{.reason = fmt::format(
                 "Keeper does not have everything that it has confirmed before, for example because it was restored from an older "
                 "snapshot. {}. {}", describeEntry(chain->entries, found.entries), lost_entries_advice), .is_keeper_behind = true};
 
         compared = {
-            .generation = read.recovery.generation,
-            .position = read.recovery.position,
+            .generation = recovery.generation,
+            .position = recovery.position,
             .base_position = chain->beginning,
             .deltas_after_base = chain->deltas,
             .look_ns = now_ns,
@@ -695,7 +702,7 @@ void SharedMergeTreeRecovery::writeBase(const Joined & current)
     });
     if (!chain)
     {
-        LOG_DEBUG(log, "No new state is needed, the object storage already has one at the position {}", base_position.load());
+        LOG_DEBUG(log, "No new state is needed yet, the newest one in the object storage is at the position {}", base_position.load());
         return;
     }
 

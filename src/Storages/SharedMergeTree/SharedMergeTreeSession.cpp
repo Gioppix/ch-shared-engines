@@ -728,24 +728,22 @@ void SharedMergeTreeSession::startRecovery(
     const auto & table = *opened.table;
     const auto & recovery = opened.recovery;
     const auto objects = callbacks.get_recovery_objects(table.getMarker().incarnation);
+    const auto start_name = getGenerationStartName(recovery.generation);
 
     /// If this statement has created the table, somebody else can only have been faster a moment ago, and then `writeOnce` returns that state.
-    auto chain = is_own ? std::nullopt : readRecoveryChain(objects, recovery.generation, ReadChain::UntilEnd);
-    String beginning;
-    Int64 position = recovery.position;
-    String id = *recovery.id;
-    if (!chain)
+    auto start = is_own ? std::nullopt : objects.tryRead<GenerationStart>(start_name, /*is_expected=*/ true);
+    if (!start)
     {
-        const auto path = table.logPath(position);
+        const auto path = table.logPath(recovery.position);
         String data;
         String format;
         /// Entries are removed only after recovery was turned on, so somebody else was faster.
         if (!keeper.tryGet(path, data) || !keeper.tryGet(table.tablePath() + "/format", format))
             return;
         const auto entry = parseRecord<LogEntry>(data);
-        if (entry.id != id)
+        if (entry.id != *recovery.id)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} has the id {}, but the recovery of the table starts with {}",
-                path, entry.id, id);
+                path, entry.id, *recovery.id);
 
         TableState nothing;
         nothing.incarnation = table.getMarker().incarnation;
@@ -754,9 +752,9 @@ void SharedMergeTreeSession::startRecovery(
         nothing.generation = recovery.generation;
         nothing.definition = definition.create_query;
         StateFold fold(std::move(nothing), definition.token_window);
-        fold.apply(position, entry);
-        beginning = StateName{
-            .is_first = true, .generation = recovery.generation, .position = position, .id = randomID()}.toString();
+        fold.apply(recovery.position, entry);
+        const auto beginning = StateName{
+            .is_first = true, .generation = recovery.generation, .position = recovery.position, .id = randomID()}.toString();
         objects.write(beginning, std::move(fold).finish().state);
 
         fiu_do_on(FailPoints::smt_create_table_throw_before_recovery_starts,
@@ -764,31 +762,21 @@ void SharedMergeTreeSession::startRecovery(
             throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the first state of the table counts");
         });
         FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_recovery_starts);
-        const auto start = objects.writeOnce(getGenerationStartName(recovery.generation), GenerationStart{beginning, {}});
-
-        /// It can be the state of somebody else. The own one ends with this entry. Before the table is joined, `check_recovery` reads it, too, but
-        /// if it is damaged, that is only reported, as for every later state.
-        if (!is_own || start.first != beginning)
-        {
-            chain = readRecoveryChain(objects, recovery.generation, ReadChain::UntilEnd);
-            if (!chain)
-                throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the table at {} was written, but it is not there",
-                    getGenerationStartName(recovery.generation), identity.table_path);
-        }
+        /// It can return the state of somebody else. Before the table is joined, `check_recovery` reads the state that counts.
+        start = objects.writeOnce(start_name, GenerationStart{beginning, {}});
     }
-    if (chain)
-    {
-        beginning = chain->beginning;
-        position = chain->position;
-        id = chain->id;
-    }
+    if (const auto first = StateName::parse(start->first); first.generation != recovery.generation || first.position != recovery.position)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the table at {} names {}, but the recovery of the table starts at the position {}",
+            start_name, identity.table_path, start->first, recovery.position);
 
     fiu_do_on(FailPoints::smt_create_table_throw_before_recovery_is_on,
     {
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before recovery is turned on");
     });
-    table.setRecoveryOn(keeper, opened, position, id);
-    LOG_DEBUG(log, "The recovery of the table {} at {} starts with {}", table.getMarker().incarnation, identity.table_path, beginning);
+    /// The object storage can have more than this state, if Keeper has started with an older copy of its data. The position in Keeper stays where it
+    /// is, so `check_recovery` finds the entries that this Keeper does not have, and nobody joins.
+    table.setRecoveryOn(keeper, opened);
+    LOG_DEBUG(log, "The recovery of the table {} at {} starts with {}", table.getMarker().incarnation, identity.table_path, start->first);
 }
 
 void SharedMergeTreeSession::rememberFirstLook(const OpenResult & opened)

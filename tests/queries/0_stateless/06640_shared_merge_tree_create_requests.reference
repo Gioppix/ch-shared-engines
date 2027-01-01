@@ -1,7 +1,7 @@
 -- requests of a CREATE, if it is not the first one of the server
 S3PutObject	4
 S3GetObject	4
-S3HeadObject	2
+S3HeadObject	1
 S3ListObjects	3
 S3DeleteObjects	0
 -- three replicas are created at once: each statement looks for the first state, which another one is about to write

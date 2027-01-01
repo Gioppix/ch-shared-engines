@@ -88,8 +88,9 @@ struct RecoveryChainEnd
     size_t deltas = 0;
     /// Of the entry at `position`. Empty if no object of the chain ends there, for example because it begins later.
     String id;
-    /// All entries of the chain after `position`.
+    /// All entries of the chain after `position`, up to the end of the first listing, and where the deltas with them end.
     VectorWithMemoryTracking<Delta::Entry> entries;
+    VectorWithMemoryTracking<Int64> ends;
     /// Whether the table was dropped or recovered.
     bool has_end = false;
     /// The object that ends at `position`, if it is damaged. Its name is enough to know that it ends there. Then `id` is the one that the
@@ -100,6 +101,11 @@ struct RecoveryChainEnd
 /// The same as `readRecoveryChain`, but it reads only what is needed from `position` on. If nothing is wrong, this is one object.
 /// Throws if a delta is damaged that begins at `position` or later: it can have entries that Keeper has lost.
 std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, Int64 position);
+
+/// The chain was read from `before` on, and meanwhile others have moved the position in Keeper to `now`. Each of them has compared a delta with the log of this
+/// Keeper before, so only what comes after `now` still has to be compared. Changes `chain` as if it was read from there on. Returns false if that is not
+/// known, for example because a newer base has replaced what was read. This says nothing about Keeper, and everything has to be read again.
+bool moveRecoveryChainEnd(RecoveryChainEnd & chain, const Recovery & before, const Recovery & now);
 
 /// Whether a recovery needs this object, `table`, a state, a segment or a delta, and cannot read it. Not if a newer base has replaced it.
 bool isNeededAndDamaged(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation, const String & name);

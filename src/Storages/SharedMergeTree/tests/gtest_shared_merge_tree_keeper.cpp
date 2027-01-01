@@ -4471,19 +4471,20 @@ TEST_F(SharedMergeTreeRecoverableKeeperTest, TurnOnOnce)
     const auto data = zk->get(table.markerPath());
     zk->remove(table.markerPath());
     zk->create(table.markerPath(), data, zkutil::CreateMode::Persistent);
-    table.setRecoveryOn(*zk, opened, 0, createEntry().id);
+    table.setRecoveryOn(*zk, opened);
     EXPECT_EQ(getRecovery().state, "starting");
 
     const auto again = open();
-    table.setRecoveryOn(*zk, again, 0, createEntry().id);
+    table.setRecoveryOn(*zk, again);
     EXPECT_EQ(getRecovery().state, "on");
+    EXPECT_EQ(getRecovery().position, 0);
     EXPECT_EQ(getRecovery().id, createEntry().id);
 
     /// Another replica was faster, and the position has moved since.
     auto recovery = getRecovery();
     recovery.position = 5;
     zk->set(table.recoveryPath(), serializeRecord(recovery));
-    table.setRecoveryOn(*zk, again, 0, createEntry().id);
+    table.setRecoveryOn(*zk, again);
     EXPECT_EQ(getRecovery().position, 5);
     EXPECT_EQ(open().recovery.state, "on");
 
