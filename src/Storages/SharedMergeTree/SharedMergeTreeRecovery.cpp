@@ -70,7 +70,7 @@ constexpr UInt64 max_ms_between_looks = 240'000;
 /// as a tenth of the parts, but not after a few entries of a small table.
 constexpr size_t max_deltas_after_base = 1000;
 constexpr size_t min_entries_before_base = 1000;
-/// Then another replica writes the next one, if there is one.
+/// Then another replica can write the next one, if there is one.
 constexpr Int32 deltas_of_one_writer = 20;
 /// All of them are in memory. After a base that nobody could write for a long time, several ones follow each other.
 constexpr size_t max_deltas_in_base = 10'000;
@@ -582,12 +582,24 @@ void SharedMergeTreeRecovery::countDeltas(Int32 version)
     }
 }
 
-UInt64 SharedMergeTreeRecovery::getWaitMs(UInt64 period_ms, std::optional<Int32> version, bool is_last_writer, bool is_alone, UInt64 hash)
+bool SharedMergeTreeRecovery::isChangeOfWriter(const String & incarnation, Int32 version)
+{
+    if (version % deltas_of_one_writer != 0)
+        return false;
+    /// Only in half of the cases. The last writer does not come first at a change, so with a change each time, two servers would give all their
+    /// tables to each other again and again.
+    SipHash hash;
+    hash.update(incarnation);
+    hash.update(version);
+    return hash.get64() % 2 == 1;
+}
+
+UInt64 SharedMergeTreeRecovery::getWaitMs(UInt64 period_ms, bool is_change, bool is_last_writer, bool is_alone, UInt64 hash)
 {
     const UInt64 third = std::max<UInt64>(1, period_ms / 3);
     /// The others leave the one that wrote the last delta enough time for the next one. With the same time for all, two of them that
     /// have written at once would do so again in each period, because both begin to wait when they have finished.
-    if (!version || *version % deltas_of_one_writer != 0)
+    if (!is_change)
         return is_last_writer ? period_ms : period_ms + third;
     /// Earlier than usual and not later, because until the next delta the newest inserts are only in Keeper.
     if (!is_last_writer)
@@ -1029,11 +1041,13 @@ void SharedMergeTreeRecovery::run()
             const auto missing_join = may_be_urgent ? findMissingJoin(*current) : std::nullopt;
             const bool is_last_writer = last_written == position;
             is_alone = is_alone && is_last_writer;
+            const auto & incarnation = current->table->getMarker().incarnation;
+            const bool is_change = seen_version && isChangeOfWriter(incarnation, *seen_version);
             SipHash hash;
-            hash.update(current->table->getMarker().incarnation);
+            hash.update(incarnation);
             hash.update(current->epoch.epoch);
             hash.update(position.load());
-            const UInt64 wait_ms = getWaitMs(period_ms, seen_version, is_last_writer, is_alone, hash.get64());
+            const UInt64 wait_ms = getWaitMs(period_ms, is_change, is_last_writer, is_alone, hash.get64());
             const UInt64 waited_ms = since_seen.elapsedMilliseconds();
             if (!missing_join && waited_ms < wait_ms)
                 next_run_ms = std::min(next_run_ms, wait_ms - waited_ms);
@@ -1048,7 +1062,7 @@ void SharedMergeTreeRecovery::run()
                     const auto last_entry = std::max(storage.updater->getNewestEntry(), missing_join.value_or(0));
                     /// The delta of another replica can end before the join.
                     auto * seen = missing_join ? nullptr : &seen_version;
-                    if (is_last_writer && seen_version && *seen_version % deltas_of_one_writer == 0)
+                    if (is_last_writer && is_change && !missing_join)
                         is_alone = true;
                     while (!stopped && last_entry > position && writeDelta(*current, last_entry, seen))
                         ;

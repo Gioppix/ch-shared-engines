@@ -103,11 +103,13 @@ public:
     /// After Keeper has refused a commit because of `T/replaced`.
     [[noreturn]] void throwReplaced();
 
-    /// How long a replica waits after the delta that has given `T/recovery` this version before it writes the next one. If the replica that has
-    /// written it is there, it writes again, and the others see that in time. But after some deltas another one comes before it: otherwise one server
-    /// would write for all tables that it has created or changed, as long as it lives. `hash` decides which one, and it has to be another one for each
-    /// table, replica and change. `is_alone`: nobody else has written at the last change.
-    static UInt64 getWaitMs(UInt64 period_ms, std::optional<Int32> version, bool is_last_writer, bool is_alone, UInt64 hash);
+    /// Whether another replica writes the next delta, after the one that has given `T/recovery` this version. Otherwise one server would write for
+    /// all tables that it has created or changed, as long as it lives. All replicas get the same answer.
+    static bool isChangeOfWriter(const String & incarnation, Int32 version);
+    /// How long a replica waits after a delta before it writes the next one. Usually the one that has written it comes first, and the others see
+    /// that in time. At a change, `hash` decides who comes first, so it has to be another one for each table, replica and change. `is_alone`: nobody
+    /// else has written at the last change.
+    static UInt64 getWaitMs(UInt64 period_ms, bool is_change, bool is_last_writer, bool is_alone, UInt64 hash);
 
 private:
     /// A table that is the same in Keeper and in the object storage.
