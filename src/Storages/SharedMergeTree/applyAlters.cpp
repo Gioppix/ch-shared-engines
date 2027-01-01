@@ -1,6 +1,6 @@
 #include <Storages/SharedMergeTree/applyAlters.h>
 
-#include <Columns/ColumnConst.h>
+#include <Columns/IColumn.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/ExpressionActions.h>
@@ -135,8 +135,9 @@ Block convert(const BlockWithPartition & rows, const MutationCommands & alters, 
         String placeholder = "_rows";
         while (new_columns.has(placeholder))
             placeholder += "_";
-        const auto type = std::make_shared<DataTypeUInt8>();
-        result.insert({type->createColumnConstWithDefaultValue(num_rows)->convertToFullColumnIfConst(), type, placeholder});
+        const DataTypePtr type = std::make_shared<DataTypeUInt8>();
+        const ColumnPtr zeros = type->createColumn()->cloneResized(num_rows);
+        result.insert(ColumnWithTypeAndName(zeros, type, placeholder));
     }
     const ExpressionActions add_defaults(
         addMissingDefaults(result, all_columns, new_columns, query_context, /*null_as_default=*/ false, share_nested_offsets),
