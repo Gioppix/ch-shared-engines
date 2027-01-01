@@ -8,12 +8,18 @@ For one person who hosts this and has never seen the code: from nothing to two s
 
 ```bash
 cd utils/shared-merge-tree/install
-export IMAGE=clickhouse-shared S3_SECRET=$(openssl rand -hex 16) CLUSTER_SECRET=$(openssl rand -hex 16)
-export ADMIN_PASSWORD_SHA256=$(printf '%s' 'a password' | sha256sum | cut -d' ' -f1)
+cat > .env <<END
+IMAGE=clickhouse-shared
+S3_SECRET=$(openssl rand -hex 16)
+CLUSTER_SECRET=$(openssl rand -hex 16)
+ADMIN_PASSWORD_SHA256=$(printf '%s' 'a password' | sha256sum | cut -d' ' -f1)
+END
 docker compose up -d
 docker compose exec server1 clickhouse client --user admin --ask-password
 docker compose down -v     # at the end: removes everything, also the data
 ```
+
+The names and ports are known only inside of these containers, so put `docker compose exec server1` (or `server2`) before every `clickhouse` command of this guide. `git` ignores the file `.env` with the secrets.
 
 ## 1. What you need
 
@@ -65,6 +71,8 @@ clickhouse keeper-client --host keeper1 --port 9181 --query "ls /"
 clickhouse client --host server1 --user admin --ask-password --query "SELECT count() FROM system.zookeeper WHERE path = '/'"
 ```
 
+At its start, a server writes an `<Error>` about `server.key` into its log. It belongs to TLS and does no harm as long as you have not configured that.
+
 **Leave these as they are,** each for a reason that you would only notice later ("Before the first table" in the runbook):
 
 - `shared_merge_tree_root_path`: the same on all servers, and never changed while there are tables.
@@ -77,10 +85,11 @@ clickhouse client --host server1 --user admin --ask-password --query "SELECT cou
 ## 4. The bucket
 
 - **Rights:** `bucket-policy.json` has the five that the servers need, and no more. Give them to a role of the machines, or to a user with a key.
-- **Versions: on.** They are the only way back if an object was deleted by mistake. The key of the servers cannot bring one back, and that is right: only an administrator of the bucket should be able to.
+- **Versions: on.** They are the only way back if an object was deleted by mistake. The runbook says how ("An object is missing"). On AWS this needs the right `s3:DeleteObjectVersion`, which the servers do not get. With MinIO, `s3:DeleteObject` was enough, so there the key of a server can also delete old versions for good.
 - **Lifecycle:** `bucket-lifecycle.json` ends unfinished uploads after 7 days, and removes versions that were deleted or replaced 7 days ago. **Never add a rule that expires current objects.** Their age does not say whether they are needed.
-- **The 7 days are the time in which you have to notice that an object is missing.** In a partition that nobody reads, nobody notices it. A full `BACKUP` needs every object, an incremental one does not read what its base has. So make a full one more often than every 7 days, or choose a larger number, also if nobody looks for longer, for example in holidays. The price is the storage of everything that merges have replaced in that time, several times the inserted data.
+- **The 7 days are the time in which you have to notice that an object is missing.** Nobody notices it in a partition that is not read, and a server that still has the object in its cache does not notice it either, not even with `CHECK TABLE` or `BACKUP` (tried on 2027-01-01). A full `BACKUP` has to read everything, so it gets the data or names the object that is missing. An incremental one does not read what its base has. So make a full one more often than every 7 days, or choose a larger number, also if nobody looks for longer, for example in holidays. The price is the storage of everything that merges have replaced in that time, several times the inserted data.
 - **The brake:** `bucket-deny-delete.json` forbids all deletion. It is the first step in most emergencies, so try it once now: switch it on, restart a server, and switch it off again. **It does not stop the lifecycle rule,** because S3 runs that itself. So if something was deleted or damaged by mistake, also disable the rule for old versions, as shown below, and enable it again at the end.
+- **The brake with `compose.yaml`:** `docker compose exec minio mc admin policy attach s3 deny-delete --user clickhouse`, and `detach` instead of `attach` to switch it off.
 - **Nothing else writes there,** and no second Keeper ever works on it. **So never start a copy of a server or of Keeper from a snapshot,** also not as a test environment. The copy would delete objects that the original needs.
 
 The rights and the brake were tried with MinIO. These commands for AWS were not tried:
@@ -129,10 +138,10 @@ SELECT path, state FROM system.shared_merge_tree_recoverable;                   
 **From `ReplicatedMergeTree` or `MergeTree` on the same servers:** create the new table with the same columns, keys and TTL, stop the inserts, and copy. This needs the space twice for a while.
 
 ```sql
-SYSTEM SYNC REPLICA app.old;
+SYSTEM SYNC REPLICA app.old;                                                                      -- only for ReplicatedMergeTree
 SELECT count() FROM system.mutations WHERE database = 'app' AND table = 'old' AND NOT is_done;    -- has to be 0
 ALTER TABLE app.events ATTACH PARTITION ALL FROM app.old;
-SELECT (SELECT count() FROM app.old), (SELECT count() FROM app.events);
+SELECT (SELECT count() FROM app.old), (SELECT count() FROM app.events);                           -- the second has grown by the first
 ```
 
 Read "Convert a table of another engine" on the page for users before, above all if the table has a TTL or projections. **From another cluster,** make a `BACKUP` there and a `RESTORE` here, or use `INSERT INTO app.events SELECT * FROM remote(...)`.
@@ -147,7 +156,7 @@ INSERT INTO app.back SELECT * FROM app.events;
 
 ## 8. Before others depend on it
 
-1. **Backup.** Into another bucket with another key, so that one mistake cannot reach both: `BACKUP DATABASE app TO S3('https://my-backups.s3.../2027-01-01', 'key', 'secret')`, every day. Then `RESTORE TABLE app.events AS app.restored FROM S3(...)` once, and compare the rows.
+1. **Backup.** Into another bucket with another key, so that one mistake cannot reach both: `BACKUP DATABASE app TO S3('https://my-backups.s3.../2027-01-01', 'key', 'secret')`, every day. Then `RESTORE TABLE app.events AS app.restored FROM S3(...)` once, and compare the rows. With `compose.yaml`, the bucket is there: `S3('http://minio:9000/my-backups/2027-01-01', 'root', 'S3_SECRET from .env')`.
 2. **The loss of Keeper.** The tables can be recovered from the bucket, if you know how. Practise "Keeper has lost data" of the runbook once. With `compose.yaml`, this is the loss and the new start:
 
    ```bash
@@ -158,11 +167,12 @@ INSERT INTO app.back SELECT * FROM app.events;
    sleep 300 && docker compose up -d
    ```
 
-   Then, on one server after the other, `SYSTEM RESTORE DATABASE REPLICA app` and `SYSTEM RESTORE REPLICA app.events`. What was inserted in the last seconds before the loss is in `system.detached_parts`, and the runbook says what to do with it.
-3. **The first update.** Read "Start, stop and update" in the runbook. In short: one server after the other, always with `SIGTERM` and 120 seconds of time, and the next one only when this returns 0 on the last one:
+   Then steps 7 to 9 of the runbook, on one server after the other: `SYSTEM RESTORE DATABASE REPLICA app`, and `SYSTEM RESTORE REPLICA` for **every** table. Step 8 has a query that writes these statements, but only for tables of this engine: `app.old` and `app.back` of part 7 need the same statement. What was inserted in the last seconds before the loss is in `system.detached_parts`, and the runbook says what to do with it.
+3. **The first update.** Read "Start, stop and update" in the runbook. In short: first the Keeper nodes, then the servers, always one after the other, with `SIGTERM` and 120 seconds of time. Go on after a Keeper node when the first query returns 2, and after a server when the second one returns 0 on it:
 
    ```sql
+   SELECT max(synced_followers) FROM system.zookeeper_info;
    SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly OR absolute_delay > 10);
    ```
 
-   Create new tables only when all servers have the new version, and you do not want to go back.
+   Create new tables only when all servers have the new version, and you do not want to go back. With `compose.yaml`: build the new image under another name, write this name into `.env`, and run `docker compose up -d --no-deps keeper1`, then the same for `keeper2`, `keeper3`, `server1` and `server2`.

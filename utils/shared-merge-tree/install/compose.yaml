@@ -30,19 +30,23 @@ x-server-environment: &server-environment
 services:
     keeper1:
         <<: *keeper
+        hostname: keeper1
         environment: {KEEPER_ID: 1}
         volumes: ["./keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro", "keeper1:/var/lib/clickhouse"]
     keeper2:
         <<: *keeper
+        hostname: keeper2
         environment: {KEEPER_ID: 2}
         volumes: ["./keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro", "keeper2:/var/lib/clickhouse"]
     keeper3:
         <<: *keeper
+        hostname: keeper3
         environment: {KEEPER_ID: 3}
         volumes: ["./keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro", "keeper3:/var/lib/clickhouse"]
 
     server1:
         <<: *server
+        hostname: server1
         environment: {<<: *server-environment, REPLICA: server1}
         volumes:
             - ./server.xml:/etc/clickhouse-server/config.d/shared.xml:ro
@@ -50,6 +54,7 @@ services:
             - server1:/var/lib/clickhouse
     server2:
         <<: *server
+        hostname: server2
         environment: {<<: *server-environment, REPLICA: server2}
         volumes:
             - ./server.xml:/etc/clickhouse-server/config.d/shared.xml:ro
@@ -59,20 +64,22 @@ services:
     minio:
         image: clickhouse/minio-minio:RELEASE.2026-08-04T00-00-00Z
         command: server /data
-        environment: {MINIO_ROOT_USER: root, MINIO_ROOT_PASSWORD: "${S3_SECRET:?}"}
+        environment: {MINIO_ROOT_USER: root, MINIO_ROOT_PASSWORD: "${S3_SECRET:?}", MC_HOST_s3: "http://root:${S3_SECRET:?}@localhost:9000"}
         volumes: ["minio:/data"]
-    # Makes the bucket, with versions, and a user that has only the rights in bucket-policy.json.
+    # Makes the bucket, with versions, a user that has only the rights in bucket-policy.json, the brake, and a bucket for backups.
     bucket:
         image: clickhouse/minio-minio:RELEASE.2026-08-04T00-00-00Z
         depends_on: [minio]
-        environment: {SECRET: "${S3_SECRET:?}"}
-        volumes: ["./bucket-policy.json:/bucket-policy.json:ro"]
+        environment: {SECRET: "${S3_SECRET:?}", MC_HOST_s3: "http://root:${S3_SECRET:?}@minio:9000"}
+        volumes: ["./bucket-policy.json:/bucket-policy.json:ro", "./bucket-deny-delete.json:/bucket-deny-delete.json:ro"]
         tmpfs: /data # otherwise each start leaves a volume without a name
         entrypoint: ["/bin/sh", "-ec"]
         command:
             - |
-                until mc alias set s3 http://minio:9000 root "$$SECRET"; do sleep 1; done
+                until mc ls s3; do sleep 1; done
                 mc mb --ignore-existing --with-versioning s3/my-bucket
+                mc mb --ignore-existing s3/my-backups
+                mc admin policy create s3 deny-delete /bucket-deny-delete.json
                 mc admin policy create s3 clickhouse /bucket-policy.json
                 mc admin user add s3 clickhouse "$$SECRET"
                 mc admin policy attach s3 clickhouse --user clickhouse || mc admin user info s3 clickhouse
