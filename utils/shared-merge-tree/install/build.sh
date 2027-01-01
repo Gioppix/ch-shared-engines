@@ -16,7 +16,7 @@ esac
 contrib/update-submodules.sh
 mkdir -p build_release
 
-docker run --rm --init --network none --user "$(id -u):$(id -g)" -v "$PWD:/ClickHouse" -w /ClickHouse -e HOME=/tmp \
+docker run --rm -i --init --network none --user "$(id -u):$(id -g)" -v "$PWD:/ClickHouse" -w /ClickHouse -e HOME=/tmp \
     --entrypoint python3 "$image" - "$type" "${JOBS:-4}" <<'PYTHON'
 import subprocess
 import sys
@@ -30,3 +30,5 @@ subprocess.check_call(BUILD_TYPE_TO_CMAKE[getattr(BuildTypes, build_type)].split
     "-DCOMPILER_CACHE=disabled", f"-DPARALLEL_COMPILE_JOBS={jobs}", "-DPARALLEL_LINK_JOBS=1", "-S", ".", "-B", "build_release"])
 subprocess.check_call(["ninja", "-C", "build_release", "clickhouse"])
 PYTHON
+
+ls -l build_release/programs/clickhouse
