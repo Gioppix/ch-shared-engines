@@ -1,5 +1,6 @@
 #include <Storages/SharedMergeTree/applyAlters.h>
 
+#include <Columns/ColumnConst.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/ExpressionActions.h>

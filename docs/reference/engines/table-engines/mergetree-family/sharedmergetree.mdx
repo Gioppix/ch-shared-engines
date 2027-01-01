@@ -117,7 +117,7 @@ ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout =
 
 ### Inserts during an ALTER {#inserts-during-an-alter}
 
-An `ALTER` does not stop the inserts that are running at this moment. If it rewrites parts or changes a `TTL`, such an insert counts as executed before it: the server converts the rows in the same way as the parts that exist, and writes them once more. So a value of a dropped column is gone, and a renamed column has its values. The insert takes longer, but its rows are there once, and a client can repeat it as usual.
+An `ALTER` does not stop the inserts that are running at this moment. If it rewrites parts or changes a `TTL`, such an insert counts as executed before it: the server converts the rows in the same way as the parts that exist, and writes them once more. So a value of a dropped column is gone, and a renamed column has its values. If `optimize_on_insert` merges the rows, it does so with the new columns. The insert takes longer, but its rows are there once, and a client can repeat it as usual.
 
 An insert still ends with an error, and has to be repeated, in these cases:
 
