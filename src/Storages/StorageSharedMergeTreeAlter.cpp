@@ -29,6 +29,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
+#include <Storages/SharedMergeTree/checkColumnsBesideNested.h>
 #include <Storages/Statistics/Statistics.h>
 #include <base/sleep.h>
 #include <Common/assert_cast.h>
@@ -177,6 +178,8 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
         != (*old_settings)[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds())
         checkLifetimeWithRecovery(*new_settings);
     SharedMergeTree::checkAlterOfDerivedData(commands, *old_metadata, new_metadata, query_context);
+    if ((*old_settings)[MergeTreeSetting::share_nested_offsets])
+        SharedMergeTree::checkColumnsBesideNested(commands, *old_metadata, new_metadata);
 
     /// The disk is a part of the table: all replicas have to use the same object storage.
     if ((*new_settings)[MergeTreeSetting::storage_policy].value != (*old_settings)[MergeTreeSetting::storage_policy].value

@@ -168,6 +168,23 @@ ALTER TABLE events DROP COLUMN message;
 ALTER TABLE events ADD COLUMN message LowCardinality(String);
 ```
 
+### Columns with a point in the name {#columns-with-a-point-in-the-name}
+
+The columns `user.id` and `user.name` belong to the `Nested` structure `user`, unless the table was created with `share_nested_offsets = 0`. So an `ALTER` cannot add a column `user` beside them or give this name to another column. It ends with `DUPLICATE_COLUMN`. Use another name.
+
+The other way round, a table with a column `user` can get a column `user.id`, but not if it is an array. As long as the table has both, `user` cannot be dropped, cleared or renamed (`ALTER_OF_COLUMN_IS_FORBIDDEN`), because the values of `user.id` could be lost too. The same holds for `user.id` beside `user.id.hash`. Stop the inserts, copy the values into a column with another name, and drop the old one first:
+
+```sql
+ALTER TABLE events ADD COLUMN user_id UInt64;
+ALTER TABLE events UPDATE user_id = `user.id` WHERE 1 SETTINGS mutations_sync = 2;
+ALTER TABLE events DROP COLUMN `user.id`;
+ALTER TABLE events DROP COLUMN user;
+```
+
+A table can have both with an array `user.id` since its `CREATE` or from an earlier version. Nothing can be written to it: an `INSERT` ends with `ILLEGAL_COLUMN` and `Cannot add column user`. Drop `user.id`. If it has values, copy them first as above. Neither works if an earlier version has accepted a `RENAME COLUMN` to `user` and the mutation of it fails for ever, see `system.mutations`, because every other `ALTER` waits for it. If all parts of such a table are compact (`part_type` in `system.parts`), copy the rows into a new table with `INSERT ... SELECT`. Do not copy from wide parts, because `user.id` is read from them as empty. The values are still in the parts, so keep the table.
+
+`DROP COLUMN user` without a column `user` drops the whole structure, but only if no other columns stand between its columns and the first one is not an `ALIAS` or `EPHEMERAL` column. A column that was added later can stand apart from the others. Otherwise the statement ends with `ALTER_OF_COLUMN_IS_FORBIDDEN`, and so does every `CLEAR COLUMN user` for a whole structure. Drop or clear the columns one by one, the message names them.
+
 ### Columns with a projection, a TTL or an index {#columns-with-a-projection-a-ttl-or-an-index}
 
 A column cannot be dropped, cleared, renamed or changed in its type or expression as long as a projection or a TTL uses it. A projection with `SELECT *` uses all columns. Drop it, change the column, and add it again:
