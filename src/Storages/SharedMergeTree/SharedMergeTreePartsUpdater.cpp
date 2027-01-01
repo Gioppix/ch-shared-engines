@@ -944,6 +944,8 @@ void SharedMergeTreePartsUpdater::applyLog()
                 = second_entry_watch.fired_at && !*second_entry_watch.fired_at && second_entry_watch.entry == position + 2;
             if (!is_second_watched && entries_in_last_read <= 1 && current->keeper->isFeatureEnabled(KeeperFeatureFlag::MULTI_WATCHES))
                 callback = makeWatchCallback(second, position + 2);
+            /// If this throws, the next attempt goes without the watch. Otherwise each one would leave a callback for the same entry in the client.
+            entries_in_last_read = max_entries;
             auto read = readLog(*current, position, max_entries, max_lag, callback);
             if (read)
             {
