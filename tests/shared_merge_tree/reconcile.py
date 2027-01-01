@@ -107,6 +107,18 @@ def covered_blocks(blocks, ranges):
     return covered
 
 
+def mutated_blocks(text):
+    """The partitions of a mutation, each with the number below which all of its blocks are mutated."""
+    count, blocks = match(
+        r"format version: 1\ncreate time: [^\n]*\nsource replica: [^\n]*\nblock numbers count: (\d+)\n"
+        r"((?:[^\t\n]+\t\d+\n)*)commands: [\s\S]*",
+        text,
+    )
+    rows = [line.split("\t") for line in blocks.splitlines()]
+    require(len(rows) == number(count), f"{len(rows)} partitions in the mutation {text!r}")
+    return {partition: number(end, 31) for partition, end in rows}
+
+
 def keep_session(client, stop):
     """`kazoo` sends no ping while it is busy, and the leader does not see the reads that a follower answers."""
     while not stop.wait(2):
@@ -965,13 +977,34 @@ class Audit:
                     self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
 
     def check_older_tokens(self, inc):
-        """The mutations of the lost incarnation are not known here, so its merges may have left no rows. But what the first state had has to be there."""
+        """Not all mutations of the lost incarnation are known, so its merges may have left no rows.
+        But what the first state had must be there, if no mutation in it was left to do for the part."""
+        state, parts = self.first_states[inc]
         ranges = defaultdict(list)
-        for kind, part in self.first_states[inc][1].values():
+        for kind, part in parts.values():
             if kind == "parts":
-                ranges[part.info.partition].append((part.info.first, part.info.last, 0))
+                # A part without rows can go at any time. Others have the mutations up to the version in the name.
+                version = part.info.mutation if int(part.metadata["rows"]) else -1
+                ranges[part.info.partition].append((part.info.first, part.info.last, version))
+        ends, marked = defaultdict(int), defaultdict(int)
+        for _, text in state["mutation"]:
+            # A lightweight delete only marks the rows. They go with the next merge, also long after this mutation.
+            for numbers in (ends, marked) if "_row_exists" in text else (ends,):
+                for partition, end in mutated_blocks(text).items():
+                    numbers[partition] = max(numbers[partition], end)
         for table, partition, blocks in self.older_tokens[inc]:
-            if lost := covered_blocks(blocks, ranges[partition]):
+            lost = covered_blocks(blocks, ranges[partition])
+            mutated = {
+                block
+                for block, version in lost.items()
+                if version < 0 or max(block, version) < ends[partition] or block < marked[partition]
+            }
+            if mutated:
+                print(
+                    f"no part for token blocks {sorted(mutated)} in {table}/{partition},"
+                    " a mutation from before the recovery can have deleted their rows"
+                )
+            if lost := lost.keys() - mutated:
                 self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
 
     def read_table(self, inc, table):
