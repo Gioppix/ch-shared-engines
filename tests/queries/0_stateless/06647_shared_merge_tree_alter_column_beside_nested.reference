@@ -92,6 +92,32 @@ compact: the part has only the structure
   DROP COLUMN `m.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 5, "20", 6, "30"]
     [1, 5, "21", 6, "31"]
+compact: an alias beside an array
+  MODIFY COLUMN a UInt64 DEFAULT 5: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, [0]]
+    [1, [0,1]]
+  ADD COLUMN `a.c` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, [0]]
+    [1, [0,1]]
+  CLEAR COLUMN `a.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, [0]]
+    [1, [0,1]]
+  RENAME COLUMN `a.b` TO `a.c`: done
+    [0, [0]]
+    [1, [0,1]]
+  ADD COLUMN `k.b` Array(UInt64) ALIAS [k]: done
+    [0, [0]]
+    [1, [0,1]]
+  MODIFY COLUMN `k.b` Array(UInt64) DEFAULT [7]: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, [0]]
+    [1, [0,1]]
+compact: a structure in a structure
+  DROP COLUMN `m.b`: done
+    [0, 30]
+    [1, 31]
+  ADD COLUMN `m.b.c` String DEFAULT 'new': done
+    [0, 30, "new"]
+    [1, 31, "new"]
 compact: independent names
   RENAME COLUMN x TO n: done
     [0, 10, [0]]
@@ -193,6 +219,32 @@ wide: the part has only the structure
   DROP COLUMN `m.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
     [0, 5, "20", 6, "30"]
     [1, 5, "21", 6, "31"]
+wide: an alias beside an array
+  MODIFY COLUMN a UInt64 DEFAULT 5: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, [0]]
+    [1, [0,1]]
+  ADD COLUMN `a.c` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, [0]]
+    [1, [0,1]]
+  CLEAR COLUMN `a.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, [0]]
+    [1, [0,1]]
+  RENAME COLUMN `a.b` TO `a.c`: done
+    [0, [0]]
+    [1, [0,1]]
+  ADD COLUMN `k.b` Array(UInt64) ALIAS [k]: done
+    [0, [0]]
+    [1, [0,1]]
+  MODIFY COLUMN `k.b` Array(UInt64) DEFAULT [7]: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, [0]]
+    [1, [0,1]]
+wide: a structure in a structure
+  DROP COLUMN `m.b`: done
+    [0, 30]
+    [1, 31]
+  ADD COLUMN `m.b.c` String DEFAULT 'new': done
+    [0, 30, "new"]
+    [1, 31, "new"]
 wide: independent names
   RENAME COLUMN x TO n: done
     [0, 10, [0]]

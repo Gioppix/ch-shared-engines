@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest
+# Tags: zookeeper, no-fasttest, long
 # no-fasttest: needs S3
+# long: waits for the mutation of each `ALTER`
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -74,6 +75,22 @@ for type in compact wide; do
     alter "late_$type" "DROP COLUMN a"
     alter "late_$type" "RENAME COLUMN \`m.b\` TO \`m.y\`"
     alter "late_$type" "DROP COLUMN \`m.b\`"
+
+    echo "$type: an alias beside an array"
+    create "alias_$type" "a UInt64 ALIAS 1, \`a.b\` Array(UInt64)" "share_nested_offsets = 1"
+    sql "INSERT INTO alias_$type SELECT number, range(number + 1) FROM numbers(2)"
+    alter "alias_$type" "MODIFY COLUMN a UInt64 DEFAULT 5"
+    alter "alias_$type" "ADD COLUMN \`a.c\` Array(UInt64)"
+    alter "alias_$type" "CLEAR COLUMN \`a.b\`"
+    alter "alias_$type" "RENAME COLUMN \`a.b\` TO \`a.c\`"
+    alter "alias_$type" "ADD COLUMN \`k.b\` Array(UInt64) ALIAS [k]"
+    alter "alias_$type" "MODIFY COLUMN \`k.b\` Array(UInt64) DEFAULT [7]"
+
+    echo "$type: a structure in a structure"
+    create "deep_$type" "\`m.b.c\` String, \`m.b.d\` Array(UInt64), \`m.x\` UInt64" "share_nested_offsets = 1"
+    sql "INSERT INTO deep_$type SELECT number, toString(number + 20), range(number + 1), number + 30 FROM numbers(2)"
+    alter "deep_$type" "DROP COLUMN \`m.b\`"
+    alter "deep_$type" "ADD COLUMN \`m.b.c\` String DEFAULT 'new'"
 
     echo "$type: independent names"
     create "independent_$type" "x UInt64, \`n.c\` Array(UInt64)" "share_nested_offsets = 0"

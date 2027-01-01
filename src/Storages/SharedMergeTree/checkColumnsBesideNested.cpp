@@ -26,14 +26,14 @@ namespace SharedMergeTree
 namespace
 {
 
-/// The columns `a` beside an array `a.b`.
-NameSet getColumnsBesideArrays(const ColumnsDescription & columns)
+/// The stored arrays `a.b` beside a column `a`.
+NameSet getArraysBesideColumns(const ColumnsDescription & columns)
 {
     NameSet result;
     for (const auto & column : columns)
         if (const auto structure = Nested::extractTableName(column.name);
-            isArray(column.type) && structure != column.name && columns.has(structure))
-            result.insert(structure);
+            isArray(column.type) && structure != column.name && columns.has(structure) && columns.hasPhysical(column.name))
+            result.insert(column.name);
     return result;
 }
 
@@ -54,23 +54,33 @@ void checkColumnsBesideNested(
     const auto & old_columns = old_metadata.getColumns();
     const auto & new_columns = new_metadata.getColumns();
 
-    const auto old_beside_arrays = getColumnsBesideArrays(old_columns);
+    /// `AlterCommands::validate` refuses the same for `ADD COLUMN`.
     for (const auto & column : new_columns)
-    {
-        /// `AlterCommands::validate` refuses the same for `ADD COLUMN`.
         if (!old_columns.has(column.name) && old_columns.hasNested(column.name))
             throw Exception(ErrorCodes::DUPLICATE_COLUMN,
                 "No column can get the name {}, because the column {} belongs to the Nested structure with this name "
                 "(setting `share_nested_offsets`). Use another name",
                 backQuote(column.name), backQuote(old_columns.getNested(column.name).front().name));
 
-        /// The arrays of a structure become one column with its name when a part is written. So no part could be written any more, and a mutation,
-        /// like the one of this `ALTER`, would fail for ever. Columns of other types do not disturb each other.
-        const auto structure = Nested::extractTableName(column.name);
-        if (isArray(column.type) && structure != column.name && new_columns.has(structure) && !old_beside_arrays.contains(structure))
+    /// The arrays of a structure become one column with its name. So a part that stores a column with this name too cannot be written, and a compact
+    /// part that does not have the array yet cannot be read, also if the column is an `ALIAS`. Then every `INSERT` or every mutation fails for
+    /// ever. An array that was beside an `ALIAS` before, for example since the `CREATE`, may stay. Columns of other types do not disturb each other.
+    auto old_arrays = getArraysBesideColumns(old_columns);
+    for (const auto & command : commands)
+    {
+        if (command.type == AlterCommand::RENAME_COLUMN && !command.ignore && old_arrays.contains(command.column_name))
+            old_arrays.insert(command.rename_to);
+        /// Of `CLEAR`, because the parts do not have the array after it.
+        if (command.type == AlterCommand::DROP_COLUMN && !command.ignore)
+            old_arrays.erase(command.column_name);
+    }
+    for (const auto & name : getArraysBesideColumns(new_columns))
+    {
+        const auto structure = Nested::extractTableName(name);
+        if (!old_arrays.contains(name) || (new_columns.hasPhysical(structure) && !old_columns.hasPhysical(structure)))
             throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
-                "The column {} cannot be an array, because it would belong to the Nested structure {} (setting `share_nested_offsets`), and the "
-                "table has a column with this name. Use another name", backQuote(column.name), backQuote(structure));
+                "The table cannot store the array {} beside the column {} after this ALTER, because the array belongs to the Nested structure with "
+                "this name (setting `share_nested_offsets`). Use another name for one of them", backQuote(name), backQuote(structure));
     }
 
     /// A mutation takes `DROP COLUMN` and `RENAME COLUMN` of these for commands on the whole structure, at least in a part that does not store the
