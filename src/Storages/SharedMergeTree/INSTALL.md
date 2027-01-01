@@ -41,7 +41,7 @@ Server, Keeper and client are one file, `clickhouse`. This command in a checkout
 JOBS=6 utils/shared-merge-tree/install/build.sh     # the result is build_release/programs/clickhouse
 ```
 
-With 8 ARM cores and 24 GiB of memory it takes about 2 hours. It needs about 40 GB of disk. **Write down the commit** (`git rev-parse HEAD`): all servers and Keeper nodes should run the same one.
+With 8 ARM cores and 24 GiB of memory it takes about 2 hours. It needs about 40 GB of disk. The script as a whole has not been run yet, only its options were used for our builds. **Write down the commit** (`git rev-parse HEAD`): all servers and Keeper nodes should run the same one.
 
 **As a container image,** with the Dockerfile of the official image:
 
@@ -145,11 +145,11 @@ SELECT database, table, active_replicas, is_readonly FROM system.replicas;      
 SELECT path, state FROM system.shared_merge_tree_recoverable;                                     -- recoverable
 ```
 
-**A third server later:** the same files with a new `REPLICA`, its name in `my_cluster` on all servers, and there `CREATE DATABASE app ENGINE = Replicated(...)` with the same arguments. It gets all tables of the database and copies no data. In an `Atomic` database, each table has to be created with its UUID, see "Create a table" on the page for users.
+**A third server later:** the same files with a new `REPLICA`, its name in `my_cluster` on all servers, and there `CREATE DATABASE app ENGINE = Replicated(...)` with the same arguments. It gets all tables of the database and copies no data. **It does not get the users:** each server keeps those that were made with `CREATE USER` on its own disk. So keep these statements in a file, and run them there. A `BACKUP DATABASE` does not contain them either. In an `Atomic` database, each table has to be created with its UUID, see "Create a table" on the page for users.
 
 ## 6. Alerts
 
-`alerts.sql` has the alerts of the runbook as four queries: one for every minute and every server, the others for once an hour or a day. Any row is a reason to look into the runbook. Run them with the tool that wakes you up, and make sure that it also does so when a server does not answer.
+`alerts.sql` has the alerts of the runbook as six queries. Each says how often it has to run, and where. Any row is a reason to look into the runbook. Run them with the tool that wakes you up, and make sure that it also does so when a server does not answer. Let it watch the disks of the Keeper nodes too, because no query shows them, and Keeper cannot write without space.
 
 ## 7. Move data here, and back
 
@@ -186,10 +186,10 @@ INSERT INTO app.back SELECT * FROM app.events;
    ```
 
    Then steps 7 to 9 of the runbook, on one server after the other: `SYSTEM RESTORE DATABASE REPLICA app`, and `SYSTEM RESTORE REPLICA` for **every** table. Step 8 has a query that writes these statements, but only for tables of this engine: `app.old` and `app.back` of part 7 need the same statement. What was inserted in the last seconds before the loss is in `system.detached_parts`, and the runbook says what to do with it.
-3. **The first update.** Read "Start, stop and update" in the runbook. In short: first the Keeper nodes, then the servers, always one after the other, with `SIGTERM` and 120 seconds of time. Go on after a Keeper node when the first query returns 2, and after a server when the second one returns 0 on it:
+3. **The first update.** Read "Start, stop and update" in the runbook. In short: first the Keeper nodes, then the servers, always one after the other, with `SIGTERM` and 120 seconds of time. Go on after a Keeper node when the first query returns 3 and 2, and after a server when the second one returns 0 on it:
 
    ```sql
-   SELECT max(synced_followers) FROM system.zookeeper_info;
+   SELECT countIf(is_connected), max(synced_followers) FROM system.zookeeper_info;
    SELECT count() FROM system.replicas WHERE engine LIKE 'Shared%' AND (is_readonly OR absolute_delay > 10);
    ```
 

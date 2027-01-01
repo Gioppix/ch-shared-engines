@@ -30,3 +30,12 @@ WHERE last_cleaning_error != '' OR last_sweep_error != '';
 -- 4. Once a day on every server: a dropped table whose objects stay.
 SELECT path, drop_time, state, last_error FROM system.shared_merge_tree_dropped
 WHERE (state = 'removing records' AND drop_time < now() - INTERVAL 2 HOUR) OR drop_time < now() - INTERVAL 10 DAY;
+
+-- 5. Once an hour on one server: a Keeper node is away or behind. Everything works with two of three nodes, but the next failure stops all
+-- inserts. The query can take a minute while a node is away.
+SELECT groupArrayIf(host, NOT is_connected) AS away, countIf(is_connected) AS connected, ifNull(max(synced_followers), 0) AS followers
+FROM system.zookeeper_info HAVING connected < count() OR followers < count() - 1;
+
+-- 6. Once a minute on every server: the local disk is nearly full.
+SELECT hostName() AS server, name, path, formatReadableSize(free_space) AS free, formatReadableSize(total_space) AS total
+FROM system.disks WHERE type = 'Local' AND free_space < total_space / 10;

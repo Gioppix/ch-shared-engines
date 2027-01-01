@@ -58,7 +58,7 @@
                 <region from_env="S3_REGION"/>
                 <use_environment_credentials>1</use_environment_credentials>
             </s3_objects>
-            <!-- Keeps what was read on the local disk. At most about 80 % of the disk. It can be lost at any time. -->
+            <!-- Keeps what was read on the local disk. At most about 70 % of the disk. It can be lost at any time. -->
             <s3_cache>
                 <type>cache</type>
                 <disk>s3_objects</disk>
@@ -76,4 +76,29 @@
             </s3>
         </policies>
     </storage_configuration>
+
+    <!-- The log tables of the server are on the local disk and would grow without end. Keep this from the first start on: after a change,
+         the server renames the old table, for example to query_log_0, and begins a new one. Then drop the old one yourself. -->
+    <query_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_log>
+    <query_thread_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_thread_log>
+    <query_views_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_views_log>
+    <query_metric_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></query_metric_log>
+    <part_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></part_log>
+    <text_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></text_log>
+    <trace_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></trace_log>
+    <instrumentation_trace_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></instrumentation_trace_log>
+    <metric_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></metric_log>
+    <asynchronous_metric_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></asynchronous_metric_log>
+    <error_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></error_log>
+    <processors_profile_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></processors_profile_log>
+    <asynchronous_insert_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></asynchronous_insert_log>
+    <background_schedule_pool_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></background_schedule_pool_log>
+    <backup_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></backup_log>
+    <blob_storage_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></blob_storage_log>
+    <s3queue_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></s3queue_log>
+    <aggregated_zookeeper_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></aggregated_zookeeper_log>
+    <zookeeper_connection_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></zookeeper_connection_log>
+    <iceberg_metadata_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></iceberg_metadata_log>
+    <delta_lake_metadata_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></delta_lake_metadata_log>
+    <opentelemetry_span_log><ttl>event_date + INTERVAL 30 DAY DELETE</ttl></opentelemetry_span_log>
 </clickhouse>
