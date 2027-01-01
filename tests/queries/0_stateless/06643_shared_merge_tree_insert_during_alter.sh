@@ -73,8 +73,11 @@ function run()
     create "$table" "$columns"
     sql "INSERT INTO ${table}1 VALUES ${values//WHO/before}"
     insert_during "$table" "VALUES ${values//WHO/during}" "$@"
-    # Also waits for a flush that runs already, if the client has not waited for it.
-    sql "SYSTEM FLUSH ASYNC INSERT QUEUE"
+    # If the client has not waited. With a limit, because the rows never come if they are lost.
+    for _ in {1..60}; do
+        [[ ${#options[@]} == 0 || $(sql "SELECT count() FROM ${table}1 WHERE who = 'during'") == 2 ]] && break
+        sleep 0.5
+    done
     show "$table"
 }
 
@@ -174,4 +177,4 @@ sql "SELECT * FROM error1 ORDER BY ALL"
 # The tables stay. A merge or a mutation in the background would stop at the failpoint of a later test.
 queries=$(sql "SELECT 'CHECK TABLE ' || name || ' SETTINGS check_query_single_value_result = 1; SYSTEM STOP MERGES ' || name || ';'
     FROM system.tables WHERE database = currentDatabase() AND engine = 'SharedMergeTree'")
-sql "$queries" | grep -v '^1$'
+sql "$queries" | sed '/^1$/d'
