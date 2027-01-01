@@ -1100,6 +1100,9 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteStep(const Joined 
     for (const auto & object : removed)
         confirmed.insert(object.remote_path);
     fiu_do_on(FailPoints::smt_cleaner_first_object_is_refused, { confirmed.erase(step.front().remote_path); });
+    /// Then the answer does not say which object is left.
+    if (!error.empty() && confirmed.size() == step.size())
+        confirmed.clear();
     const size_t sent = step.size();
     std::erase_if(step, [&](const auto & object) { return confirmed.contains(object.remote_path); });
     if (step.empty())

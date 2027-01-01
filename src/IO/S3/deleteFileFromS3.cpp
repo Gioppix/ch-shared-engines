@@ -280,6 +280,7 @@ void deleteFilesFromS3(
                     UnorderedSetWithMemoryTracking<std::string_view> removed_keys;
                     String not_found_keys;
                     std::exception_ptr other_error;
+                    bool has_error_without_key = false;
 
                     for (const auto & chunk : current_chunk)
                     {
@@ -300,7 +301,7 @@ void deleteFilesFromS3(
                         }
                         else
                         {
-                            non_existing_keys.erase(err.GetKey());
+                            has_error_without_key |= !non_existing_keys.erase(err.GetKey());
 
                             if (!other_error)
                                 other_error = std::make_exception_ptr(
@@ -309,7 +310,8 @@ void deleteFilesFromS3(
                         }
                     }
 
-                    if (!non_existing_keys.empty() && successful_keys)
+                    /// It can be about any of the keys, so none of them is known to be removed.
+                    if (!has_error_without_key && !non_existing_keys.empty() && successful_keys)
                     {
                         for (const auto & key : non_existing_keys)
                             successful_keys->emplace_back(key);
