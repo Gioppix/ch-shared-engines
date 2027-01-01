@@ -162,6 +162,10 @@ namespace DB
     REGULAR(smt_dropped_table_throw_after_index) \
     REGULAR(smt_dropped_table_throw_after_chain) \
     REGULAR(smt_dropped_table_throw_after_marker) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_announcement) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_deletion) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_last_objects) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_finish) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_requested_round) \
     REGULAR(smt_cleaner_many_entries_is_ten) \

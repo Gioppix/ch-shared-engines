@@ -5,6 +5,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
 
 #include <Common/Exception.h>
+#include <Common/FailPoint.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/ZooKeeper/KeeperException.h>
@@ -24,6 +25,11 @@ namespace ErrorCodes
     extern const int CORRUPTED_DATA;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
+}
+
+namespace FailPoints
+{
+    extern const char smt_cleaner_pause_before_announcement[];
 }
 
 using namespace SharedMergeTree;
@@ -630,6 +636,7 @@ SharedMergeTreeKeeper::CleaningPlan SharedMergeTreeKeeper::beginCleaning(
         if (result.list.uids.size() == being_deleted.size())
             return result;
 
+        FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_before_announcement);
         /// Without the check of the record, a slow cleaner could add a part that nobody ever removes from the list.
         Requests ops{checkMarker(joined)};
         for (const auto & record : result.records)

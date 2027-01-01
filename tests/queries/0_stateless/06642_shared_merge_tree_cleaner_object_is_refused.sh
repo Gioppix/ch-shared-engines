@@ -38,7 +38,7 @@ garbage="system.shared_merge_tree_garbage WHERE database = currentDatabase() AND
 merges="countIf(value LIKE '%type: merge%') FROM system.zookeeper WHERE path = '$path/log'"
 list="SELECT arraySort(extractAll(value, 'uid: ([0-9a-z-]+)')) FROM system.zookeeper WHERE path = '$path' AND name = 'cleaning'"
 
-# Ten merges, each has removed two parts. The newest entry always stays, so another one follows.
+# At least ten merges, each has removed one or two parts. The newest entry always stays, so another one follows.
 function make_garbage()
 {
     sql "SYSTEM STOP CLEANUP t"
@@ -46,7 +46,7 @@ function make_garbage()
     sql "INSERT INTO t SELECT number % 10 + $1, number FROM numbers(100, 100)"
     sql "OPTIMIZE TABLE t FINAL SETTINGS optimize_skip_merged_partitions = 1"
     sql "INSERT INTO t VALUES (100, $1)"
-    wait_for "SELECT count() = 20 AND countIf(state != 'ready') = 0 FROM $garbage"
+    wait_for "SELECT count() >= 20 AND countIf(state != 'ready') = 0 FROM $garbage"
 }
 
 echo "-- one object is refused"

@@ -44,6 +44,9 @@ namespace FailPoints
     extern const char smt_cleaner_one_record_in_batch[];
     extern const char smt_cleaner_pause_after_entry[];
     extern const char smt_cleaner_pause_after_requested_round[];
+    extern const char smt_cleaner_pause_before_deletion[];
+    extern const char smt_cleaner_pause_before_finish[];
+    extern const char smt_cleaner_pause_before_last_objects[];
     extern const char smt_cleaner_request_for_many_objects_fails[];
     extern const char smt_finish_cleaning_zk_fail_after_op[];
     extern const char smt_slow_deletion_of_objects[];
@@ -1020,6 +1023,7 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeBatch(
         bool is_finished = true;
         if (!plan.records.empty())
         {
+            FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_before_deletion);
             outcome = deleteObjects(current, held, plan);
             if (outcome == Outcome::Stop)
                 return Outcome::Stop;
@@ -1032,6 +1036,7 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeBatch(
                     for (const auto & dep : part.deps)
                         holding.referenced.erase(dep.uid);
 
+            FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_before_finish);
             if (!tryWrite(current, [&]
                 {
                     is_finished = current.table->finishCleaning(*current.keeper, current.epoch, plan);
@@ -1132,6 +1137,8 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(
     /// The object with the highest number can be the manifest, which names all others of its part. So it goes when they are gone.
     for (const bool is_last : {false, true})
     {
+        if (is_last)
+            FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_before_last_objects);
         for (size_t i = 0; i < plan.records.size(); ++i)
         {
             for (const auto & part : plan.records[i].unreferenced)
