@@ -64,7 +64,7 @@ function show_writers()
 {
     sql "SYSTEM FLUSH LOGS text_log"
     sql "SELECT arrayCompact(groupArray(replica)) FROM (SELECT extract(logger_name, '[.]t_([12]) ') AS replica FROM system.text_log
-        WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 1 HOUR AND logger_name LIKE '%' || currentDatabase() || '.t_%(SharedMergeTreeRecovery)'
+        WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND logger_name LIKE '%' || currentDatabase() || '.t_%(SharedMergeTreeRecovery)'
             AND message LIKE 'The object storage has the state base-%' ORDER BY event_time_microseconds)"
 }
 
