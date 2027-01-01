@@ -9,6 +9,7 @@
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreePartsUpdater.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
+#include <Storages/SharedMergeTree/applyAlters.h>
 #include <Storages/StorageSharedMergeTree.h>
 #include <Common/CurrentMemoryTracker.h>
 #include <Common/CurrentMetrics.h>
@@ -68,6 +69,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 max_delay_to_insert;
     extern const MergeTreeSettingsUInt64 min_delay_to_insert_ms;
     extern const MergeTreeSettingsUInt64 replicated_deduplication_window;
+    extern const MergeTreeSettingsBool share_nested_offsets;
 }
 
 namespace FailPoints
@@ -142,6 +144,7 @@ SharedMergeTreeSink::SharedMergeTreeSink(
         static_cast<double>(context->getSettingsRef()[Setting::insert_keeper_fault_injection_probability]),
         context->getSettingsRef()[Setting::insert_keeper_fault_injection_seed],
         /*zookeeper=*/ nullptr, "SharedMergeTreeSink", storage.log.load()))
+    , target_metadata(metadata_snapshot)
 {
     try
     {
@@ -272,15 +275,28 @@ void SharedMergeTreeSink::consume(Chunk & chunk)
 bool SharedMergeTreeSink::upload(NewPart & new_part)
 {
     /// If this is not the first part of the block, the last one goes before its attempt, which deletes the objects.
+    if (new_part.temp_part)
+        new_part.temp_part->cancel();
     new_part.temp_part.reset();
     new_part.attempt.reset();
+
+    /// The writer adds columns to its block, can merge the rows, and takes the partition away. So it gets a copy, which shares the columns: the
+    /// rows can be needed again. The tokens always belong to the rows as they were sent.
+    BlockWithPartition block = new_part.block;
+    if (target_metadata == metadata_snapshot)
+        block.block = std::make_shared<Block>(*new_part.block.block);
+    else
+        block = applyAlters(
+            new_part.block, alters, target_metadata, (*storage.getSettings())[MergeTreeSetting::share_nested_offsets], storage.getContext(), context);
+    new_part.metadata = target_metadata;
+
     /// The epoch is the one from the beginning of the upload. If it is closed before the commit, the commit is refused.
     const auto joined = waitUntilJoined();
     VectorWithMemoryTracking<std::pair<String, String>> extra_files;
     if (joined->table->hasRecovery())
         extra_files.emplace_back(InsertTokens::file_name, serializeRecord(InsertTokens{getTokens(new_part), {}}));
     new_part.temp_part = storage.writer.writeTempPart(
-        new_part.block, metadata_snapshot, context, /*may_have_leftover=*/ true, /*defer_fsync=*/ false, /*txn=*/ nullptr,
+        block, target_metadata, context, /*may_have_leftover=*/ true, /*defer_fsync=*/ false, /*txn=*/ nullptr,
         [&](const String & directory) { new_part.attempt = storage.startPart(joined, 'i', directory); }, std::move(extra_files));
     return new_part.temp_part->part != nullptr;
 }
@@ -313,11 +329,15 @@ void SharedMergeTreeSink::finishDelayedParts()
             ProfileEventsScope counters_scope(&new_part.counters);
             const UInt64 max_bytes = storage.getMaxBytesOfSmallFiles();
 
-            /// Each time the rows of at least one token are removed.
+            /// Each time the rows of at least one token are removed, or another `ALTER` was committed.
             while (true)
             {
                 if (query_status)
                     query_status->checkTimeLimit();
+
+                /// After `Altered`, also if it was another part of this insert. Keeper would refuse this one too.
+                if (new_part.metadata != target_metadata && !upload(new_part))
+                    break;
 
                 new_part.attempt->keepSmallFiles(*new_part.temp_part->part, max_bytes);
                 /// `finalize` drops it if it also has the columns `_block_number` and `_block_offset`, so that it is read from the files
@@ -334,8 +354,9 @@ void SharedMergeTreeSink::finishDelayedParts()
                     is_committed = true;
                     break;
                 }
-                if (!removeDuplicates(new_part, std::get<Strings>(result)) || !upload(new_part))
-                    break;
+                if (const auto * duplicates = std::get_if<Strings>(&result))
+                    if (!removeDuplicates(new_part, *duplicates) || !upload(new_part))
+                        break;
             }
         }
         new_part.elapsed_ns += watch.elapsed();
@@ -610,7 +631,7 @@ SharedMergeTreeSession::JoinedPtr SharedMergeTreeSink::waitUntilJoined() const
     return joined;
 }
 
-std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
+std::variant<Int64, Strings, SharedMergeTreeSink::Altered> SharedMergeTreeSink::commit(NewPart & new_part)
 {
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSink::commit");
     auto & part = new_part.temp_part->part;
@@ -618,7 +639,7 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     const auto uid = attempt.uid();
     const auto tokens = getTokens(new_part);
 
-    part->setTTLHashes(storage.getTTLHashes(*metadata_snapshot));
+    part->setTTLHashes(storage.getTTLHashes(*new_part.metadata));
     auto record = attempt.makeRecord(*part);
     const auto small_files = attempt.takeSmallFiles();
 
@@ -645,6 +666,7 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
     /// After Keeper has refused a request because of a token, each request needs a new look at the tokens.
     bool has_token_conflict = false;
     Strings duplicates;
+    bool is_altered = false;
     auto retries = createRetries("SharedMergeTreeSink::commit");
     try
     {
@@ -696,6 +718,11 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
                 sequence = *committed;
                 return;
             }
+            if (std::get<Refusal>(result) == Refusal::Columns)
+            {
+                is_altered = true;
+                return;
+            }
             /// Not an error of Keeper, so it does not count. Each time, another statement has made progress.
             if (std::get<Refusal>(result) == Refusal::BlockNumber)
             {
@@ -735,12 +762,10 @@ std::variant<Int64, Strings> SharedMergeTreeSink::commit(NewPart & new_part)
         throw;
     }
 
+    if (is_altered)
+        return Altered{};
     if (!duplicates.empty())
-    {
-        /// The writer has moved it into the part. The other rows need it again.
-        new_part.block.partition = MergeTreePartition(part->partition.value);
         return duplicates;
-    }
 
     may_be_committed = true;
     storage.updater->acknowledge(*sequence, uid, SharedMergeTreePartsUpdater::Durability::Keeper);
@@ -859,19 +884,30 @@ std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
         insert.reset();
         const auto refused_version = checked_metadata_version.value_or(record.metadata_version);
         const auto query_status = context->getProcessListElement();
-        checked_metadata_version = storage.getMetadataVersionForCommit(joined_ptr, *metadata_snapshot, [&]
+        auto changed = storage.getChangedStructure(joined_ptr, *new_part.metadata, [&]
         {
             if (query_status)
                 query_status->checkTimeLimit();
         });
+        const auto version = changed.metadata->getMetadataVersion();
         /// An `ALTER` changes the node together with the log, so by now the version is a higher one. Otherwise somebody else has changed the
         /// node, and every further try would be refused too.
-        if (*checked_metadata_version == refused_version)
+        if (version == refused_version)
             throw Coordination::Exception(refused.code,
                 "Keeper has refused it at the path {}, but the log has no newer structure than the version {}", refused.path, refused_version);
-        LOG_DEBUG(storage.log, "The table was altered while the part {} was written. It is committed with the metadata version {}",
-            part->name, *checked_metadata_version);
-        return Refusal::Metadata;
+        if (!changed.alters)
+        {
+            checked_metadata_version = version;
+            LOG_DEBUG(storage.log, "The table was altered while the part {} was written. It is committed with the metadata version {}", part->name, version);
+            return Refusal::Metadata;
+        }
+
+        /// Keeper has refused the part as a whole, and this is known for sure. So its rows can be sent again, with the same tokens.
+        LOG_INFO(storage.log, "The table was altered while the part {} was written. Its rows are written again with the metadata version {}", part->name, version);
+        target_metadata = std::move(changed.metadata);
+        alters.insert(alters.end(), changed.alters->begin(), changed.alters->end());
+        checked_metadata_version.reset();
+        return Refusal::Columns;
     }
     throw Coordination::Exception(refused.code, "Keeper has refused it at the path {}", refused.path);
 }

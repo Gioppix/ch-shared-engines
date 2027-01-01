@@ -62,10 +62,24 @@ void SharedMergeTreeMutations::forget(const String & id)
             by_partition.erase(in_partition);
     }
     if (it->second->isAlterMutation())
+    {
         --alter_mutations;
+        forgotten_alter = std::max(forgotten_alter, it->second->alter_version);
+    }
     else
         clear_mutations -= hasDropOrRename(*it->second);
     by_id.erase(it);
+}
+
+std::optional<MutationCommands> SharedMergeTreeMutations::getCommandsOfAlters(Int32 after, Int32 until) const
+{
+    if (after < forgotten_alter)
+        return {};
+    MutationCommands result;
+    for (const auto & [_, entry] : by_id)
+        if (entry->isAlterMutation() && entry->alter_version > after && entry->alter_version <= until)
+            result.insert(result.end(), entry->commands.begin(), entry->commands.end());
+    return result;
 }
 
 Int64 SharedMergeTreeMutations::getCurrentMutationVersion(const String & partition, Int64 data_version) const

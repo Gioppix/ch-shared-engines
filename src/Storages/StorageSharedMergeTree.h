@@ -347,9 +347,16 @@ private:
         const CheckCancelled & check_cancelled) const;
     /// For `alter_sync = 2`: until all replicas that are alive have applied the entry.
     void waitForActiveReplicas(Int64 entry, const CheckCancelled & check_cancelled) const;
-    /// For a part that was written with `written_with`, if the table was altered since. Returns the version with which it can be
-    /// committed all the same, or throws.
-    Int32 getMetadataVersionForCommit(
+    struct ChangedStructure
+    {
+        StorageMetadataPtr metadata;
+        /// Nothing if the part is as good as every older one. Then it can be committed with the version of `metadata`. Otherwise its rows have
+        /// to be written again, and this is what the `ALTER`s have done to their columns, see `applyAlters`. That can be nothing at all.
+        std::optional<MutationCommands> alters;
+    };
+    /// For a part that was written with `written_with`, if Keeper has refused it because the table was altered since. Throws if nobody knows any
+    /// more what has happened to the columns.
+    ChangedStructure getChangedStructure(
         const SharedMergeTreeSession::JoinedPtr & joined, const StorageInMemoryMetadata & written_with, const CheckCancelled & check_cancelled);
 
     /// What this server knows about a mutation besides its text. Each server finds it out for itself.
