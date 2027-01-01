@@ -3068,6 +3068,33 @@ class AuditTest(unittest.TestCase):
         times = {f"recovery/{INC}/generation-0000000001": 10} | (times or {})
         return self.audit(creation_ids={"/t/deduplication_hashes/p_7": 0}, times=times)
 
+    def check_mutations_taken_over(self, first):
+        """The part of block 1 is gone. Only a mutation in the first state for this block can be the reason."""
+        lost = "no part or void for token blocks [1] in /t/p"
+        reason = "no part for token blocks [1] in /t/p, a mutation"
+        head = "format version: 1\ncreate time: 2027-01-01 00:00:00\nsource replica: r\nblock numbers count: "
+        for blocks, is_reason in (
+            (["1\np\t2\n"], True),
+            (["2\no\t1\np\t7\n"], True),
+            (["1\np\t2\n", "1\np\t1\n"], True),
+            (["1\np\t1\n"], False),
+            (["1\no\t7\n"], False),
+            (["0\n"], False),
+        ):
+            texts = [f"{head}{numbers}commands: (DELETE WHERE a = 1)\nalter version: -1" for numbers in blocks]
+            escaped = [text.replace("\n", "\\n").replace("\t", "\\t") for text in texts]
+            mutations = "".join(f"mutation: {number:010d}\t{text}\n" for number, text in enumerate(escaped))
+            changed = altered(self.objects[first], (b"\npartition: p", f"\n{mutations}partition: p".encode()))
+            with self.subTest(blocks=blocks), patch.dict(self.objects, {first: changed}):
+                errors = self.audit_recovered()[1]
+                (self.assertNotIn if is_reason else self.assertIn)(lost, errors)
+                (self.assertIn if is_reason else self.assertNotIn)(reason, self.output.getvalue())
+        # An unknown text must not switch the rule off.
+        unknown = b"\nmutation: 0000000000\tcommands: DELETE\\n\npartition: p"
+        changed = altered(self.objects[first], (b"\npartition: p", unknown))
+        with patch.dict(self.objects, {first: changed}):
+            self.assertRaisesRegex(Exception, "invalid 'commands: DELETE", self.audit_recovered)
+
     def test_recovered_table(self):
         lost, first = self.recover()
         self.assertEqual(self.audit_recovered(), (0, ""))
@@ -3123,6 +3150,7 @@ class AuditTest(unittest.TestCase):
         nodes = {path: data for path, data in self.nodes.items() if path != "/t/parts/p_1_1_1"}
         with patch.dict(self.nodes, nodes, clear=True):
             self.assertIn("no part or void for token blocks [1] in /t/p", self.audit_recovered()[1])
+            self.check_mutations_taken_over(first)
 
         # Only the nodes of the table were lost, so its root still has a reference of it.
         with patch.dict(self.nodes, {f"/root/refs/{UID}/{EPOCH}-c9": f"T: /t\nincarnation: {INC}\nown blobs: 1\nown bytes: 4\n"}):
