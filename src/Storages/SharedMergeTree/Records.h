@@ -102,9 +102,9 @@ struct TableObject
 struct Format
 {
     /// The table writes its state to the object storage, so that it can be recovered without Keeper, see `RECOVERY.md`.
-    /// The formats of a recovered table are not complete, and a server of this version would take the later ones for damage. So the name says
-    /// `draft`, and `recovery` stays free: the last change to these formats takes it, and every server from before refuses such a table.
-    static constexpr std::string_view recovery = "recovery draft";
+    /// While these formats were not complete, the name was `recovery draft`. This version refuses such a table, and versions from that time
+    /// refuse this name.
+    static constexpr std::string_view recovery = "recovery";
     /// The table can have patch parts. The first lightweight `UPDATE` adds this, see `SharedMergeTreeKeeper::enableLightweightUpdates`.
     static constexpr std::string_view lightweight_updates = "lightweight updates";
 

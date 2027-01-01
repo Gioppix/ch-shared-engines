@@ -19,6 +19,12 @@ function sql()
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
 
+# The state in the directory $1 that counts: the newest base or, without one, the first state. The one before it stays, too.
+function get_newest_state()
+{
+    sql "SELECT _file FROM s3('$1/{first,base}-*', 'clickhouse', 'clickhouse', 'One') ORDER BY toInt64(splitByChar('-', _file)[3]) DESC, _file LIMIT 1"
+}
+
 # The directory of a table with these objects, for the table function `s3`.
 function get_directory()
 {
@@ -33,7 +39,7 @@ function show_definitions()
     sql "SELECT extract(_file, '^[a-z]+'), extract(line, 'CREATE TABLE [^ ]*[.]([a-z]+) '), extract(line, 'recovery_period_seconds = ([0-9]+)'),
             countSubstrings(line, '[HIDDEN]') > 0, countSubstrings(line, 'the_secret'), countSubstrings(line, 'SELECT'), line LIKE '%a comment%',
             countSubstrings(line, 'old_parts_lifetime = 77')
-        FROM s3('$1/{first,base}-*', 'clickhouse', 'clickhouse', 'LineAsString') WHERE line LIKE 'definition: %' ORDER BY _file"
+        FROM s3('$1/$(get_newest_state "$1")', 'clickhouse', 'clickhouse', 'LineAsString') WHERE line LIKE 'definition: %'"
 }
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
@@ -51,13 +57,15 @@ sql "RENAME TABLE ordinary TO renamed"
 sql "ALTER TABLE renamed MODIFY SETTING old_parts_lifetime = 77"
 sql "ALTER TABLE renamed ADD COLUMN v UInt64"
 for _ in {1..300}; do
-    [[ $(sql "SELECT countIf(_file LIKE 'base-%'), countIf(_file NOT LIKE 'base-%')
-        FROM s3('$directory/{first,delta,base}-*', 'clickhouse', 'clickhouse', 'One') FORMAT CSV") == "1,0" ]] && break
+    # The last statement has returned, so its delta is there.
+    [[ $(sql "SELECT maxIf(position, kind = 'base') > maxIf(position, kind = 'delta')
+        FROM (SELECT splitByChar('-', _file)[1] AS kind, toInt64(splitByChar('-', _file)[3]) AS position
+            FROM s3('$directory/{delta,base}-*', 'clickhouse', 'clickhouse', 'One'))") == 1 ]] && break
     sleep 0.1
 done
 sql "SYSTEM DISABLE FAILPOINT smt_recovery_write_base_always"
 show_definitions "$directory"
-sql "SELECT countIf(line LIKE 'columns: %v% UInt64%') > 0 FROM s3('$directory/base-*', 'clickhouse', 'clickhouse', 'LineAsString')"
+sql "SELECT countIf(line LIKE 'columns: %v% UInt64%') > 0 FROM s3('$directory/$(get_newest_state "$directory")', 'clickhouse', 'clickhouse', 'LineAsString')"
 
 echo "-- a statement with a secret"
 # The disk is another one than the one of the server, but it has the same objects.

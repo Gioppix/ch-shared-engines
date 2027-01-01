@@ -2,6 +2,9 @@
 
 #include <Core/BackgroundSchedulePool.h>
 #include <Core/Settings.h>
+#include <DataTypes/NestedUtils.h>
+#include <Databases/DDLDependencyVisitor.h>
+#include <Databases/DDLLoadingDependencyVisitor.h>
 #include <Databases/DatabaseOnDisk.h>
 #include <Databases/DatabaseReplicated.h>
 #include <Databases/DatabaseReplicatedHelpers.h>
@@ -26,6 +29,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/checkAlterOfDerivedData.h>
+#include <Storages/SharedMergeTree/checkColumnsBesideNested.h>
 #include <Storages/Statistics/Statistics.h>
 #include <base/sleep.h>
 #include <Common/assert_cast.h>
@@ -109,6 +113,19 @@ Strings getTTLs(const StorageInMemoryMetadata & metadata)
     return result;
 }
 
+/// `prepare` puts the column in the place of a subcolumn. But the codec has to be checked with the type of the subcolumn.
+AlterCommands getCommandsToValidate(AlterCommands commands)
+{
+    for (auto & command : commands)
+    {
+        if (command.subcolumn_name.empty())
+            continue;
+        command.column_name = Nested::concatenateName(command.column_name, command.subcolumn_name);
+        command.subcolumn_name.clear();
+    }
+    return commands;
+}
+
 /// Whether an `ALTER` of an existing column can change which values a mutation reads from it. Only what is listed here cannot, so that
 /// nothing is forgotten.
 bool canChangeValues(ColumnDescription before, ColumnDescription after)
@@ -161,6 +178,8 @@ void StorageSharedMergeTree::checkAlterIsPossible(const AlterCommands & commands
         != (*old_settings)[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds())
         checkLifetimeWithRecovery(*new_settings);
     SharedMergeTree::checkAlterOfDerivedData(commands, *old_metadata, new_metadata, query_context);
+    if ((*old_settings)[MergeTreeSetting::share_nested_offsets])
+        SharedMergeTree::checkColumnsBesideNested(commands, *old_metadata, new_metadata);
 
     /// The disk is a part of the table: all replicas have to use the same object storage.
     if ((*new_settings)[MergeTreeSetting::storage_policy].value != (*old_settings)[MergeTreeSetting::storage_policy].value
@@ -218,6 +237,19 @@ void StorageSharedMergeTree::checkDefinitionInDatabase(const StorageInMemoryMeta
         "or the table was altered outside of the database. This statement would remove the missed change from the definition, too, and a new shard would never get it. First repeat the missed "
         "ALTER with IF NOT EXISTS or IF EXISTS on a server of a shard that has it. The definition of the database: {}. The one of this shard: {}",
         table_id.getNameForLogs(), getReplicatedDatabaseShardName(database), stored->formatForErrorMessage(), own->formatForErrorMessage());
+}
+
+void StorageSharedMergeTree::checkDependencies(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const
+{
+    const auto table_id = getStorageID();
+    const auto name = table_id.getQualifiedName();
+    const auto definition = DatabaseCatalog::instance().getDatabase(table_id.database_name)->getCreateTableQuery(table_id.table_name, query_context);
+    applyMetadataChangesToCreateQuery(definition, metadata, query_context);
+    /// As in `writeDefinition`, where the current database is the one of the server.
+    const auto context = getContext();
+    const auto referential = getDependenciesFromCreateQuery(context, name, definition, context->getCurrentDatabase()).dependencies;
+    const auto loading = getLoadingDependenciesFromCreateQuery(context, name, definition);
+    DatabaseCatalog::instance().checkTableCanBeAddedWithNoCyclicDependencies(name, referential, loading);
 }
 
 void StorageSharedMergeTree::alterLocally(
@@ -330,7 +362,7 @@ void StorageSharedMergeTree::alterSchema(
             old_metadata->getMetadataVersion(), checked_metadata->getMetadataVersion());
     /// With `enable_shared_storage_snapshot_in_query = 0` the query keeps no metadata, so both are the same, whatever the interpreter has seen.
     /// The commit checks that it is still this version.
-    commands.validate(shared_from_this(), query_context);
+    getCommandsToValidate(commands).validate(shared_from_this(), query_context);
     checkAlterIsPossible(commands, query_context);
 
     /// Both keep that they are prepared.
@@ -389,6 +421,7 @@ void StorageSharedMergeTree::alterSchema(
         const auto change = getMetadataWithSchema(schema, old_metadata);
         checkDefinition(change.metadata, *settings);
         checkMetadataDoesNotExceedMaxQuerySize(getStorageID(), change.metadata, query_context);
+        checkDependencies(change.metadata, query_context);
         if (changesDefinitionInDatabase(query_context))
         {
             checkDefinitionInDatabase(*old_metadata, query_context);
@@ -855,23 +888,28 @@ void StorageSharedMergeTree::writeDefinition()
     definition_task->scheduleAfter(definition_retry_ms);
 }
 
-Int32 StorageSharedMergeTree::getMetadataVersionForCommit(
+StorageSharedMergeTree::ChangedStructure StorageSharedMergeTree::getChangedStructure(
     const SharedMergeTreeSession::JoinedPtr & joined, const StorageInMemoryMetadata & written_with, const CheckCancelled & check_cancelled)
 {
     updater->waitForHead(joined, check_cancelled);
+    /// In this order, because the updater shows a mutation before the structure of its `ALTER`.
     const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
-    /// One number decides, and not the difference of the structures: after `DROP COLUMN c` and `ADD COLUMN c` they are equal, but readers
+    ChangedStructure result{.metadata = current, .alters = {}};
+    auto alters = updater->getMutations()->getCommandsOfAlters(written_with.getMetadataVersion(), result.metadata->getMetadataVersion());
+    /// But `activate` shows the structure first. If it had run between the two lines above, an `ALTER` could be missing here unnoticed.
+    updater->checkCurrent(joined);
+    if (!alters)
+        throw Exception(ErrorCodes::METADATA_MISMATCH,
+            "Columns of the table were changed during the insert, and the mutation that did it is not known any more. Repeat the query");
+
+    /// The commands decide, and not the difference of the structures: after `DROP COLUMN c` and `ADD COLUMN c` they are equal, but readers
     /// apply the mutation of the first one to every part that was written before it. And the mutation itself never reaches this part, because
     /// its block number is higher.
-    if (written_with.getMetadataVersion() < updater->getMutations()->getAltered())
-        throw Exception(ErrorCodes::METADATA_MISMATCH,
-            "Columns of the table were changed while the query was running. Repeat the query");
-    /// Otherwise the part is as good as every older one, except that nobody would apply a new TTL to it, and rows can have been removed by
+    /// Without any, the part is as good as every older one, except that nobody would apply a new TTL to it, and rows can have been removed by
     /// the old one.
-    if (getTTLs(written_with) != getTTLs(*current))
-        throw Exception(ErrorCodes::METADATA_MISMATCH,
-            "The TTL of the table was changed while the query was running. Repeat the query");
-    return current->getMetadataVersion();
+    if (!alters->empty() || getTTLs(written_with) != getTTLs(*result.metadata))
+        result.alters = std::move(alters);
+    return result;
 }
 
 }

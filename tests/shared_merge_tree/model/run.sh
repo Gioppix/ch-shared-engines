@@ -41,6 +41,18 @@ if [[ ${3-} == --recovery-only ]]; then
     check SkipVersion 12 'Invariant Healthy is violated'
     check NoRelist 12 'Invariant Healthy is violated'
 
+    model=ValidateLoad
+    check None 0 'Model checking completed. No error has been found.'
+    check None 0 'Model checking completed. No error has been found.' Fault ValidateLoadThree
+    check BeginAgain 13 'Action property Steady is violated'
+    check AccuseAtOnce 12 'Invariant Healthy is violated'
+    check TrustVersion 12 'Invariant Complete is violated'
+    check NoCompare 12 'Invariant Complete is violated'
+    check LateLimit 12 'Invariant Complete is violated' Fault ValidateLoadThree
+    check PassedProbe 12 'Invariant NoPassed is violated'
+    check InsideProbe 12 'Invariant NoInside is violated'
+    check AlarmProbe 12 'Invariant NoAlarm is violated'
+
     model=ActivateChain
     check None 0 'Model checking completed. No error has been found.'
     check LatestCandidate 12 'Invariant I22 is violated'
@@ -51,6 +63,27 @@ if [[ ${3-} == --recovery-only ]]; then
     check NoTable 12 'Invariant RightTable is violated'
     check NameOnly 12 'Invariant RightTable is violated'
     check NoGeneration 12 'Invariant RightTable is violated'
+
+    model=OldKeeper
+    check None 0 'Model checking completed. No error has been found.'
+    check None 0 'Model checking completed. No error has been found.' Fault OldKeeperJoin
+    check None 0 'Model checking completed. No error has been found.' Fault OldKeeperInsert
+    check None 12 'Invariant NeverDeletes is violated' Fault OldKeeperReach
+    check None 12 'Invariant NeverDeletes is violated' Fault OldKeeperJoinReach
+    check NoProof 12 'Invariant KeepsClaim is violated'
+    check CompareNumbers 12 'Invariant KeepsClaim is violated'
+    check LookAtNext 12 'Invariant KeepsClaim is violated'
+    check Rewrite 12 'Invariant KeepsClaim is violated'
+    check ProofOutlivesSession 12 'Invariant KeepsClaim is violated'
+    check AnyKnownMark 12 'Invariant KeepsClaim is violated'
+    check MarkIsThere 12 'Invariant KeepsClaim is violated'
+    check KeeperFirst 12 'Invariant NoFalseAlarm is violated'
+    check DoubtIsAlarm 12 'Invariant NoFalseAlarm is violated'
+    check NoWait 12 'Invariant KeepsTable is violated' Fault OldKeeperJoin
+    check NoComparison 12 'Invariant KeepsTable is violated' Fault OldKeeperJoin
+    check AnswerInNextSession 12 'Invariant KeepsTable is violated' Fault OldKeeperJoin
+    check DiscardInNextSession 12 'Invariant ObjectsAreThere is violated' Fault OldKeeperInsert
+    check SweepWithoutComparison 12 'Invariant ObjectsAreThere is violated' Fault OldKeeperInsert
 
     model=Successor
     check None 0 'Model checking completed. No error has been found.'
@@ -65,7 +98,8 @@ if [[ ${3-} == --recovery-only ]]; then
     check ByPosition 12 'Invariant SelectedBase is violated'
     check FirstHop 12 'Invariant I31 is violated'
     check EarlyDelete 12 'Invariant Frozen is violated'
-    check NoRetry 13 'Temporal property EventuallyOwned was violated'
+    # It violates both temporal properties, and TLC reports the one that it finds first, so the configuration has only one of them.
+    check NoRetry 13 'Temporal property EventuallyOwned was violated' Fault SuccessorOwned
     check MissEnd 13 'Temporal property EventuallyPublished was violated'
     check StopOnDecision 13 'Temporal property EventuallyPublished was violated'
 
@@ -558,10 +592,14 @@ check Overwrite 12 'Invariant Listed is violated'
 check NoPublishVersion 12 'Invariant Listed is violated'
 check NoFinishVersion 12 'Invariant Listed is violated'
 check NoRecord 12 'Invariant Backed is violated'
+check OneRecord 12 'Invariant Backed is violated'
+check FinishAll 12 'Invariant Tracked is violated'
+check ForgetRefused 12 'Invariant Listed is violated'
 check NoPublishMarker 12 'Invariant Backed is violated'
 check NoFinishMarker 12 'Invariant NewTable is violated'
 check RetireProbe 12 'Invariant NoRetireWitness is violated'
 check RetryProbe 12 'Invariant NoRetryWitness is violated'
+check PartProbe 12 'Invariant NoPartWitness is violated'
 
 model=AlterOrder
 check None 0 'Model checking completed. No error has been found.'

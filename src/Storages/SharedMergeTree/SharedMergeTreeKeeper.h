@@ -5,6 +5,7 @@
 #include <Storages/SharedMergeTree/RecoveryState.h>
 #include <Storages/MergeTree/MergeTreeCommittingBlock.h>
 
+#include <Common/Exception.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <variant>
 
 
@@ -42,6 +44,20 @@ public:
 private:
     String partition;
     Int64 base;
+};
+
+/// Keeper has lost an entry of the log that the object storage still needs: a later one was committed. It does not come back by itself.
+class LostLogEntryException : public Exception
+{
+public:
+    using Exception::Exception;
+
+    LostLogEntryException * clone() const override { return new LostLogEntryException(*this); }
+    void rethrow() const override { throw *this; } /// NOLINT(bugprone-exception-copy-constructor-throws,cert-err60-cpp)
+
+private:
+    const char * name() const noexcept override { return "DB::LostLogEntryException"; }
+    const char * className() const noexcept override { return "DB::LostLogEntryException"; }
 };
 
 /// One table incarnation. A caller supplies the same session throughout an operation.
@@ -188,8 +204,8 @@ public:
     String newEpoch(const zkutil::ZooKeeper & keeper, const UUID & random = UUIDHelpers::generateV4()) const;
 
     /// For a table that was opened with the state `starting`, after its generation has got a first state in the object storage. Nobody
-    /// joins before. If somebody else was faster, nothing changes. Open the table again in both cases.
-    void setRecoveryOn(zkutil::ZooKeeper & keeper, const OpenResult & opened, Int64 position, const String & id) const;
+    /// joins before, so the position stays the one of this state. If somebody else was faster, nothing changes. Open the table again in both cases.
+    void setRecoveryOn(zkutil::ZooKeeper & keeper, const OpenResult & opened) const;
 
     /// `T/recovery` and the entries of the log after its position.
     struct RecoveryLog
@@ -211,13 +227,32 @@ public:
         /// Without the entry of the drop itself.
         DroppedTable,
     };
+    /// What the caller expects to find. If it is right, one request is enough. If it is wrong, the result is right nevertheless. The reading
+    /// ends with `last_entry` or some entries later, also if there are more. If it is not after the position, it does not count.
+    struct ExpectedRecoveryLog
+    {
+        Int64 position = 0;
+        Int64 last_entry = 0;
+    };
     /// Reads one entry after the other until the limit, or until `last_entry` if it is given. `T/replaced` is read together with the last
     /// ones, so if it did not exist, all of them are from before. `marker_czxid` is the one of the table that was opened.
+    /// If an entry is lost, this returns the ones before it. Without any, or with `last_entry`, it throws `LostLogEntryException`, but only
+    /// if a later one is in the same request.
     RecoveryLog readRecoveryLog(
         zkutil::ZooKeeper & keeper, Int64 marker_czxid, size_t max_bytes, std::optional<Int64> last_entry = {},
-        LogOf log_of = LogOf::Table) const;
-    /// When the first entry after `position` was committed, in milliseconds by the clock of Keeper. Nothing if there is none.
-    std::optional<Int64> findTimeOfEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const;
+        LogOf log_of = LogOf::Table, const std::optional<ExpectedRecoveryLog> & expected = {}) const;
+    struct FoundEntry
+    {
+        Int64 number = 0;
+        /// When it was committed, in milliseconds by the clock of Keeper.
+        Int64 time_ms = 0;
+    };
+    /// The first entry after `position`. Nothing if there is none. Nobody removes the entries after the position of `T/recovery`, so if it is
+    /// that one and the next entry is another one, Keeper has lost what was between them. Only then the log is listed, or at its end.
+    std::optional<FoundEntry> findEntryAfter(zkutil::ZooKeeper & keeper, Int64 position) const;
+    /// Throws `LostLogEntryException` if the entry after `position` is missing. Only for a `last` after it that was committed, and after a `sync`.
+    /// Does nothing if `T/recovery` has another position by now, or if the table was dropped or has stopped.
+    void checkHasEntryAfter(zkutil::ZooKeeper & keeper, Int64 marker_czxid, Int64 position, Int64 last) const;
     /// After the object storage has got the entries up to `position`. Returns false if somebody else was faster.
     bool advanceRecovery(
         zkutil::ZooKeeper & keeper, Int64 marker_czxid, const RecoveryLog & read, Int64 position, const String & id,
@@ -327,6 +362,8 @@ public:
         Retry,
         Left,
         Dropping,
+        /// This is the last replica that Keeper knows, and nobody has compared Keeper with the object storage yet. Nothing has changed.
+        NotCompared,
     };
 
     enum class DropAuthor
@@ -344,10 +381,13 @@ public:
 
     /// Only the epoch in `owner` leaves. If the name has another one, the result is `NotOwner`.
     /// On `Retry` the caller must check cancellation and start again from the reads.
+    /// The last replica may only leave if `is_compared`: in this session, Keeper had everything that the object storage has. Otherwise Keeper can
+    /// have lost the other replicas, and the table would be dropped for them too.
     DropResult dropReplica(
         zkutil::ZooKeeper & keeper, const String & replica, const SharedMergeTree::Replica & owner,
         const SharedMergeTree::LogEntry & close, DropAuthor author = DropAuthor::OwnEpoch,
-        std::optional<Observation> observation = {}, const std::optional<String> & local_data_directory = {}) const;
+        std::optional<Observation> observation = {}, const std::optional<String> & local_data_directory = {},
+        bool is_compared = false) const;
 
     /// Complete a drop already committed by the last replica. A cancellation
     /// can interrupt any batch. The next caller starts from the remaining nodes.
@@ -552,8 +592,8 @@ public:
         bool has_error = false;
         /// When somebody has written to the table or discarded something for the last time. Both by the clock of Keeper, in seconds.
         Int64 last_change = 0;
-        /// Then `findOrphans` refuses the table.
-        bool has_recovery = false;
+        /// Then `findOrphans` refuses the table, see `findFeatureWithoutSweep`.
+        std::optional<String> feature_without_sweep;
     };
     SweepTimes readSweepTimes(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
@@ -668,29 +708,37 @@ public:
     /// finds stays garbage forever, but only the same session can begin to clean it.
     GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries, Holding & holding) const;
 
-    /// The division of the parts of one `Garbage`.
+    /// Several `Garbage` that are cleaned together, so that they share the requests.
     struct CleaningPlan
     {
-        Garbage garbage;
-        /// All of their objects can be deleted, the one with the highest number last.
-        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> unreferenced;
-        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> referenced;
-        /// The content and the version of the node `cleaning` that has the unreferenced parts.
+        /// The division of the parts of one `Garbage`.
+        struct Record
+        {
+            Garbage garbage;
+            /// All of their objects can be deleted, the one with the highest number last.
+            VectorWithMemoryTracking<SharedMergeTree::RemovedPart> unreferenced;
+            VectorWithMemoryTracking<SharedMergeTree::RemovedPart> referenced;
+            /// Nodes for references to the unreferenced parts. They are empty now, and nobody can add a reference any more.
+            Strings empty_references;
+        };
+        /// Without the ones that are finished already, and without the ones for which the list has no room now.
+        VectorWithMemoryTracking<Record> records;
+        /// The entries of the log that somebody else has finished.
+        VectorWithMemoryTracking<Int64> finished_entries;
+        /// The content and the version of the node `cleaning` that has the unreferenced parts of all `records`.
         SharedMergeTree::Cleaning list;
         Int32 list_version = 0;
         /// False if all of the parts were announced before.
         bool has_changed_list = false;
-        /// Nodes for references to the unreferenced parts. They are empty now, and nobody can add a reference any more.
-        Strings empty_references;
     };
 
     /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
-    /// Returns nothing if somebody else has finished this record. Throws `ZSESSIONEXPIRED` if another
-    /// session has found it. A write that grows.
-    std::optional<CleaningPlan> beginCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const;
-    /// Only after each object of the unreferenced parts is gone. Returns false if another cleaner
-    /// has changed the list. Then call `beginCleaning` again: the division can be another one by now.
-    /// A write that grows.
+    /// Throws `ZSESSIONEXPIRED` if another session has found one of the records. A write that grows.
+    CleaningPlan beginCleaning(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, std::span<const Garbage> batch) const;
+    /// Only after each object of the unreferenced parts is gone. The caller takes all records out of the plan for which that is not
+    /// proven. They stay in Keeper, and their parts stay in the list. Returns false if another cleaner has changed the list or finished
+    /// one of the records. Then call `beginCleaning` again: the division can be another one by now. A write that grows.
     bool finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const CleaningPlan & plan) const;
     /// Only for `GarbageList::empty_entries`. Needs no lease, and Keeper accepts it also when it is short of memory.
     void removeEntries(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Int64> & entries) const;
@@ -740,6 +788,10 @@ public:
     CompactResult compactClosedEpochs(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     using UIDs = UnorderedSetWithMemoryTracking<String>;
+
+    /// With a feature, places that `findOrphans` does not read can name an object. Returns a feature for which nobody has written down
+    /// which ones these are, and what looks there.
+    static std::optional<String> findFeatureWithoutSweep(const SharedMergeTree::Format & format);
 
     struct Orphans
     {
@@ -891,6 +943,8 @@ public:
         /// and throws while the outcome is unknown. A retry needs a new fence.
         /// Keep a uid, but never reuse a fence id as the next entry's id.
         std::optional<Int64> resolve(zkutil::ZooKeeper & live_session);
+        /// Otherwise `resolve` asks a Keeper that can have started with an older copy of its data since, see `SharedMergeTreePartAttempt`.
+        bool wasSentIn(const zkutil::ZooKeeper & live_session) const { return session.get() == &live_session; }
         /// After `resolve`, like the one of `Committed`. Not set if the entry is gone.
         std::optional<Int64> getSourceSequence() const { return source_sequence; }
         bool mayBeCommitted() const
@@ -1005,6 +1059,7 @@ public:
     public:
         using Commit::send;
         using Commit::resolve;
+        using Commit::wasSentIn;
         using Commit::mayBeCommitted;
         using Commit::fencePath;
         using Commit::blockNumber;
@@ -1215,8 +1270,11 @@ private:
         zkutil::ZooKeeper & keeper, const String & path, const String & root, const String & incarnation,
         bool dropping, const String & replica, OpenResult * result);
     TableState readTable(zkutil::ZooKeeper & keeper, bool dropping = false) const;
-    /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join.
+    /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join, although that can append an
+    /// `empty` entry.
     void checkNotReplaced(Coordination::Requests & ops) const;
+    /// The node that names the parts of the garbage.
+    String recordPath(const Garbage & garbage) const;
     void checkCreation(const Creation & creation) const;
     /// The beginning of the multi that takes the path, for `CREATE` and for a recovery.
     Coordination::Requests preparePath(zkutil::ZooKeeper & keeper, const Creation & creation) const;
@@ -1226,13 +1284,16 @@ private:
     {
         RemoveResult status;
         bool dropping = false;
+        /// See `DropResult::NotCompared`.
+        bool is_not_compared = false;
     };
 
     LeaveResult leave(
         zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch,
         const SharedMergeTree::LogEntry & close, const SharedMergeTree::Replica * owner, const JoinedEpoch * author,
         DropAuthor drop_author = DropAuthor::FreshEpoch, std::optional<Observation> observation = {},
-        const std::optional<String> & local_data_directory = {}, const std::optional<String> & must_not_exist = {}) const;
+        const std::optional<String> & local_data_directory = {}, const std::optional<String> & must_not_exist = {},
+        bool is_compared = false) const;
 
     std::unique_ptr<Commit> allocateNewParts(
         std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const SharedMergeTree::AttemptID & fence,

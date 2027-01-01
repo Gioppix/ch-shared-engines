@@ -527,6 +527,8 @@ std::optional<Int64> SharedMergeTreeMergeTask::resolve(std::unique_ptr<SharedMer
                 {
                     throw Coordination::Exception(Coordination::Error::ZOPERATIONTIMEOUT);
                 });
+                if (!commit->wasSentIn(*joined->keeper))
+                    attempt->setReplyLost();
                 const auto sequence = commit->resolve(*joined->keeper);
                 selected.attempt = std::move(attempt);
                 return sequence;

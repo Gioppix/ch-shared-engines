@@ -68,6 +68,8 @@ FoldedState makeRecoveredState(
     state.id = AttemptID{writer.author, 'f', 0}.toString();
     state.created = writer.created;
     state.replica = writer.replica;
+    /// They belong to the state of the lost table.
+    state.extensions.clear();
     /// Nothing below the new incarnation belongs to an epoch of the lost one.
     state.epochs.clear();
     state.committed.clear();

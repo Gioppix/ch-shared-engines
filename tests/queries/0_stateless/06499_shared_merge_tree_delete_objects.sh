@@ -27,7 +27,7 @@ function wait_for()
     echo "timeout: $1"
 }
 
-# How many objects of the parts $1 (an array) were deleted, and how many other ones of this table.
+# How many objects of the parts $1 (an array) were deleted, and how many of other parts of this table.
 function show_deleted()
 {
     sql "SYSTEM FLUSH LOGS blob_storage_log"
@@ -36,7 +36,7 @@ function show_deleted()
             uniqExactIf(remote_path, NOT arrayExists(uid -> position(remote_path, uid) > 0, uids))
         FROM system.blob_storage_log
         WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND event_type = 'Delete' AND error = ''
-            AND position(remote_path, '/$incarnation/') > 0"
+            AND position(remote_path, '/$incarnation/') > 0 AND position(remote_path, '/recovery/') = 0"
 }
 
 function uids()

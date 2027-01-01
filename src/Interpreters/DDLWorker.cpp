@@ -86,6 +86,7 @@ namespace Setting
 
 namespace ErrorCodes
 {
+    extern const int ABORTED;
     extern const int LOGICAL_ERROR;
     extern const int TIMEOUT_EXCEEDED;
     extern const int UNFINISHED;
@@ -105,6 +106,8 @@ namespace FailPoints
 {
     extern const char ddl_worker_does_not_ask_the_table[];
     extern const char ddl_worker_forgets_on_cluster_query[];
+    extern const char ddl_worker_loses_reply_of_enqueue[];
+    extern const char ddl_worker_pause_before_attempt[];
     extern const char ddl_worker_short_wait_for_durability[];
 }
 
@@ -687,7 +690,7 @@ bool DDLWorker::tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeep
                     .internal = internal,
                     .distributed_backup_restore = task.entry.is_backup_restore,
                     .parse_server_formatted_query_text = true });
-        });
+        }, task.error_names_outcome);
 
         if (auto txn = query_context->getZooKeeperMetadataTransaction())
         {
@@ -837,6 +840,7 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
         task.ops.emplace_back(zkutil::makeRemoveRequest(active_node_path, -1));
         task.ops.emplace_back(zkutil::makeCreateRequest(finished_node_path, ExecutionStatus(0).serializeText(), zkutil::CreateMode::Persistent));
 
+        task.error_names_outcome = false;
         bool retriable = false;
         try
         {
@@ -917,8 +921,7 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
             }
 
             /// task.ops where not executed by table or database engine, so DDLWorker is responsible for
-            /// writing query execution status into ZooKeeper.
-            task.ops.emplace_back(zkutil::makeSetRequest(finished_node_path, task.execution_status.serializeText(), -1));
+            /// writing query execution status into ZooKeeper. Step 3 does that.
         }
 
         {
@@ -942,7 +945,14 @@ void DDLWorker::processTask(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, 
     bool status_written = task.ops.empty();
     if (!status_written)
     {
-        zookeeper->multi(task.ops);
+        auto ops = task.ops;
+        if (task.execution_status.code != 0)
+        {
+            /// Not in step 2: there, an error of Keeper would make the worker execute the query again.
+            addOutcomeToError(task, *zookeeper);
+            ops.emplace_back(zkutil::makeSetRequest(finished_node_path, task.execution_status.serializeText(), -1));
+        }
+        zookeeper->multi(ops);
         task.ops.clear();
     }
 
@@ -1143,6 +1153,7 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
 
     /// Node exists, or we will create or we will get an exception
     zookeeper->tryCreate(tries_to_execute_path, "0", zkutil::CreateMode::Persistent);
+    task.own_attempts = 0;
 
     static constexpr int MAX_EXECUTION_TIMEOUT_SEC = 3600;
 
@@ -1154,6 +1165,8 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
     if (zookeeper->existsWatch(is_executed_path, nullptr, Coordination::WatchCallbackPtrOrEventPtr{event, ProfileEvents::ZooKeeperWatchTriggeredDistributedDDL}))
     {
         LOG_DEBUG(log, "Task {} has already been executed by replica ({}) of the same shard.", task.entry_name, zookeeper->get(is_executed_path));
+        /// An own attempt can have failed before that, for example without a session. The replica that has executed the query reports how it ended.
+        task.execution_status = ExecutionStatus(0);
         if (auto op = task.getOpToUpdateLogPointer())
             task.ops.push_back(op);
         return true;
@@ -1172,6 +1185,8 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
     bool max_tries_exceeded = false;
     const bool is_replicated_database_task = dynamic_cast<DatabaseReplicatedTask *>(&task) != nullptr;
     const auto report = task.ops;
+    /// Not only under the lock: the other replicas can wait for it until the end.
+    task.is_marked_by_table = !is_replicated_database_task && isForSharedMergeTree(task.query, storage, context);
 
     /// Defensive programming. One hour is more than enough to execute almost all DDL queries.
     /// If it will be very long query like ALTER DELETE for a huge table it's still will be executed,
@@ -1190,6 +1205,9 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
             task.execution_status = ExecutionStatus(ErrorCodes::UNFINISHED, "Cannot execute replicated DDL query, table is dropped or detached permanently");
             return false;
         }
+
+        if (!is_replicated_database_task)
+            FailPointInjection::pauseFailPoint(FailPoints::ddl_worker_pause_before_attempt);
 
         /// Any replica tries to take lock
         if (execute_on_single_replica_lock->tryLock())
@@ -1256,13 +1274,16 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
                     extra_attempt_for_replicated_database = true;
                 else
                 {
-                    zookeeper->createIfNotExists(max_tries_exceeded_path, task.host_id_str);
+                    /// For the replicas that wait: so many attempts have failed before they could change a `SharedMergeTree`.
+                    zookeeper->createIfNotExists(max_tries_exceeded_path,
+                        task.is_marked_by_table ? fmt::format("{}\n{}", task.host_id_str, task.own_attempts) : task.host_id_str);
                     max_tries_exceeded = true;
                     break;
                 }
             }
 
             zookeeper->set(tries_to_execute_path, toString(counter + 1));
+            ++task.own_attempts;
 
             task.ops.push_back(create_shard_flag);
             SCOPE_EXIT_MEMORY({ if (!executed_by_us && !task.ops.empty()) task.ops.pop_back(); });
@@ -1339,9 +1360,80 @@ bool DDLWorker::tryExecuteQueryOnSingleReplica(
     if (executed_by_us)
         LOG_DEBUG(log, "Task {} executed by current replica", task.entry_name);
     else // if (executed_by_other_leader)
+    {
         LOG_DEBUG(log, "Task {} has already been executed by replica ({}) of the same shard.", task.entry_name, zookeeper->get(is_executed_path));
+        /// As above: the error of an own attempt before that says nothing about the query.
+        task.execution_status = ExecutionStatus(0);
+    }
 
     return true;
+}
+
+bool DDLWorker::hasAttemptsOfUnknownOutcome(const DDLTaskBase & task, zkutil::ZooKeeper & zookeeper)
+{
+    if (!task.is_marked_by_table)
+        return false;
+    String attempts;
+    if (!zookeeper.tryGet(zkutil::joinZooKeeperPath(task.getShardNodePath(), "tries_to_execute"), attempts))
+        return false;
+
+    /// Whoever has given up first says how many attempts it has made. A server of an older version writes only its name.
+    UInt64 failed_attempts = task.own_attempts;
+    String max_tries_exceeded;
+    if (zookeeper.tryGet(zkutil::joinZooKeeperPath(task.getShardNodePath(), "max_tries_exceeded"), max_tries_exceeded))
+    {
+        if (const auto end_of_host = max_tries_exceeded.find('\n'); end_of_host != String::npos)
+        {
+            const auto number = parse<UInt64>(max_tries_exceeded.substr(end_of_host + 1));
+            /// After a restart of the worker, it can be this host.
+            if (max_tries_exceeded.substr(0, end_of_host) == task.host_id_str)
+                failed_attempts = std::max(failed_attempts, number);
+            else
+                failed_attempts += number;
+        }
+    }
+    return parse<UInt64>(attempts) > failed_attempts;
+}
+
+void DDLWorker::addOutcomeToError(DDLTaskBase & task, zkutil::ZooKeeper & zookeeper) const
+{
+    if (task.error_names_outcome)
+        return;
+
+    const bool has_unknown_attempts = hasAttemptsOfUnknownOutcome(task, zookeeper);
+    /// The marks of all shards, which can have other tables or the same one.
+    Strings executed_tables;
+    zookeeper.tryGetChildren(zkutil::joinZooKeeperPath(task.entry_path, "executed_tables"), executed_tables);
+    if (executed_tables.empty() && !has_unknown_attempts)
+        return;
+
+    /// The table knows which mark is its own, if it has a session.
+    auto state = ReplicatedQueryState::Unknown;
+    if (const auto table = DatabaseCatalog::instance().tryGetTable(task.table_id, context))
+    {
+        try
+        {
+            state = table->getReplicatedQueryState(OnClusterEntry{zookeeper.getArgs().zookeeper_name, task.entry_path});
+        }
+        catch (const Coordination::Exception & e)
+        {
+            /// The session of the table has just ended. It is not the one of the worker.
+            if (!Coordination::isHardwareError(e.code))
+                throw;
+        }
+    }
+    if (state == ReplicatedQueryState::Needed && !has_unknown_attempts)
+        return;
+
+    /// Each shard that has begun is in this list. If this host cannot see that its table is replicated, for example because the inner table of a
+    /// view is away, it has not added its shard.
+    Strings shards;
+    zookeeper.tryGetChildren(zkutil::joinZooKeeperPath(task.entry_path, "shards"), shards);
+    const bool has_changed = state == ReplicatedQueryState::Contained
+        || (state == ReplicatedQueryState::Unknown && !executed_tables.empty() && task.execute_on_single_replica && shards.size() == 1);
+    task.execution_status = ExecutionStatus(
+        ErrorCodes::ABORTED, SharedMergeTreeOnClusterStatement::describeError(has_changed, task.execution_status.message));
+    task.error_names_outcome = true;
 }
 
 
@@ -1508,7 +1600,18 @@ String DDLWorker::enqueueQueryAttempt(DDLLogEntry & entry)
         host_ids.emplace(host.toString());
     createReplicaDirs(zookeeper, host_ids);
 
-    String node_path = zookeeper->create(query_path_prefix, entry.toString(), zkutil::CreateMode::PersistentSequential);
+    String node_path;
+    try
+    {
+        node_path = zookeeper->create(query_path_prefix, entry.toString(), zkutil::CreateMode::PersistentSequential);
+        fiu_do_on(FailPoints::ddl_worker_loses_reply_of_enqueue, { throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS); });
+    }
+    catch (Coordination::Exception & e)
+    {
+        if (Coordination::isHardwareError(e.code))
+            e.addMessage("It is not known whether the query is in the queue. If it is, the servers of the cluster execute it nevertheless");
+        throw;
+    }
     if (max_pushed_entry_metric)
     {
         String str_buf = node_path.substr(query_path_prefix.length());

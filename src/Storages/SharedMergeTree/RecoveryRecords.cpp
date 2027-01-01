@@ -87,6 +87,24 @@ String getSegmentName(const StateName & state, UInt64 number)
     return fmt::format("segment{}-{}", name.substr(name.find('-')), number);
 }
 
+String getMarkName(UInt64 number)
+{
+    require(number != 0, "number");
+    return fmt::format("mark-{:0{}}", number, position_digits);
+}
+
+std::optional<UInt64> tryParseMarkName(std::string_view name)
+{
+    constexpr std::string_view prefix = "mark-";
+    if (!name.starts_with(prefix) || name.size() != prefix.size() + position_digits)
+        return {};
+    name.remove_prefix(prefix.size());
+    if (!std::ranges::all_of(name, isNumericASCII))
+        return {};
+    const auto number = fixedNumber<UInt64>(name, "number");
+    return number ? std::make_optional(number) : std::nullopt;
+}
+
 String getRecoveryAttemptName(const String & incarnation)
 {
     checkUUID(incarnation);
@@ -144,6 +162,8 @@ RecoveryObjectKind getRecoveryObjectKind(std::string_view name)
 
 template <> struct Codec<GenerationEnd>
 {
+    static constexpr auto checksum = Checksum::Optional;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("decision", r.decision);
@@ -153,6 +173,8 @@ template <> struct Codec<GenerationEnd>
 
 template <> struct Codec<GenerationStart>
 {
+    static constexpr auto checksum = Checksum::Optional;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("first", r.first);
@@ -162,6 +184,7 @@ template <> struct Codec<GenerationStart>
 
 template <> struct Codec<RecoveryIndexEntry>
 {
+    static constexpr auto checksum = Checksum::Optional;
     static constexpr bool has_end_mark = true;
 
     void operator()(auto & io, auto & r) const { io.field("path", r.table_path); }
@@ -169,6 +192,8 @@ template <> struct Codec<RecoveryIndexEntry>
 
 template <> struct Codec<IncarnationEnd>
 {
+    static constexpr auto checksum = Checksum::Optional;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("decision", r.decision);
@@ -184,6 +209,8 @@ template <> struct Codec<IncarnationEnd>
 
 template <> struct Codec<AfterDrop>
 {
+    static constexpr auto checksum = Checksum::Optional;
+
     void operator()(auto & io, auto & r) const
     {
         io.field("decision", r.decision);
@@ -197,8 +224,46 @@ template <> struct Codec<AfterDrop>
     }
 };
 
+template <> struct Codec<RecoveryAttempt>
+{
+    static constexpr auto checksum = Checksum::Optional;
+
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("root id", r.root_id);
+        checkUUID(r.root_id);
+    }
+};
+
+template <> struct Codec<Mark>
+{
+    static constexpr auto checksum = Checksum::Optional;
+
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("id", r.id);
+        checkUUID(r.id);
+    }
+};
+
+template <> struct Codec<AnnouncedMark>
+{
+    void operator()(auto & io, auto & r) const
+    {
+        io.field("number", r.number);
+        io.field("id", r.id);
+        io.optional("previous id", r.previous_id);
+        require(r.number != 0, "number");
+        checkUUID(r.id);
+        require(r.previous_id.has_value() == (r.number != 1), "previous id");
+        if (r.previous_id)
+            checkUUID(*r.previous_id);
+    }
+};
+
 template <> struct Codec<Predecessors>
 {
+    static constexpr auto checksum = Checksum::Optional;
     static constexpr bool has_end_mark = true;
 
     void operator()(auto & io, auto & r) const
@@ -221,6 +286,9 @@ INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationEnd);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(GenerationStart);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(IncarnationEnd);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(AfterDrop);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(RecoveryAttempt);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(Mark);
+INSTANTIATE_SHARED_MERGE_TREE_RECORD(AnnouncedMark);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(Predecessors);
 INSTANTIATE_SHARED_MERGE_TREE_RECORD(RecoveryIndexEntry);
 

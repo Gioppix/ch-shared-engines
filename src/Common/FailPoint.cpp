@@ -85,6 +85,9 @@ namespace DB
     REGULAR(ddl_worker_short_wait_for_durability) \
     REGULAR(ddl_worker_does_not_ask_the_table) \
     ONCE(ddl_worker_forgets_on_cluster_query) \
+    PAUSEABLE(ddl_worker_pause_before_attempt) \
+    ONCE(ddl_worker_loses_reply_of_enqueue) \
+    ONCE(ddl_on_cluster_status_loses_session) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_open) \
     PAUSEABLE_ONCE(smt_commit_tweaks_gate_close) \
     PAUSEABLE_ONCE(smt_get_status_pause_before_keeper_read) \
@@ -94,10 +97,12 @@ namespace DB
     ONCE(smt_detach_part_replica_set_change_before_commit) \
     ONCE(smt_add_part_sleep_after_add_before_commit) \
     ONCE(smt_sleep_in_constructor) \
+    ONCE(smt_create_table_lose_reply) \
     ONCE(smt_create_table_throw_after_join) \
     ONCE(smt_create_table_throw_before_recovery_is_on) \
     ONCE(smt_create_table_throw_before_recovery_starts) \
     PAUSEABLE_ONCE(smt_create_table_pause_before_recovery_check) \
+    PAUSEABLE_ONCE(smt_create_table_pause_before_recovery_starts) \
     REGULAR(smt_join_throw_before_request) \
     REGULAR(smt_join_out_of_memory) \
     REGULAR(smt_disconnect_like_crash) \
@@ -130,6 +135,9 @@ namespace DB
     REGULAR(smt_recovery_throw_before_position) \
     REGULAR(smt_recovery_client_repeats_write) \
     REGULAR(smt_recovery_write_base_always) \
+    REGULAR(smt_recovery_base_limit_is_ten_entries) \
+    PAUSEABLE_ONCE(smt_recovery_pause_before_base) \
+    PAUSEABLE(smt_recovery_pause_in_comparison) \
     PAUSEABLE(smt_insert_pause_before_commit) \
     PAUSEABLE_ONCE(smt_insert_pause_before_send) \
     PAUSEABLE(smt_insert_pause_before_resolve) \
@@ -157,11 +165,20 @@ namespace DB
     PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \
     PAUSEABLE_ONCE(smt_dropped_table_pause_before_delete) \
     REGULAR(smt_dropped_tables_have_no_lifetime) \
+    REGULAR(smt_orphans_have_no_lifetime) \
     REGULAR(smt_dropped_table_throw_after_index) \
     REGULAR(smt_dropped_table_throw_after_chain) \
     REGULAR(smt_dropped_table_throw_after_marker) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_announcement) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_deletion) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_last_objects) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_before_finish) \
     PAUSEABLE_ONCE(smt_cleaner_pause_after_entry) \
+    PAUSEABLE_ONCE(smt_cleaner_pause_after_requested_round) \
     REGULAR(smt_cleaner_many_entries_is_ten) \
+    REGULAR(smt_cleaner_one_record_in_batch) \
+    REGULAR(smt_cleaner_first_object_is_refused) \
+    REGULAR(smt_cleaner_request_for_many_objects_fails) \
     ONCE(smt_finish_cleaning_zk_fail_after_op) \
     ONCE(cache_dictionary_update_sleep) \
     ONCE(meta_in_keeper_create_metadata_failure) \
@@ -582,6 +599,7 @@ namespace DB
     ONCE(rest_catalog_lose_request_response) \
     REGULAR(rest_catalog_update_schema_http_error) \
     REGULAR(restart_replica_fail_after_detach) \
+    PAUSEABLE(restart_replica_pause_after_detach) \
     REGULAR(database_replicated_force_metadata_digest_check) \
     ONCE(oom_canary_force_oom_evidence) \
     PAUSEABLE(truncate_database_tables_pause) \

@@ -424,6 +424,56 @@ TEST(SharedMergeTreeMutations, AlterThatAJobPassesOver)
     EXPECT_FALSE(mutations.findPassedOverAlter(other, 2, 5, 4));
 }
 
+/// An insert that was running during some `ALTER`s does their commands itself. If one of them is missing, a dropped column would come back.
+TEST(SharedMergeTreeMutations, CommandsOfAlters)
+{
+    auto add = [](SharedMergeTreeMutations & mutations, const String & id, int alter_version, const Strings & columns)
+    {
+        auto entry = std::make_shared<ReplicatedMergeTreeMutationEntry>();
+        entry->znode_name = id;
+        entry->alter_version = alter_version;
+        for (const auto & column : columns)
+            entry->commands.push_back({.type = MutationCommand::DROP_COLUMN, .column_name = column});
+        mutations.add(entry);
+    };
+    auto get = [](const SharedMergeTreeMutations & mutations, Int32 after, Int32 until) -> std::optional<String>
+    {
+        const auto commands = mutations.getCommandsOfAlters(after, until);
+        if (!commands)
+            return {};
+        String result;
+        for (const auto & command : *commands)
+            result += command.column_name;
+        return result;
+    };
+
+    /// The table was read when it had the version 2. Any of the mutations until then can have been forgotten.
+    SharedMergeTreeMutations mutations;
+    mutations.setAltered(2);
+    add(mutations, "0000000001", 2, {"a"});
+    add(mutations, "0000000002", 4, {"b", "c"});
+    add(mutations, "0000000003", -1, {"no alter"});
+    add(mutations, "0000000004", 5, {"d"});
+    add(mutations, "0000000005", 7, {"e"});
+    EXPECT_EQ(get(mutations, 1, 7), std::nullopt);
+    EXPECT_EQ(get(mutations, 2, 7), "bcde");
+    EXPECT_EQ(get(mutations, 2, 6), "bcd");
+    EXPECT_EQ(get(mutations, 4, 5), "d");
+    EXPECT_EQ(get(mutations, 7, 8), "");
+
+    mutations.forget("0000000003");
+    EXPECT_EQ(get(mutations, 2, 7), "bcde");
+    mutations.forget("0000000002");
+    EXPECT_EQ(get(mutations, 3, 7), std::nullopt);
+    EXPECT_EQ(get(mutations, 4, 7), "de");
+    /// The next log entry works on a copy.
+    SharedMergeTreeMutations next = mutations;
+    next.forget("0000000004");
+    EXPECT_EQ(get(next, 4, 7), std::nullopt);
+    EXPECT_EQ(get(next, 5, 7), "e");
+    EXPECT_EQ(get(mutations, 4, 7), "de");
+}
+
 TEST_F(SharedMergeTreeJobsTest, OnlyOneOfTwoOverlappingAssignments)
 {
     const Strings parts{insert(), insert(), insert()};

@@ -49,6 +49,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_create_table_lose_reply[];
     extern const char smt_join_throw_before_confirmation[];
     extern const char smt_commit_write_zk_fail_before_op[];
     extern const char smt_commit_write_zk_fail_after_op[];
@@ -613,6 +614,7 @@ void SharedMergeTreeKeeper::sendCreation(zkutil::ZooKeeper & keeper, const Reque
 {
     Responses responses;
     auto code = tryWrite(keeper, ops, responses);
+    fiu_do_on(FailPoints::smt_create_table_lose_reply, { throw Coordination::Exception(Error::ZCONNECTIONLOSS); });
     if (code == Error::ZOK)
         creation.state = Creation::State::Created;
     else
@@ -886,16 +888,13 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
     return {owner.epoch, reads[0].stat.czxid, reads[1].stat.czxid};
 }
 
-void SharedMergeTreeKeeper::setRecoveryOn(
-    zkutil::ZooKeeper & keeper, const OpenResult & opened, Int64 position, const String & id) const
+void SharedMergeTreeKeeper::setRecoveryOn(zkutil::ZooKeeper & keeper, const OpenResult & opened) const
 {
     if (opened.recovery.state != "starting")
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The recovery of the table {} is {} instead of starting", tablePath(), opened.recovery.state);
 
     auto recovery = opened.recovery;
     recovery.state = "on";
-    recovery.position = position;
-    recovery.id = id;
     /// The path can belong to another table by now, whose record can have the same version.
     Requests ops{
         checkIdentity(markerPath(), opened.marker_czxid),
@@ -1081,11 +1080,13 @@ Requests SharedMergeTreeKeeper::prepareJoin(
         makeCheckRequest(list + "/" + owner.epoch, -1, true),
         makeSetRequest(tablePath() + "/epochs", "", -1)};
 
+    bool closes_epoch = false;
     if (previous)
     {
         ops.emplace_back(checkIdentity(name, stat.czxid, stat.version));
         if (state.open)
         {
+            closes_epoch = true;
             /// A copy on a different volume has both UUIDs. Another table
             /// on this server can have the same data directory.
             const bool same_directory = own_name && record.data_directory && record.data_directory == state.data_directory;
@@ -1108,6 +1109,20 @@ Requests SharedMergeTreeKeeper::prepareJoin(
     else
         persistent(ops, name, serializeRecord(owner));
 
+    if (table.has_recovery && !own_name && !closes_epoch)
+    {
+        /// If Keeper starts with a copy from before this join, nothing else would show that it is too old. Then the only other replica, or the
+        /// previous owner of the name, could take itself for the last one, and its `DROP TABLE` would delete the data.
+        LogEntry entry;
+        entry.type = "empty";
+        entry.epoch = owner.epoch;
+        entry.id = AttemptID{owner.epoch, 'f', 0}.toString();
+        entry.replica = record.replica;
+        entry.created = record.created;
+        checkNotReplaced(ops);
+        appendLog(ops, tablePath(), serializeRecord(entry));
+    }
+
     persistent(ops, path, serializeRecord(record));
     ops.emplace_back(makeCreateRequest(path + "/active", serializeRecord(Active{record.server, {}}), zkutil::CreateMode::Ephemeral));
     persistent(ops, path + "/alive");
@@ -1117,11 +1132,13 @@ Requests SharedMergeTreeKeeper::prepareJoin(
 
 SharedMergeTreeKeeper::DropResult SharedMergeTreeKeeper::dropReplica(
     zkutil::ZooKeeper & keeper, const String & replica, const Replica & owner, const LogEntry & close, DropAuthor author,
-    std::optional<Observation> observation, const std::optional<String> & local_data_directory) const
+    std::optional<Observation> observation, const std::optional<String> & local_data_directory, bool is_compared) const
 {
     if (owner.epoch.empty())
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Missing epoch of the leaving replica {}", replica);
-    auto result = leave(keeper, replica, owner.epoch, close, &owner, nullptr, author, observation, local_data_directory);
+    auto result = leave(keeper, replica, owner.epoch, close, &owner, nullptr, author, observation, local_data_directory, {}, is_compared);
+    if (result.is_not_compared)
+        return DropResult::NotCompared;
     switch (result.status)
     {
         case RemoveResult::NotFound: return DropResult::NotOwner;
@@ -1181,7 +1198,7 @@ bool SharedMergeTreeKeeper::hasNoMembers(zkutil::ZooKeeper & keeper) const
 SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     zkutil::ZooKeeper & keeper, const String & replica, const String & expected_epoch, const LogEntry & close,
     const Replica * owner, const JoinedEpoch * author, DropAuthor drop_author, std::optional<Observation> observation,
-    const std::optional<String> & local_data_directory, const std::optional<String> & must_not_exist) const
+    const std::optional<String> & local_data_directory, const std::optional<String> & must_not_exist, bool is_compared) const
 {
     const bool is_own_epoch = owner && drop_author == DropAuthor::OwnEpoch;
     const auto name = replicaPath(replica);
@@ -1240,6 +1257,8 @@ SharedMergeTreeKeeper::LeaveResult SharedMergeTreeKeeper::leave(
     if (must_not_exist)
         ops.emplace_back(makeCheckRequest(*must_not_exist, -1, true));
     const bool last = owner && names.size() == 1;
+    if (last && !is_compared)
+        return {RemoveResult::Retry, /*dropping=*/ false, /*is_not_compared=*/ true};
     if (!last)
     {
         /// If two replicas leave concurrently, one has to reread the children and

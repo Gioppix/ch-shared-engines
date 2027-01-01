@@ -38,7 +38,8 @@ function count_late_objects()
     sql "SELECT count() FROM s3('$url${prefix}*/$incarnation/*/i*/0', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
 }
 
-settings="storage_policy = 's3_cache', min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
+# Only a table without recovery can have such a short lifetime.
+settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, min_bytes_for_full_part_storage = '1T', min_rows_for_full_part_storage = 0,
     cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, old_parts_lifetime = 0,
     shared_merge_tree_disable_merges_and_mutations_assignment = 1,
     shared_merge_tree_sweep_period = 1, shared_merge_tree_orphaned_objects_lifetime = 0"
@@ -65,6 +66,9 @@ sql "SYSTEM STOP CLEANUP r1"
 for key in "${keys[@]}"; do
     sql "INSERT INTO FUNCTION s3('$url$key', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT 'late'"
 done
+# Where there are marks of the recovery, the age of an object counts from the newest one. Otherwise the sweep could see only the first object.
+written=$(sql "SELECT toUnixTimestamp(max(_time)) FROM s3('$url${prefix}*/$incarnation/*/i*/0', 'clickhouse', 'clickhouse', 'One', 'x UInt8')")
+wait_for "SELECT count() = 0 OR toUnixTimestamp(max(_time)) > $written FROM s3('$url${prefix}recovery_cross/*/mark-*', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
 sql "SYSTEM START CLEANUP r1"
 wait_for "SELECT value LIKE '%sweep error%' FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
 show_last_sweep

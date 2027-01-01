@@ -1,10 +1,16 @@
--- without the setting
+-- by default
+format	format version: 1 layout version: 1 feature: recovery 
+recovery	format version: 1 generation: 1 state: on position: 0 id: <create> 
+30
+-- without recovery
 format	format version: 1 layout version: 1 
 recovery	format version: 1 generation: 0 state: off position: 0 
 -- with the setting: it is on before the replica joins
-format	format version: 1 layout version: 1 feature: recovery draft 
+format	format version: 1 layout version: 1 feature: recovery 
 recovery	format version: 1 generation: 1 state: on position: 0 id: <create> 
 -- the table decides, not the setting of a replica
+format	format version: 1 layout version: 1 
+recovery	format version: 1 generation: 0 state: off position: 0 
 3
 (BAD_ARGUMENTS)
 (BAD_ARGUMENTS)
@@ -15,19 +21,19 @@ recovery	format version: 1 generation: 1 state: on position: 0 id: <create>
 0
 -- CREATE fails before the first state counts, and before the table knows of it: nobody has joined, and the next one goes on
 (FAULT_INJECTED)
-format	format version: 1 layout version: 1 feature: recovery draft 
+format	format version: 1 layout version: 1 feature: recovery 
 recovery	format version: 1 generation: 1 state: starting position: 0 id: <create> 
 0
 0
-format	format version: 1 layout version: 1 feature: recovery draft 
+format	format version: 1 layout version: 1 feature: recovery 
 recovery	format version: 1 generation: 1 state: on position: 0 id: <create> 
 1	1
 (FAULT_INJECTED)
-format	format version: 1 layout version: 1 feature: recovery draft 
+format	format version: 1 layout version: 1 feature: recovery 
 recovery	format version: 1 generation: 1 state: starting position: 0 id: <create> 
 0
 0
-format	format version: 1 layout version: 1 feature: recovery draft 
+format	format version: 1 layout version: 1 feature: recovery 
 recovery	format version: 1 generation: 1 state: on position: 0 id: <create> 
 1	1
 -- such a table can also be dropped

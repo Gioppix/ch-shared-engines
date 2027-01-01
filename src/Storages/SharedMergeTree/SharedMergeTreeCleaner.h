@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 
 
 namespace DB
@@ -95,7 +96,6 @@ private:
     using Lease = SharedMergeTreeKeeper::Lease;
     using TokenNodes = SharedMergeTreeKeeper::TokenNodes;
     using Garbage = SharedMergeTreeKeeper::Garbage;
-    using RemovedParts = VectorWithMemoryTracking<SharedMergeTree::RemovedPart>;
 
     struct HeldLease
     {
@@ -115,6 +115,9 @@ private:
     /// How long an entry that can go waits at most until a round is worth it.
     UInt64 getMaxWaitMs() const;
     static double getRandomWaitPeriods();
+    /// Somebody has asked for the round now, so it does not wait for the period, which can be much longer. Also if an entry of the log has
+    /// arrived meanwhile, maybe the one of the last round, and has scheduled the next run after the period.
+    void scheduleRequestedRun(UInt64 next_ms);
     /// Runs again when the first of the entries that are too young is old enough, or when the next sweep is due.
     void scheduleDistantRun();
 
@@ -150,15 +153,33 @@ private:
         /// The lease was lost, Keeper is short of memory, or the deletion of objects was switched off.
         Stop,
     };
-    Outcome removeGarbage(const Joined & current, HeldLease & held, const Garbage & garbage);
-    Outcome deleteObjects(const Joined & current, HeldLease & held, const RemovedParts & parts);
-    /// Not more objects than one request can delete. The list is empty afterwards if all of them are gone.
+    /// Records that go together, because each request takes long and can be for many of them.
+    using Batch = std::span<const Garbage>;
+    /// The first ones of `garbage`. At least one, however large it is.
+    Batch takeBatch(Batch garbage, bool goes_alone) const;
+    struct RemovedRecords
+    {
+        VectorWithMemoryTracking<Int64> entries;
+        /// Also the `retired` ones.
+        size_t count = 0;
+        size_t parts = 0;
+    };
+    /// `removed` is also set after `Failed`: the others are finished.
+    Outcome removeBatch(const Joined & current, HeldLease & held, Batch batch, RemovedRecords & removed);
+    /// Afterwards the plan has only the records without any object left.
+    Outcome deleteObjects(const Joined & current, HeldLease & held, SharedMergeTreeKeeper::CleaningPlan & plan);
+    /// Not more objects than one request can delete. Afterwards the list has only the ones that the object storage has not confirmed.
     Outcome deleteStep(const Joined & current, HeldLease & held, StoredObjects & step);
     /// Whether the lease is still the own one. Replaces it when it gets old, so that no other replica takes it away and begins the
     /// same entry again.
     bool keepLease(const Joined & current, HeldLease & held);
     /// Why no garbage with parts may go now, or nothing.
     std::string_view findObstacle() const;
+    /// Whether it is proven that Keeper has not started with an older copy of its data, see `SharedMergeTreeMarks`. Otherwise nothing is deleted
+    /// in this round. It costs a few requests in some minutes for all tables together, so only when there is something to delete.
+    bool checkMarks(const Joined & current);
+    /// The next mark will show it.
+    bool isWaitingForMark() const { return marks_obstacle && marks_obstacle->ends_by_itself; }
     void countDeletedObjects(UInt64 count);
     /// So that the last entry can go, too.
     void appendEmptyEntry(const Joined & current, Int64 newest_entry);
@@ -180,7 +201,8 @@ private:
     /// Nothing for a name that no object of this table can have.
     static std::optional<String> tryGetUID(const Joined & current, const Sweep & sweep, const String & path);
     Outcome deleteOrphans(const JoinedPtr & joined, HeldLease & held, Sweep & sweep);
-    void finishSweep(const Sweep & sweep, String error);
+    /// `started` by the clock of Keeper in seconds.
+    void finishSweep(Int64 started, String error);
     /// In seconds, 0 if there are no sweeps.
     Int64 getSweepPeriod() const;
     /// Nothing if there are no sweeps.
@@ -217,6 +239,7 @@ private:
         /// A holder that keeps the same lease for that long hangs.
         UInt64 max_lease_ms = 3 * 60 * 1000;
         UInt64 pause_ms = 0;
+        bool has_one_record_in_batch = false;
     };
     static Pace getPace();
 
@@ -267,6 +290,8 @@ private:
     /// Of the round that runs just now, for `T/last_cleaning`. The first error is kept.
     bool had_lease = false;
     String round_error;
+    /// The answer of `checkMarks` in this round, if nothing may be deleted.
+    std::optional<SharedMergeTreeSession::RecoveryProblem> marks_obstacle;
 
     /// Only for `task`.
     SharedMergeTreeKeeper::Holding holding;

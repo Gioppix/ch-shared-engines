@@ -1,0 +1,5 @@
+2
+(\'2026-12-30\',\'a\')	INSERT_WAS_DEDUPLICATED	1	1
+(\'2026-12-30\',\'a\')	OK	1	1
+(\'2026-12-31\',\'b\')	INSERT_WAS_DEDUPLICATED	1	1
+(\'2026-12-31\',\'b\')	OK	1	1

@@ -57,6 +57,10 @@ from records import (
 INDEX_KEY = rf"recovery_index/([0-9a-f]{{8}})/({HEX})"
 # The sign of life of a root, which one of its servers writes every 30 seconds.
 ALIVE_KEY = rf"recovery_cross/({HEX})/alive"
+# The marks of a root. There is a new one every 30 seconds, and old ones are deleted.
+MARK_KEY = rf"recovery_cross/({HEX})/mark-([0-9]{{20}})"
+# Both in another place of the bucket, where all tables are gone. The servers go on writing them until they stop.
+ELSEWHERE = rf"(?:.+/)?(?:{ALIVE_KEY}|{MARK_KEY})"
 # Of the objects below `recovery/<incarnation>/`, these are never deleted.
 PERMANENT_NAME = rf"end|after-drop|predecessors|attempt-{HEX}|(?:start|generation)-0{{9}}1"
 
@@ -101,6 +105,18 @@ def covered_blocks(blocks, ranges):
         if active:
             covered[block] = active[0][0]
     return covered
+
+
+def mutated_blocks(text):
+    """The partitions of a mutation, each with the number below which all of its blocks are mutated."""
+    count, blocks = match(
+        r"format version: 1\ncreate time: [^\n]*\nsource replica: [^\n]*\nblock numbers count: (\d+)\n"
+        r"((?:[^\t\n]+\t\d+\n)*)commands: [\s\S]*",
+        text,
+    )
+    rows = [line.split("\t") for line in blocks.splitlines()]
+    require(len(rows) == number(count), f"{len(rows)} partitions in the mutation {text!r}")
+    return {partition: number(end, 31) for partition, end in rows}
 
 
 def keep_session(client, stop):
@@ -286,9 +302,13 @@ class Bucket:
         if size == 0:
             return b""
         options = {} if size is None else {"Range": f"bytes=0-{size - 1}"}
-        response = self.client.get_object(Bucket=self.bucket, Key=key, **options)
-        with response["Body"] as stream:
-            return stream.read()
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=key, **options)
+            with response["Body"] as stream:
+                return stream.read()
+        except Exception as error:
+            # Not a `ValueError`, which says that the content is wrong. Without the content the audit cannot go on.
+            raise RuntimeError(f"cannot read {key} ({type(error).__name__}): {error}") from error
 
     def inventory(self):
         objects = {}
@@ -390,7 +410,7 @@ class Audit:
         self.refs = {}
         self.epochs = {}
         self.root_ids = {}
-        # The tables with the feature `recovery draft`, and what their first state has to contain.
+        # The tables with the feature `recovery`, and what their first state has to contain.
         self.recovery = {}
         self.recovery_objects = defaultdict(dict)
         # The entries in the index by path, each with its hash, and the sizes of the blobs of dropped tables.
@@ -417,6 +437,7 @@ class Audit:
         self.authors = {}
         # The objects of tables that have no node any more.
         self.removed = defaultdict(dict)
+        self.proofs = defaultdict(list)
         self.log_texts = defaultdict(dict)
         self.insert_tokens = {}
         self.errors = Findings()
@@ -427,6 +448,8 @@ class Audit:
         self.changed = {}
         # The objects that show that a root is in use. Only their time changes.
         self.signs_of_life = set()
+        self.marks = {}
+        self.signs_elsewhere = set()
         self.lost_roots = set()
         # Findings of earlier readings that nothing has made doubtful.
         self.kept = {}
@@ -954,13 +977,34 @@ class Audit:
                     self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
 
     def check_older_tokens(self, inc):
-        """The mutations of the lost incarnation are not known here, so its merges may have left no rows. But what the first state had has to be there."""
+        """Not all mutations of the lost incarnation are known, so its merges may have left no rows.
+        But what the first state had must be there, if no mutation in it was left to do for the part."""
+        state, parts = self.first_states[inc]
         ranges = defaultdict(list)
-        for kind, part in self.first_states[inc][1].values():
+        for kind, part in parts.values():
             if kind == "parts":
-                ranges[part.info.partition].append((part.info.first, part.info.last, 0))
+                # A part without rows can go at any time. Others have the mutations up to the version in the name.
+                version = part.info.mutation if int(part.metadata["rows"]) else -1
+                ranges[part.info.partition].append((part.info.first, part.info.last, version))
+        ends, marked = defaultdict(int), defaultdict(int)
+        for _, text in state["mutation"]:
+            # A lightweight delete only marks the rows. They go with the next merge, also long after this mutation.
+            for numbers in (ends, marked) if "_row_exists" in text else (ends,):
+                for partition, end in mutated_blocks(text).items():
+                    numbers[partition] = max(numbers[partition], end)
         for table, partition, blocks in self.older_tokens[inc]:
-            if lost := covered_blocks(blocks, ranges[partition]):
+            lost = covered_blocks(blocks, ranges[partition])
+            mutated = {
+                block
+                for block, version in lost.items()
+                if version < 0 or max(block, version) < ends[partition] or block < marked[partition]
+            }
+            if mutated:
+                print(
+                    f"no part for token blocks {sorted(mutated)} in {table}/{partition},"
+                    " a mutation from before the recovery can have deleted their rows"
+                )
+            if lost := lost.keys() - mutated:
                 self.errors.append(f"no part or void for token blocks {sorted(lost)} in {table}/{partition}")
 
     def read_table(self, inc, table):
@@ -974,7 +1018,7 @@ class Audit:
         require(
             layout["layout version"] == "1"
             and len(set(features)) == len(features)
-            and set(features) <= {"recovery draft", "lightweight updates"},
+            and set(features) <= {"recovery", "lightweight updates"},
             f"unsupported table format {table}",
         )
         cleaning = self.k.fields(f"{table}/cleaning", {}, repeated={"uid": 1})
@@ -1187,6 +1231,9 @@ class Audit:
             print(f"pending {path}")
             return True
         if inc not in self.tables and inc not in self.unregistered and inc not in self.lost:
+            if re.fullmatch(rf"scratch-{HEX}", name):
+                self.proofs[inc].append(path)
+                return True
             # The node of a dropped table goes last, and what was decided stays for ever.
             if not re.fullmatch(PERMANENT_NAME, name):
                 return False
@@ -1270,6 +1317,8 @@ class Audit:
             replaced = max((self.position_of(name) for name in objects if name.startswith("base-")), default=0)
             if first and first not in objects and not replaced:
                 self.errors.append(f"missing first state {first} of {inc}")
+            older = {name: path for name, path in objects.items() if self.position_of(name) < replaced}
+            all_deltas = deltas
             deltas = {start: path for start, path in deltas.items() if start >= replaced}
             objects = {name: path for name, path in objects.items() if self.position_of(name) >= replaced}
             segments = {name: objects.pop(name) for name in list(objects) if name.startswith("segment-")}
@@ -1281,6 +1330,7 @@ class Audit:
                 state, parts = bases[chosen]
                 for name in others:
                     self.compare_bases(inc, chosen, bases[chosen], name, bases[name])
+                self.check_second_copy(inc, table, first, older, all_deltas, chosen, state)
             else:
                 chosen = first
                 if inc in self.predecessors:
@@ -1512,6 +1562,20 @@ class Audit:
                 else:
                     self.orphan(path, self.objects[path][1].timestamp())
 
+    def check_proofs(self):
+        """`CREATE` proves that conditions are respected before it writes anything else.
+
+        If it is killed there, this one object stays for ever, and nothing else has the id of this incarnation.
+        """
+        for inc, paths in sorted(self.proofs.items()):
+            others = [path for path in self.objects if inc in path and path not in paths]
+            for path in paths:
+                size, modified = self.objects[path][:2]
+                if len(paths) == 1 and size <= len("first") and not others:
+                    print(f"unfinished CREATE {inc} before its first object {path}")
+                else:
+                    self.orphan(path, modified.timestamp())
+
     def check_end(self, inc, path):
         """The decision how an incarnation ended. It is written before the registration of the dropped table."""
         if not path:
@@ -1602,6 +1666,35 @@ class Audit:
                 self.errors.append(f"{name} and {other_name} of {inc} have a different {key}")
         if base[1] != other[1]:
             self.errors.append(f"{name} and {other_name} of {inc} have different parts")
+
+    def check_second_copy(self, inc, table, first, older, deltas, newest, newest_state):
+        """If the newest base is damaged and somebody takes it away, the state before it counts. So that one is complete, and the deltas
+        lead from it to the newest one. What is older than that can be incomplete."""
+        states = [name for name in older if name == first or name.startswith("base-")]
+        if not states:
+            return
+        # Everybody takes the one with the smallest id.
+        name = min(states, key=lambda state: (-self.position_of(state), state))
+        segments = {other: path for other, path in older.items() if other.startswith("segment-")}
+        state, _ = self.read_base(inc, name, older[name], segments)
+        end, last_id = self.position_of(name), state["id"]
+        target = self.position_of(newest)
+        while end < target:
+            if end not in deltas:
+                self.errors.append(f"{name} of {inc} is no second copy of {newest}: there is no delta after {end}")
+                return
+            path = deltas[end]
+            from_id, texts = read_delta(self.bucket.read(path))
+            require(min(texts) == end + 1, f"{path} begins with entry {min(texts)}")
+            if from_id != last_id:
+                self.errors.append(f"{path} follows {from_id}, but the second copy has {last_id} there")
+            for seq, text in texts.items():
+                if table and text != self.log_texts[inc].get(seq, text):
+                    self.errors.append(f"entry {seq} of {path} is not the one in the log")
+            end = max(texts)
+            last_id = read_log(texts[end], end, is_recovered=inc in self.predecessors).id
+        if (end, last_id) != (target, newest_state["id"]):
+            self.errors.append(f"{name} of {inc} is no second copy of {newest}: its deltas lead to {end} with the id {last_id}")
 
     def check_chain(self, inc, table, state, parts, deltas):
         """Each delta goes on where the one before has ended, and it has the same entries as the log, byte by byte."""
@@ -1775,7 +1868,7 @@ class Audit:
             "metadata version": "0",
             "next": "0",
             "epoch": [[creator, "closed", "0"]],
-            "feature": [["recovery draft"]],
+            "feature": [["recovery"]],
         }
         expected |= {key: [] for key in ("mutation", "partition", "part", "detached", "token", "committed")}
         fields = {
@@ -1998,6 +2091,9 @@ class Audit:
             key = path.removeprefix(self.prefix)
             timestamp = modified.timestamp()
             self.errors.about = self.owner_of_key(key)
+            if self.is_sign_elsewhere(path):
+                self.signs_elsewhere.add(path)
+                continue
             if path.startswith(self.prefix):
                 if re.fullmatch(rf"recovery/{HEX}/table", key):
                     continue
@@ -2013,6 +2109,10 @@ class Audit:
                     if not self.tables:
                         # One for each root, and nobody deletes it. Without a table, nothing else explains it.
                         print(f"sign of life {path}")
+                    continue
+                mark = re.fullmatch(MARK_KEY, key)
+                if mark and int(mark[2]) and mark[1] in {self.root_id, *self.root_ids.values(), *self.lost_roots}:
+                    self.marks[path] = (mark[1], int(mark[2]))
                     continue
                 indexed = re.fullmatch(INDEX_KEY, key)
                 if indexed and indexed[2] in self.attempts:
@@ -2062,6 +2162,8 @@ class Audit:
                             continue
             self.orphan(path, timestamp)
         self.errors.about = None
+        # Whoever counts the objects does not want the marks, because their number depends only on the time.
+        self.objects = {path: found for path, found in self.objects.items() if path not in self.marks and path not in self.signs_elsewhere}
         for (source, owner), (count, size) in sorted(self.borrowed.items()):
             blobs = self.lost_blobs.get((source, owner), {})
             total = sum(blobs.values())
@@ -2153,6 +2255,33 @@ class Audit:
                     else:
                         self.errors.append(f"missing table marker {key}")
 
+    def check_marks(self):
+        """Keeper has to know the newest mark. Otherwise it has started with an older copy of its data."""
+        marks = {number: path for path, (root_id, number) in self.marks.items() if root_id == self.root_id}
+        if not marks:
+            return
+        newest = max(marks)
+        # Without `self.k`, because the nodes change all the time. They are newer than the list of the objects.
+        client, parent = self.k.client, f"{self.k.root}/marks"
+        nodes = []
+        for name in client.get_children(parent) if client.exists(parent) else []:
+            fields = record(lines(client.get(f"{parent}/{name}")[0]), {"number": 1, "id": 1}, {"previous id": 1})
+            nodes.append((number(fields["number"]), fields["id"], fields.get("previous id")))
+        if any(announced > newest + 1 for announced, _, _ in nodes):
+            return
+        ident = record(lines(self.bucket.read(marks[newest])), {"id": 1})["id"]
+        if not any((newest, ident) in ((announced, last), (announced - 1, previous)) for announced, last, previous in nodes):
+            self.errors.append(f"Keeper does not know the mark {marks[newest]}, so it has started with an older copy of its data")
+
+    def is_mark(self, path):
+        found = re.fullmatch(MARK_KEY, path.removeprefix(self.prefix))
+        return found and (path in self.marks or found[1] in {root_id for root_id, _ in self.marks.values()} | {self.root_id})
+
+    def is_sign_elsewhere(self, path):
+        """All tables have their data below the prefix, `registry` has checked that."""
+        found = re.fullmatch(ELSEWHERE, path)
+        return found and not path.startswith(self.prefix) and (found[1] or found[2]) == self.root_id
+
     def belongs_to_job(self, inc, uid):
         if uid not in self.running or uid in self.parts or self.gc_seconds:
             return False
@@ -2171,10 +2300,11 @@ class Audit:
             keys = {path for path, _ in self.inventory[0].items() ^ objects.items()}
             # A server writes the sign of life again every 30 seconds. An audit of a large table takes longer.
             keys = [path for path in keys if not (path in self.signs_of_life and objects.get(path, [1])[0] == 0)]
+            keys = [path for path in keys if not self.is_mark(path) and not self.is_sign_elsewhere(path)]
             keys += [path for (path, _), _ in self.inventory[1].items() ^ uploads.items()]
-            for path in keys:
+            for path in sorted(keys):
                 owner = self.owner_of_key(path.removeprefix(self.prefix))
-                self.changed.setdefault(owner, "object inventory changed during audit")
+                self.changed.setdefault(owner, f"object inventory changed during audit: {path}")
         owners = defaultdict(list)
         for inc, table in self.tables.items():
             owners[table].append(inc)
@@ -2207,8 +2337,10 @@ class Audit:
         self.references()
         self.check_keys(uploads)
         self.check_recovery_objects()
+        self.check_marks()
         self.errors.about = None
         self.check_removed()
+        self.check_proofs()
         self.errors.about = SEVERAL_TABLES
         for reason in self.find_changes().values():
             raise ValueError(reason)
@@ -2273,12 +2405,19 @@ def repeat_audit(make, seconds):
             about = audit.errors.about
             reason = " ".join(str(error).split()) or type(error).__name__
             changed = {}
+            in_time = time.monotonic() < end
             try:
-                if time.monotonic() < end:
+                if in_time:
                     changed = audit.find_changes()
             finally:
                 again = changed and (about in changed or about == SEVERAL_TABLES)
                 if not again:
+                    if not in_time:
+                        print(
+                            f"audit does not start again: the {seconds} seconds for it are over, "
+                            "and nobody has checked whether a change is the reason",
+                            file=sys.stderr,
+                        )
                     for finding in sorted([*audit.errors, *kept.values()]):
                         print("found by the incomplete audit:", finding, file=sys.stderr)
             if not again:

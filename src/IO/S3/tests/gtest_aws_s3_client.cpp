@@ -468,12 +468,13 @@ public:
         None,
     };
 
-    explicit DeleteObjectsStubServer(bool accept_sha256_, String error_code_ = "MissingContentMD5")
+    explicit DeleteObjectsStubServer(bool accept_sha256_, String error_code_ = "MissingContentMD5", String errors_of_keys_ = {})
         : server_socket(std::make_unique<Poco::Net::ServerSocket>(0))
         , factory(std::make_shared<Factory>(*this))
         , server(std::make_unique<DB::TestHTTPServer>(factory, *server_socket, makeMockServerParams()))
         , accept_sha256(accept_sha256_)
         , error_code(std::move(error_code_))
+        , errors_of_keys(std::move(errors_of_keys_))
     {
         server->start();
     }
@@ -524,7 +525,7 @@ private:
             {
                 response.setStatus(Poco::Net::HTTPResponse::HTTP_OK);
                 response.setContentType("application/xml");
-                DB::sendResponse(response, R"(<?xml version="1.0" encoding="UTF-8"?><DeleteResult/>)");
+                DB::sendResponse(response, R"(<?xml version="1.0" encoding="UTF-8"?><DeleteResult>)" + stub.errors_of_keys + "</DeleteResult>");
                 return;
             }
 
@@ -559,6 +560,8 @@ private:
     std::unique_ptr<DB::TestHTTPServer> server;
     const bool accept_sha256;
     const String error_code;
+    /// In the answer to a request that is accepted.
+    const String errors_of_keys;
 
     mutable std::mutex mutex;
     std::vector<Digest> digests;
@@ -598,6 +601,27 @@ TEST(IOTestAwsS3Client, DeleteObjectsRetriesWithSHA256AndRemembers)
     deleteTwoKeys(client, uri, capabilities, automatic);
     EXPECT_EQ(stub.getDigests().back(), Digest::SHA256);
     EXPECT_EQ(stub.getDigests().size(), md5_available ? 3u : 2u);
+}
+
+/// An error for a single key means that the others are removed. If no key of the request has the name, any of them can be left.
+TEST(IOTestAwsS3Client, DeleteObjectsReturnsOnlyWhatIsSurelyRemoved)
+{
+    for (const String & key : {"<Key>key1</Key>", "<Key>other</Key>", ""})
+    {
+        SCOPED_TRACE(key);
+        DeleteObjectsStubServer stub(
+            /*accept_sha256=*/ true, "MissingContentMD5", "<Error>" + key + "<Code>AccessDenied</Code><Message>Refused</Message></Error>");
+        DB::S3::URI uri(stub.getUrl() + "/bucket/key");
+        auto client = makeTestClient(uri, "", {}, /*is_s3express_bucket=*/ false);
+        DB::S3Capabilities capabilities;
+        DB::Strings removed;
+        EXPECT_THROW(
+            DB::deleteFilesFromS3(client, uri.bucket, {"key1", "key2"}, /*if_exists=*/ true, capabilities, {}, /*batch_size=*/ 1000,
+                /*blob_storage_log=*/ nullptr, /*local_paths_for_blob_storage_log=*/ {}, /*file_sizes_for_blob_storage_log=*/ {},
+                /*profile_event=*/ {}, &removed),
+            DB::S3Exception);
+        EXPECT_EQ(removed, key.contains("key1") ? DB::Strings{"key2"} : DB::Strings{});
+    }
 }
 
 /// Stores that reject the automatic `MD5` request with a generic error code are retried with `SHA256` too.

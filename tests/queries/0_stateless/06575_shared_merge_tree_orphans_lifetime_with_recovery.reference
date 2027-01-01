@@ -10,12 +10,19 @@ r2 recovery: shared_merge_tree_orphaned_objects_lifetime = 0
 r2 recovery: merge_max_block_size = 8192
 OK
 other other: shared_merge_tree_orphaned_objects_lifetime = 0
+(BAD_ARGUMENTS)
+`shared_merge_tree_orphaned_objects_lifetime` is 0, but
+other other: shared_merge_tree_recovery_period_seconds = 0, shared_merge_tree_orphaned_objects_lifetime = 0
+OK
+-- the table has none, also if the statement for another replica does not say so
+other2 other: shared_merge_tree_orphaned_objects_lifetime = 0
 OK
 -- ALTER
 (BAD_ARGUMENTS)
 `shared_merge_tree_orphaned_objects_lifetime` is 3600, but
 (BAD_ARGUMENTS)
 `shared_merge_tree_orphaned_objects_lifetime` is 3600, but
+OK
 OK
 OK
 OK

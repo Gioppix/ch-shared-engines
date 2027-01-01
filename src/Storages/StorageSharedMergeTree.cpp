@@ -36,10 +36,12 @@
 #include <Storages/MergeTree/ReplicatedMergeTreeQueue.h>
 #include <Storages/MergeTree/ReplicatedMergeTreeTableMetadata.h>
 #include <Storages/MergeTree/checkDataPart.h>
+#include <Storages/MergeTree/checkProjectionContents.h>
 #include <Storages/PartitionCommands.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDatabaseEntry.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeGarbageReader.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMarks.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRestore.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
@@ -134,6 +136,7 @@ namespace ServerSetting
 
 namespace Setting
 {
+    extern const SettingsBool check_query_verify_projection_deleted_rows;
     extern const SettingsUInt64 max_partitions_per_insert_block;
     extern const SettingsUInt64 select_sequential_consistency;
 }
@@ -147,16 +150,17 @@ namespace
 constexpr UInt64 shards_of_new_table = 16;
 /// The shutdown of a server must not take long because of commits whose outcome is unknown.
 constexpr UInt64 max_resolve_on_shutdown_ms = 3000;
-
-constexpr size_t max_table_object_size = 1 << 20;
+/// Much longer than the few requests to the object storage need.
+constexpr UInt64 max_wait_for_proof_ms = 30'000;
 
 struct PartValidationTasks final : public IStorage::DataValidationTasksBase
 {
-    explicit PartValidationTasks(MergeTreeData::DataPartsVector parts_) : parts(std::move(parts_)) {}
+    PartValidationTasks(MergeTreeData::DataPartsVector parts_, ContextPtr context_) : parts(std::move(parts_)), context(std::move(context_)) {}
 
     size_t size() const override { return parts.size() - std::min(next.load(), parts.size()); }
 
     const MergeTreeData::DataPartsVector parts;
+    const ContextPtr context;
     std::atomic<size_t> next = 0;
 };
 
@@ -198,7 +202,8 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     std::unique_ptr<MergeTreeSettings> settings_,
     const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
     const String & create_query_without_secrets_,
-    const ZooKeeperMetadataTransactionPtr & database_transaction)
+    const ZooKeeperMetadataTransactionPtr & database_transaction,
+    bool is_filled_by_create)
     : MergeTreeData(
         table_id_,
         metadata_,
@@ -245,17 +250,28 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         SharedMergeTreeSession::Callbacks
         {
             .check_table = [this](const auto & table, auto check) { checkTable(table, check); },
+            .check_object_storage = [this](const auto & table) { checkObjectStorage(table); },
             .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
             .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
             .check_recovery = [this](auto & keeper, const auto & table, Int64 marker_czxid)
             {
                 return recovery->check(keeper, table, marker_czxid);
             },
-            .finish_recovery = [this](auto & keeper, const auto & opened, const auto & check_cancelled)
+            .prove_keeper = [this](const auto & keeper, const auto & table, const auto & check_cancelled)
+            {
+                return proveKeeper(keeper, table, check_cancelled);
+            },
+            .wait_for_recovery = [this](const auto & check_cancelled)
+            {
+                if (const auto position = updater->getPosition(); position > SharedMergeTreeRecovery::first_join_entry)
+                    recovery->waitForEntry(position, check_cancelled);
+            },
+            .finish_recovery = [this](const auto & keeper, const auto & opened, const auto & check_cancelled)
             {
                 return recovery->finishDroppedTable(keeper, *opened.table, opened.marker_czxid, check_cancelled);
             },
             .has_recovery_problem = [this] { return recovery->hasProblem(); },
+            .find_foreign_deletion = [this](const auto & joined) { return recovery->findForeignDeletion(joined, getCheckCancelled()); },
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
@@ -295,11 +311,10 @@ StorageSharedMergeTree::StorageSharedMergeTree(
     /// Before the definition is written on this server: `ATTACH` never takes a name that it does not find.
     if (!expectsExistingState(mode))
     {
-        if (hasRecovery())
-            checkLifetimeWithRecovery(*getSettings());
         auto definition = getDefinition();
         if (database_transaction)
             definition.database_entry = database_transaction->getEntryOfDefinition();
+        definition.must_be_new = is_filled_by_create;
         session->create(definition, create_query_zookeeper_retries_info);
     }
 }
@@ -443,9 +458,11 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     {
         if (has_recovery)
         {
+            /// Not before: the table can exist already, without recovery.
+            checkLifetimeWithRecovery(*getSettings());
             try
             {
-                getRecoveryObjects(object.incarnation).checkConditionalWrites();
+                getRecoveryObjects(object.incarnation).checkConditionalWritesOnce();
             }
             catch (Exception & e)
             {
@@ -497,26 +514,33 @@ void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & ta
 
     /// The names can be equal in two different services, so compare what is stored there.
     const auto path = getObjectPath(fmt::format("recovery/{}/table", marker.incarnation));
-    if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
+    const auto object = getRecoveryObjects(marker.incarnation).tryRead<TableObject>("table", /*is_expected=*/ true);
+    if (!object)
+    {
+        /// Of a table that was dropped and cleaned, this is what is left.
+        if (getRecoveryObjects(marker.incarnation).tryRead<IncarnationEnd>(incarnation_end_name))
+            throw Exception(ErrorCodes::FILE_DOESNT_EXIST,
+                "The object storage says that the table {} was dropped or recovered, but Keeper still has it at {}, for example because it was restored "
+                "from an older snapshot. The data of the table is gone", marker.incarnation, zookeeper_info.path);
         throw Exception(ErrorCodes::FILE_DOESNT_EXIST,
             "The object {} of the table at {} does not exist on the disk {}. Either the disk uses another object storage than the other replicas, or data was lost",
             path, zookeeper_info.path, overlay_disk->getName());
+    }
 
-    const auto object = parseRecord<TableObject>(
-        storage->readSmallObjectAndGetObjectMetadata(StoredObject(path), getContext()->getReadSettings(), max_table_object_size).data);
-    if (object.incarnation != marker.incarnation || object.table_path != zookeeper_info.path || object.root != marker.root
-        || object.root_id != marker.root_id || object.shards != marker.shards)
+    if (object->incarnation != marker.incarnation || object->table_path != zookeeper_info.path || object->root != marker.root
+        || object->root_id != marker.root_id || object->shards != marker.shards)
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} describes another table than the one at {}", path, zookeeper_info.path);
 }
 
 void StorageSharedMergeTree::checkLifetimeWithRecovery(const MergeTreeSettings & settings) const
 {
-    static constexpr Int64 min_seconds = 24 * 60 * 60;
+    static constexpr auto min_seconds = SharedMergeTreeRecovery::min_orphans_lifetime_seconds;
     const Int64 seconds = settings[MergeTreeSetting::shared_merge_tree_orphaned_objects_lifetime].totalSeconds();
     if (seconds < min_seconds)
         throw Exception(ErrorCodes::BAD_ARGUMENTS,
             "The setting `shared_merge_tree_orphaned_objects_lifetime` is {}, but a table that can be recovered from the object storage needs at "
-            "least {} seconds, one day. If Keeper loses entries, the objects of the last inserts belong to no part until somebody recovers the table",
+            "least {} seconds, one day. If Keeper loses entries, the objects of the last inserts belong to no part until somebody recovers the table. "
+            "Only a table that is created with `shared_merge_tree_recovery_period_seconds = 0` can have a shorter time",
             seconds, min_seconds);
 }
 
@@ -627,6 +651,64 @@ SharedMergeTreeDroppedTablesCleaner::Location StorageSharedMergeTree::getLocatio
 void StorageSharedMergeTree::showSignOfLife() const
 {
     SharedMergeTreeDroppedTablesCleaner::instance().addSignOfLife(getContext(), getLocation(), overlay_disk->getObjectStorage());
+}
+
+namespace
+{
+
+std::optional<SharedMergeTreeSession::RecoveryProblem> toProblem(const SharedMergeTreeMarks::Comparison & comparison, bool has_recovery)
+{
+    const auto obstacle = SharedMergeTreeMarks::findObstacle(comparison, has_recovery);
+    if (!obstacle)
+        return {};
+    const bool is_older = comparison.age == SharedMergeTreeMarks::Age::Older;
+    return SharedMergeTreeSession::RecoveryProblem{.reason = *obstacle, .is_keeper_behind = is_older, .ends_by_itself = !is_older};
+}
+
+}
+
+std::optional<SharedMergeTreeSession::RecoveryProblem> StorageSharedMergeTree::findMarksObstacle(const SharedMergeTreeSession::Joined & current) const
+{
+    const auto marks = SharedMergeTreeDroppedTablesCleaner::instance().getMarks(getLocation());
+    const auto comparison = marks->compareSometimes(current.keeper, getRootObjects(current.table->getMarker().root_id));
+    return toProblem(comparison, current.table->hasRecovery());
+}
+
+void StorageSharedMergeTree::checkMarks(const SharedMergeTreeSession::Joined & current) const
+{
+    if (const auto problem = findMarksObstacle(current))
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "{}", problem->reason);
+}
+
+std::optional<time_t> StorageSharedMergeTree::getTimeOfNewestMark(const SharedMergeTreeSession::Joined & current) const
+{
+    const auto marks = SharedMergeTreeDroppedTablesCleaner::instance().getMarks(getLocation());
+    const auto comparison = marks->compare(current.keeper, getRootObjects(current.table->getMarker().root_id));
+    if (const auto obstacle = SharedMergeTreeMarks::findObstacle(comparison, current.table->hasRecovery()))
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "{}", *obstacle);
+    if (comparison.age == SharedMergeTreeMarks::Age::Current && !comparison.time)
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The object storage does not say when an object was written, so nobody knows the age of others");
+    return comparison.time;
+}
+
+std::optional<SharedMergeTreeSession::RecoveryProblem> StorageSharedMergeTree::proveKeeper(
+    const zkutil::ZooKeeperPtr & keeper, const SharedMergeTreeKeeper & table, const std::function<void()> & check_cancelled) const
+{
+    /// One request can be repeated for an hour. Without a query, nobody else would stop it, and a drop that waits holds up all others.
+    const auto check = [check_cancelled, watch = Stopwatch()]
+    {
+        check_cancelled();
+        if (watch.elapsedMilliseconds() >= max_wait_for_proof_ms)
+            throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+                "The object storage has not answered for {} ms, so it is not proven that Keeper has not started with an older copy of its data",
+                max_wait_for_proof_ms);
+    };
+    const ThreadGroupSwitcher switcher(
+        SharedMergeTreeRecovery::makeStoppableGroup(getContext(), check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
+    const auto marks = SharedMergeTreeDroppedTablesCleaner::instance().getMarks(getLocation());
+    const auto comparison = marks->compareAtOnce(
+        keeper, getRootObjects(table.getMarker().root_id), /*has_to_begin=*/ table.hasRecovery(), check);
+    return toProblem(comparison, table.hasRecovery());
 }
 
 void StorageSharedMergeTree::shutdown(bool is_drop)
@@ -762,6 +844,9 @@ void StorageSharedMergeTree::restoreReplica(bool is_forced, const ZooKeeperRetri
         result = session->restore(check_cancelled);
     }
 
+    /// Like `CREATE`, see `SharedMergeTreeSession::createOrJoin`.
+    recovery->waitForEntry(updater->getPosition(), check_cancelled);
+
     /// After a restart, nothing but the definition tells whether this is the table that the replica had before. The operator can see it here.
     if (const auto & table = result.table)
         LOG_INFO(log, "SYSTEM RESTORE REPLICA has joined the table {} at {}, created at {}, with {} parts and {} rows",
@@ -774,6 +859,8 @@ void StorageSharedMergeTree::releaseLostTables()
 {
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::releaseLostTables");
     const auto joined = session->getJoined();
+    if (const auto problem = proveKeeper(joined->keeper, *joined->table, getCheckCancelled()))
+        throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "Cannot release the lost tables. {}", problem->reason);
     const auto released = DB::releaseLostTables(
         *joined->keeper, *joined->table, joined->epoch.marker_czxid, [this](const auto & incarnation) { return getRecoveryObjects(incarnation); });
     LOG_INFO(log, "SYSTEM RELEASE LOST TABLE has released {} lost tables that this one has replaced", released);
@@ -1018,8 +1105,8 @@ StorageSharedMergeTree::EpochsStatus StorageSharedMergeTree::getEpochsStatus() c
         if (joined->table->hasRecovery())
         {
             const auto recovery_record = parseRecord<Recovery>(joined->keeper->get(joined->table->recoveryPath()));
-            const auto since = joined->table->findTimeOfEntryAfter(*joined->keeper, recovery_record.position);
-            res.recovery_delay = since ? SharedMergeTreeRecovery::getSecondsSince(*since) : 0;
+            const auto missing = joined->table->findEntryAfter(*joined->keeper, recovery_record.position);
+            res.recovery_delay = std::max(missing ? SharedMergeTreeRecovery::getSecondsSince(missing->time_ms) : 0, recovery->getDamagedSeconds());
         }
     }
     catch (const Coordination::Exception & e)
@@ -1124,6 +1211,9 @@ void StorageSharedMergeTree::getStatus(ReplicatedTableStatus & res, bool with_zk
     res.columns_version = metadata_snapshot->metadata_version;
     res.absolute_delay = getAbsoluteDelay();
     res.zookeeper_exception = session->getReadonlyReason();
+    /// The table works, but nobody would look for the reason why it cannot be recovered any more.
+    if (res.zookeeper_exception.empty())
+        res.zookeeper_exception = recovery->getLostEntry();
     res.log_pointer = joined ? updater->getPosition() + 1 : 0;
     res.queue.queue_size = static_cast<UInt32>(updater->getUnopenedCount());
     res.queue.last_queue_update = static_cast<UInt32>(updater->getLastUpdateTime());
@@ -1221,7 +1311,7 @@ bool StorageSharedMergeTree::finishStatement(
 
 bool StorageSharedMergeTree::hasRecovery() const
 {
-    return recovery->isOn() || (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
+    return recovery->wasChecked() ? recovery->isOn() : (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
 }
 
 void StorageSharedMergeTree::commitBeforeReport(const ZooKeeperMetadataTransactionPtr & transaction) const
@@ -1844,7 +1934,7 @@ IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(const 
         if (parts.empty())
             throw Exception(ErrorCodes::NO_SUCH_DATA_PART, "No such data part '{}' to check in table {}", *part_name, getStorageID().getNameForLogs());
     }
-    return std::make_shared<PartValidationTasks>(std::move(parts));
+    return std::make_shared<PartValidationTasks>(std::move(parts), std::move(query_context));
 }
 
 std::exception_ptr StorageSharedMergeTree::explainMissingObject(const IMergeTreeDataPart & part) const
@@ -1866,15 +1956,25 @@ void StorageSharedMergeTree::checkArchiveInMemory(const IMergeTreeDataPart & par
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object of the part {} is not the same as the copy in the memory of this server", part.name);
 }
 
-std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationTasksPtr & check_task_list)
+std::exception_ptr StorageSharedMergeTree::explainFailedCheck(const IMergeTreeDataPart & part) const
 {
-    auto & tasks = assert_cast<PartValidationTasks &>(*check_task_list);
-    const size_t index = tasks.next.fetch_add(1);
-    if (index >= tasks.parts.size())
-        return {};
+    auto explanation = explainMissingObject(part);
+    try
+    {
+        std::rethrow_exception(explanation);
+    }
+    catch (const Exception & e)
+    {
+        /// If the epoch was closed, the objects of a good part can be gone, and without Keeper nobody knows. So the statement has to
+        /// fail. The interpreter would report other codes as a broken part.
+        if (e.code() != ErrorCodes::CORRUPTED_DATA)
+            throw Exception(ErrorCodes::ABORTED, "The check of the part {} has no result: {}", part.name, e.message());
+    }
+    return explanation;
+}
 
-    /// Only reports. A part that this server cannot read can be fine for the other replicas.
-    const auto & part = tasks.parts[index];
+CheckResult StorageSharedMergeTree::checkPart(const DataPartPtr & part) const
+{
     try
     {
         /// Everything else is read from memory for a tiny part, but only its object lasts.
@@ -1889,28 +1989,45 @@ std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationT
     {
         if (isRetryableException(std::current_exception()))
             throw;
-        auto report = [&]
-        {
-            tryLogCurrentException(log, fmt::format("The check of the part {} has failed", part->name));
-            return CheckResult(part->name, false, getCurrentExceptionMessage(/*with_stacktrace=*/ false));
-        };
+        auto error = std::current_exception();
         /// Asks for every error, because `checkDataPart` puts the one of a projection into another exception.
-        const bool is_missing_object = isObjectStorageNotFoundException(std::current_exception());
+        auto explanation = explainFailedCheck(*part);
+        if (isObjectStorageNotFoundException(error))
+            error = std::move(explanation);
+        tryLogException(error, log, fmt::format("The check of the part {} has failed", part->name));
+        return CheckResult(part->name, false, getExceptionMessage(error, /*with_stacktrace=*/ false));
+    }
+}
+
+std::optional<CheckResult> StorageSharedMergeTree::checkDataNext(DataValidationTasksPtr & check_task_list)
+{
+    auto & tasks = assert_cast<PartValidationTasks &>(*check_task_list);
+    const size_t index = tasks.next.fetch_add(1);
+    if (index >= tasks.parts.size())
+        return {};
+
+    /// Only reports. A part that this server cannot read can be fine for the other replicas.
+    const auto & part = tasks.parts[index];
+    auto result = checkPart(part);
+    if (!tasks.context->getSettingsRef()[Setting::check_query_verify_projection_deleted_rows])
+        return result;
+
+    const bool was_fine = result.success;
+    result = addProjectionContentsCheck(part, tasks.context, std::move(result));
+    if (was_fine && !result.success)
+    {
+        /// An object that is gone because the epoch was closed looks like a broken projection there.
         try
         {
-            std::rethrow_exception(explainMissingObject(*part));
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "{}", result.failure_message);
         }
-        catch (const Exception & e)
+        catch (...)
         {
-            /// If the epoch was closed, the objects of a good part can be gone, and without Keeper nobody knows. So the statement has to
-            /// fail. The interpreter would report other codes as a broken part.
-            if (e.code() != ErrorCodes::CORRUPTED_DATA)
-                throw Exception(ErrorCodes::ABORTED, "The check of the part {} has no result: {}", part->name, e.message());
-            if (is_missing_object)
-                return report();
+            /// Ok: the explanation needs a current exception, because it quotes its message.
+            explainFailedCheck(*part);
         }
-        return report();
     }
+    return result;
 }
 
 bool StorageSharedMergeTree::waitForProcessingQueue(UInt64 max_wait_milliseconds, SyncReplicaMode, std::unordered_set<String>)

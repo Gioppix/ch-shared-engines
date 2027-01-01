@@ -88,7 +88,7 @@ public:
                 auto & row = rows.emplace_back();
                 tryRead(row, [&](Row &)
                 {
-                    const auto entry = index.tryRead<RecoveryIndexEntry>(name);
+                    const auto entry = index.tryRead<RecoveryIndexEntry>(name, /*is_expected=*/ true);
                     /// The table was dropped, and the entry was deleted since the listing.
                     if (!entry)
                         return;
@@ -171,7 +171,7 @@ private:
         if (!generation)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The table has no state in the object storage, or has turned its recovery off");
 
-        const auto [state, records] = readRecoveryState(objects, row.table, *generation, check_cancelled);
+        const auto [state, records] = readRecoveryState(objects, row.table, *generation, ReadChain::Listed, check_cancelled);
         row.generation = *generation;
         row.position = state.position;
         row.parts = state.parts.size();

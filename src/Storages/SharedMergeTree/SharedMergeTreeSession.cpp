@@ -15,6 +15,7 @@
 #include <Storages/SharedMergeTree/RecoveryIndex.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/DateLUT.h>
@@ -25,6 +26,8 @@
 #include <Common/LocalDateTime.h>
 #include <Common/SipHash.h>
 #include <Common/Stopwatch.h>
+#include <Common/ThreadGroupSwitcher.h>
+#include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/KeeperException.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
@@ -61,6 +64,8 @@ namespace ErrorCodes
     extern const int REPLICA_ALREADY_EXISTS;
     extern const int TABLE_IS_READ_ONLY;
     extern const int TABLE_WAS_NOT_DROPPED;
+    extern const int TIMEOUT_EXCEEDED;
+    extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
 namespace FailPoints
@@ -69,6 +74,7 @@ namespace FailPoints
     extern const char smt_create_table_throw_before_recovery_is_on[];
     extern const char smt_create_table_throw_before_recovery_starts[];
     extern const char smt_create_table_pause_before_recovery_check[];
+    extern const char smt_create_table_pause_before_recovery_starts[];
     extern const char smt_drop_replica_pause_before_removal[];
     extern const char smt_disconnect_like_crash[];
     extern const char smt_epoch_status_fail[];
@@ -98,6 +104,8 @@ constexpr size_t check_cancelled_period_ms = 100;
 constexpr size_t max_retry_ms = 10'000;
 /// Closing the epoch only saves time for the next process, so it must not hold up the shutdown of a server.
 constexpr size_t max_close_ms = 3'000;
+/// Much longer than the object storage needs for the last entries of the log.
+constexpr UInt64 max_wait_of_drop_ms = 30'000;
 /// After a join that was in vain. Each one costs a read of all parts and holds back the log again.
 constexpr UInt64 min_pause_before_join_ms = 10'000;
 constexpr UInt64 max_pause_before_join_ms = 600'000;
@@ -286,9 +294,26 @@ std::exception_ptr SharedMergeTreeSession::explainMissingObject(const String & p
     switch (status)
     {
         case EpochStatus::Open:
+        {
+            std::optional<String> reason;
+            try
+            {
+                reason = callbacks.find_foreign_deletion(Joined{getKeeper(), protector->table, protector->epoch, /*attempts=*/ {}});
+            }
+            catch (...) // Ok: the message has the reason
+            {
+                return std::make_exception_ptr(Exception(ErrorCodes::ABORTED,
+                    "An object of the part {} is missing. It is not known whether data is lost, or whether the table was recovered in another "
+                    "Keeper and the object was deleted there ({}): {}", part_name, getCurrentExceptionMessage(/*with_stacktrace=*/ false), error));
+            }
+            if (reason)
+                return std::make_exception_ptr(Exception(ErrorCodes::TABLE_IS_READ_ONLY,
+                    "An object of the part {} is missing, and somebody outside of this Keeper was allowed to delete it. {}: {}",
+                    part_name, *reason, error));
             return std::make_exception_ptr(Exception(ErrorCodes::CORRUPTED_DATA,
                 "An object of the part {} is missing, although the epoch {} of this replica is open, so nobody was allowed to delete it. "
                 "Data is lost: {}", part_name, epoch, error));
+        }
         case EpochStatus::Closed:
             return describe_closed(fmt::format("the epoch {} of the replica was closed", epoch));
         case EpochStatus::Lost:
@@ -392,18 +417,18 @@ void SharedMergeTreeSession::create(const Definition & definition, const ZooKeep
         throw Exception(ErrorCodes::BAD_ARGUMENTS, no_uuid_message);
 
     /// Each attempt starts with a look at the path, so it does not matter whether the last one had an effect.
-    std::optional<UnfinishedCreation> unfinished;
+    CreationProgress progress;
     ZooKeeperRetriesControl retries("SharedMergeTreeSession::create", log, retries_info);
     try
     {
-        retries.retryLoop([&] { createOrJoin(definition, unfinished, check_cancelled); });
+        retries.retryLoop([&] { createOrJoin(definition, progress, check_cancelled, /*can_be_stopped=*/ retries_info.query_status != nullptr); });
     }
     catch (...)
     {
         try
         {
-            if (unfinished)
-                resolve(*getKeeper(), definition, unfinished);
+            if (progress.unfinished)
+                resolve(*getKeeper(), definition, progress);
         }
         catch (...)
         {
@@ -414,9 +439,9 @@ void SharedMergeTreeSession::create(const Definition & definition, const ZooKeep
     }
 }
 
-void SharedMergeTreeSession::resolve(
-    zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const
+void SharedMergeTreeSession::resolve(zkutil::ZooKeeper & keeper, const Definition & definition, CreationProgress & progress) const
 {
+    auto & unfinished = progress.unfinished;
     bool created = false;
     if (unfinished->table)
         created = unfinished->table->resolveCreate(keeper, unfinished->creation);
@@ -424,6 +449,8 @@ void SharedMergeTreeSession::resolve(
         unfinished->creation.cancel(keeper);
     LOG_INFO(log, "The interrupted creation of the table {} at {} {}",
         unfinished->creation.incarnation(), identity.table_path, created ? "had succeeded" : "had no effect");
+    if (created)
+        progress.created = unfinished->creation.incarnation();
 
     /// Only a refusal, or a request that was never sent, allows to delete the object. Otherwise the table can have existed,
     /// even if Keeper does not show it: a Keeper that was restored from an older snapshot has lost it, and its recovery
@@ -434,15 +461,15 @@ void SharedMergeTreeSession::resolve(
 }
 
 void SharedMergeTreeSession::createOrJoin(
-    const Definition & definition, std::optional<UnfinishedCreation> & unfinished, const std::function<void()> & check_cancelled)
+    const Definition & definition, CreationProgress & progress, const std::function<void()> & check_cancelled, bool can_be_stopped)
 {
     auto keeper = getKeeper();
 
     while (true)
     {
         check_cancelled();
-        if (unfinished)
-            resolve(*keeper, definition, unfinished);
+        if (progress.unfinished)
+            resolve(*keeper, definition, progress);
 
         auto opened = open(*keeper);
         switch (opened.state)
@@ -475,16 +502,16 @@ void SharedMergeTreeSession::createOrJoin(
                         "A new table needs another path",
                         identity.table_path, lost->first);
                 }
-                createTable(*keeper, definition, unfinished);
+                createTable(*keeper, definition, progress);
                 continue;
             }
             case SharedMergeTreeKeeper::OpenState::Dropping:
                 LOG_INFO(log, "Finishing the drop of the table {} at {} first", opened.table->getMarker().incarnation, identity.table_path);
                 try
                 {
-                    if (!callbacks.finish_recovery(*keeper, opened, check_cancelled))
+                    if (const auto reason = callbacks.finish_recovery(keeper, opened, check_cancelled))
                         throw Exception(ErrorCodes::TABLE_IS_READ_ONLY,
-                            "The previous table {} was recovered in another place, so its nodes stay here", opened.table->getMarker().incarnation);
+                            "The previous table {} {}, so its nodes stay here", opened.table->getMarker().incarnation, *reason);
                     opened.table->finishDrop(*keeper, check_cancelled);
                 }
                 catch (Exception & e)
@@ -514,11 +541,40 @@ void SharedMergeTreeSession::createOrJoin(
                 std::rethrow_exception(opened.error);
         }
 
+        const bool is_foreign = opened.member && !belongsTo(*opened.member, identity);
+        if (is_foreign && opened.member->server == identity.server)
+        {
+            const UUID uuid_of_member{unhexUInt<UInt128>(opened.member->table_uuid.data())};
+            /// This server still has the other table: its `DROP` waits, or it is detached. The new one would get all its rows, and the other one
+            /// would be without a name after `UNDROP TABLE` or `ATTACH TABLE`. The catalog keeps the UUID until the data of a table is removed.
+            /// This comes before the comparison of the structure, which would not say that the old table is still there.
+            if (DatabaseCatalog::instance().hasUUIDMapping(uuid_of_member))
+                throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
+                    "Replica {} of the table at {} already exists. It belongs to the table with the UUID {}, which this server still has. If that one "
+                    "was dropped, wait until it is gone from `system.dropped_tables`, or use UNDROP TABLE and then DROP TABLE ... SYNC. If it is "
+                    "detached, use ATTACH TABLE first. Or create the new table with another path",
+                    identity.replica, identity.table_path, uuid_of_member);
+        }
+
+        /// The rows of another statement and those of this one would be in one table, and if this one repeats the other, they would be there
+        /// twice. The other one can still be at work, so this does not depend on whether the table is empty. The error is not
+        /// `TABLE_ALREADY_EXISTS`, because with `IF NOT EXISTS` the statement would end without an error and without a table.
+        if (definition.must_be_new && opened.table->getMarker().incarnation != progress.created)
+            throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
+                "The table at {} already exists, so this statement cannot fill it: its rows would be added to those of the statement that has "
+                "created the table. To add them, create the replica with a plain CREATE TABLE and then use INSERT INTO ... SELECT. If the table "
+                "is left from a statement that has failed, wait until the server of that statement has removed it. If that server was killed, "
+                "use DROP TABLE ... SYNC there for the table whose name begins with `_tmp_replace_`. An inner table of a TimeSeries "
+                "table can be left, too. No server removes it, so drop it in the same way, but only after its statement has ended, and only if no "
+                "table, also no detached one, has the UUID in its name: otherwise its rows are still needed. Only if no server has the table any more, "
+                "remove it with a plain CREATE TABLE and DROP TABLE ... SYNC. Or create the new table with another path",
+                identity.table_path);
+
         callbacks.check_table(opened, StructureCheck::Equal);
         if (opened.recovery.state == "starting")
         {
             /// Also if somebody else has created the table, whose server can be gone. What counts is what the next look finds.
-            startRecovery(*keeper, definition, opened);
+            startRecovery(*keeper, definition, opened, /*is_own=*/ opened.table->getMarker().incarnation == progress.created);
             continue;
         }
         FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_recovery_check);
@@ -536,16 +592,6 @@ void SharedMergeTreeSession::createOrJoin(
         std::optional<SharedMergeTreeKeeper::Observation> observation;
         if (opened.member)
         {
-            const bool is_foreign = !belongsTo(*opened.member, identity);
-            const UUID uuid_of_member{unhexUInt<UInt128>(opened.member->table_uuid.data())};
-            /// This server still has the other table: its `DROP` waits, or it is detached. The new one would get all its rows, and the other one
-            /// would be without a name after `UNDROP TABLE` or `ATTACH TABLE`. The catalog keeps the UUID until the data of a table is removed.
-            if (is_foreign && opened.member->server == identity.server && DatabaseCatalog::instance().hasUUIDMapping(uuid_of_member))
-                throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
-                    "Replica {} of the table at {} already exists. It belongs to the table with the UUID {}, which this server still has. If that one "
-                    "was dropped, wait until it is gone from `system.dropped_tables`, or use UNDROP TABLE and then DROP TABLE ... SYNC. If it is "
-                    "detached, use ATTACH TABLE first. Or create the new table with another path",
-                    identity.replica, identity.table_path, uuid_of_member);
             if (is_foreign && opened.member_active)
                 throw Exception(ErrorCodes::REPLICA_ALREADY_EXISTS,
                     "Replica {} of the table at {} already exists and is active. It belongs to the server {}. "
@@ -580,7 +626,26 @@ void SharedMergeTreeSession::createOrJoin(
         {
             const auto pause_ms = join(keeper, std::move(opened), mode, observation);
             if (!pause_ms)
+            {
+                /// If Keeper starts with a copy from before this join, only the object storage can show that. So the statement does not succeed
+                /// before it can, and before Keeper has answered once more in the session of the join. In another session, the table is
+                /// compared again.
+                /// Without a query, as in a new replica of a `Replicated` database, no client gets an answer, and nobody could end the wait, not
+                /// even the server when it stops. Then the server writes the join by itself as soon as the table is in use.
+                if (can_be_stopped)
+                    callbacks.wait_for_recovery([&]
+                    {
+                        check_cancelled();
+                        if (keeper->expired())
+                            throw Coordination::Exception(Error::ZSESSIONEXPIRED);
+                        /// The table does not become readonly because of it before it is in use. Not with the code of such a table: for the statement,
+                        /// that would mean that it can begin again.
+                        if (callbacks.has_recovery_problem())
+                            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+                                "The table at {} was recovered in another Keeper, or this one has lost a part of it", identity.table_path);
+                    });
                 return;
+            }
             sleepForMilliseconds(std::min<UInt64>(1000, *pause_ms));
         }
         catch (const Coordination::Exception & e)
@@ -593,9 +658,9 @@ void SharedMergeTreeSession::createOrJoin(
     }
 }
 
-void SharedMergeTreeSession::createTable(
-    zkutil::ZooKeeper & keeper, const Definition & definition, std::optional<UnfinishedCreation> & unfinished) const
+void SharedMergeTreeSession::createTable(zkutil::ZooKeeper & keeper, const Definition & definition, CreationProgress & progress) const
 {
+    auto & unfinished = progress.unfinished;
     const auto root_id = SharedMergeTreeKeeper::initializeRoot(keeper, identity.root, randomID()).root_id;
     /// The session belongs to the whole server, so the reservation would stay as long as the server runs. From now on an
     /// exception leaves it to `resolve`.
@@ -651,19 +716,23 @@ void SharedMergeTreeSession::createTable(
         LOG_DEBUG(log, "The path {} has changed while the table was created, will look again: {}", identity.table_path, e.displayText());
         return;
     }
+    progress.created = marker.incarnation;
     unfinished.reset();
 }
 
 /// `start-1` is written before any epoch can exist, so before the first part, and it is never deleted. Whoever cleans up dropped tables
 /// relies on that: `T/format` is gone by then, and only a table that has nothing but the object `table` is one without recovery.
-void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const
+void SharedMergeTreeSession::startRecovery(
+    zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened, bool is_own) const
 {
     const auto & table = *opened.table;
     const auto & recovery = opened.recovery;
     const auto objects = callbacks.get_recovery_objects(table.getMarker().incarnation);
+    const auto start_name = getGenerationStartName(recovery.generation);
 
-    auto chain = readRecoveryChain(objects, recovery.generation);
-    if (!chain)
+    /// If this statement has created the table, somebody else can only have been faster a moment ago, and then `writeOnce` returns that state.
+    auto start = is_own ? std::nullopt : objects.tryRead<GenerationStart>(start_name, /*is_expected=*/ true);
+    if (!start)
     {
         const auto path = table.logPath(recovery.position);
         String data;
@@ -672,7 +741,7 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Def
         if (!keeper.tryGet(path, data) || !keeper.tryGet(table.tablePath() + "/format", format))
             return;
         const auto entry = parseRecord<LogEntry>(data);
-        if (entry.id != recovery.id)
+        if (entry.id != *recovery.id)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} has the id {}, but the recovery of the table starts with {}",
                 path, entry.id, *recovery.id);
 
@@ -684,29 +753,30 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Def
         nothing.definition = definition.create_query;
         StateFold fold(std::move(nothing), definition.token_window);
         fold.apply(recovery.position, entry);
-        const auto name = StateName{
+        const auto beginning = StateName{
             .is_first = true, .generation = recovery.generation, .position = recovery.position, .id = randomID()}.toString();
-        objects.write(name, std::move(fold).finish().state);
+        objects.write(beginning, std::move(fold).finish().state);
 
         fiu_do_on(FailPoints::smt_create_table_throw_before_recovery_starts,
         {
             throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the first state of the table counts");
         });
-        objects.writeOnce(getGenerationStartName(recovery.generation), GenerationStart{name, {}});
-
-        /// It can be the state of somebody else.
-        chain = readRecoveryChain(objects, recovery.generation);
-        if (!chain)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the table at {} was written, but it is not there",
-                getGenerationStartName(recovery.generation), identity.table_path);
+        FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_recovery_starts);
+        /// It can return the state of somebody else. Before the table is joined, `check_recovery` reads the state that counts.
+        start = objects.writeOnce(start_name, GenerationStart{beginning, {}});
     }
+    if (const auto first = StateName::parse(start->first); first.generation != recovery.generation || first.position != recovery.position)
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the table at {} names {}, but the recovery of the table starts at the position {}",
+            start_name, identity.table_path, start->first, recovery.position);
 
     fiu_do_on(FailPoints::smt_create_table_throw_before_recovery_is_on,
     {
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before recovery is turned on");
     });
-    table.setRecoveryOn(keeper, opened, chain->position, chain->id);
-    LOG_DEBUG(log, "The recovery of the table {} at {} starts with {}", table.getMarker().incarnation, identity.table_path, chain->beginning);
+    /// The object storage can have more than this state, if Keeper has started with an older copy of its data. The position in Keeper stays where it
+    /// is, so `check_recovery` finds the entries that this Keeper does not have, and nobody joins.
+    table.setRecoveryOn(keeper, opened);
+    LOG_DEBUG(log, "The recovery of the table {} at {} starts with {}", table.getMarker().incarnation, identity.table_path, start->first);
 }
 
 void SharedMergeTreeSession::rememberFirstLook(const OpenResult & opened)
@@ -1457,10 +1527,19 @@ void SharedMergeTreeSession::run()
         request = restore_request;
     }
 
+    /// Otherwise `stop`, and with it a `DROP TABLE`, would wait for as long as the object storage does not answer.
+    const auto check = [this]
+    {
+        if (stopped)
+            throw Exception(ErrorCodes::ABORTED, "The table is shut down");
+    };
+
     std::optional<size_t> next_run_ms;
     const auto held_before = held;
     try
     {
+        const ThreadGroupSwitcher switcher(
+            SharedMergeTreeRecovery::makeStoppableGroup(context, check), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
         auto current = tryGetJoined();
         const auto found = current && !current->keeper->expired() ? look(*current) : Look::Closed;
         if (found == Look::Good)
@@ -1907,8 +1986,26 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
     if (!has_uuid)
         return;
 
+    /// The server drops many tables at once and waits for all of them, also when it stops. So one whose object storage does not answer must not hold
+    /// up the others. The drop is repeated later, and then nothing has to be done twice.
+    auto ask_object_storage = [&](auto && ask)
+    {
+        auto check = [check_cancelled, watch = Stopwatch()]
+        {
+            check_cancelled();
+            if (watch.elapsedMilliseconds() >= max_wait_of_drop_ms)
+                throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "The object storage has not answered for {} ms, so the drop will be repeated later",
+                    max_wait_of_drop_ms);
+        };
+        const ThreadGroupSwitcher switcher(
+            SharedMergeTreeRecovery::makeStoppableGroup(context, std::move(check)), ThreadName::UNKNOWN, /*allow_existing_group=*/ true);
+        return ask();
+    };
+
     auto keeper = getKeeper();
     size_t retries = 0;
+    /// The comparison counts for this session, because a Keeper that starts with other data does not know it any more.
+    bool is_compared = false;
     while (true)
     {
         check_cancelled();
@@ -1920,7 +2017,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             {
                 throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the nodes of a dropped table are removed");
             });
-            if (!callbacks.finish_recovery(*keeper, opened, check_cancelled))
+            if (ask_object_storage([&] { return callbacks.finish_recovery(keeper, opened, check_cancelled); }))
                 return;
             LOG_INFO(log, "Removing the nodes of the dropped table {} at {}", opened.table->getMarker().incarnation, identity.table_path);
             opened.table->finishDrop(*keeper, check_cancelled);
@@ -1945,12 +2042,13 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
         {
             case Owner::This:
                 result = opened.table->dropReplica(
-                    *keeper, identity.replica, owner, closeEntry(epoch, next_fence.fetch_add(1), epoch), DropAuthor::OwnEpoch);
+                    *keeper, identity.replica, owner, closeEntry(epoch, next_fence.fetch_add(1), epoch), DropAuthor::OwnEpoch,
+                    {}, {}, is_compared);
                 break;
             case Owner::Nobody:
                 result = opened.table->dropReplica(
                     *keeper, identity.replica, owner, closeEntry(opened.table->newEpoch(*keeper), 0, epoch), DropAuthor::FreshEpoch,
-                    ownership.observation, identity.data_directory);
+                    ownership.observation, identity.data_directory, is_compared);
                 break;
             case Owner::Other:
                 LOG_INFO(log, "Another process with the same UUIDs has the name {} at {}, with the epoch {}, so nothing in Keeper is changed",
@@ -1979,6 +2077,33 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             case DropResult::Retry:
                 pauseBeforeRetry(retries++, log, fmt::format("the replica {} of the table at {}", identity.replica, identity.table_path));
                 continue;
+            case DropResult::NotCompared:
+            {
+                const auto problem = ask_object_storage([&]
+                {
+                    auto found = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid);
+                    /// First, because the objects of a table that was dropped and cleaned before are gone, and only `end` is left.
+                    if (found && (found->is_replaced || found->is_keeper_behind))
+                        return found;
+                    /// With another disk, the comparison would say nothing about Keeper.
+                    if (opened.table->hasRecovery())
+                        callbacks.check_object_storage(*opened.table);
+                    return found ? found : callbacks.prove_keeper(keeper, *opened.table, check_cancelled);
+                });
+                if (!problem)
+                {
+                    is_compared = true;
+                    continue;
+                }
+                if (!problem->is_replaced && !problem->is_keeper_behind)
+                    throw Exception(problem->ends_by_itself ? ErrorCodes::TABLE_IS_READ_ONLY : ErrorCodes::CORRUPTED_DATA,
+                        "Replica {} is the last one of the table at {} that Keeper knows, and it is not known whether there are others. {}",
+                        identity.replica, identity.table_path, problem->reason);
+                LOG_WARNING(log, "Replica {} is the last one of the table {} at {} that this Keeper knows, but others can have the table. So only "
+                    "the local table is removed, and its nodes in Keeper and all of its objects stay. {}",
+                    identity.replica, opened.table->getMarker().incarnation, identity.table_path, problem->reason);
+                return;
+            }
             case DropResult::Left:
                 LOG_INFO(log, "Replica {} has left the table at {}", identity.replica, identity.table_path);
                 return;

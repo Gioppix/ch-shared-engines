@@ -225,7 +225,16 @@ protected:
         return table.findGarbage(*zk, first.joined, max_entries, holding);
     }
 
-    std::optional<CleaningPlan> begin(const Garbage & garbage) const { return table.beginCleaning(*zk, first.joined, garbage); }
+    CleaningPlan beginAll(const VectorWithMemoryTracking<Garbage> & batch) const { return table.beginCleaning(*zk, first.joined, batch); }
+
+    /// A batch of one record. Nothing if it is finished already.
+    std::optional<CleaningPlan> begin(const Garbage & garbage) const
+    {
+        auto plan = beginAll({garbage});
+        if (plan.records.empty())
+            return {};
+        return plan;
+    }
 
     bool finish(const CleaningPlan & plan) const { return table.finishCleaning(*zk, first.joined, plan); }
 
@@ -369,7 +378,7 @@ TEST_F(SharedMergeTreeCleaningTest, EmptyEntryLetsTheLastOneGo)
     found = find(100);
     ASSERT_EQ(found.garbage.size(), 1);
     EXPECT_FALSE(found.is_finished);
-    const auto plan = table.beginCleaning(*zk, first.joined, found.garbage.front());
+    const auto plan = begin(found.garbage.front());
     ASSERT_TRUE(plan);
     EXPECT_TRUE(plan->has_changed_list);
     ASSERT_TRUE(table.finishCleaning(*zk, first.joined, *plan));
@@ -796,8 +805,8 @@ TEST_F(SharedMergeTreeCleaningTest, AnnounceDeleteAndFinish)
 
     const auto cleaning = begin(find().garbage.at(0));
     ASSERT_TRUE(cleaning);
-    EXPECT_EQ(uidsOf(cleaning->unreferenced), (UIDs{a.uid, b.uid}));
-    EXPECT_TRUE(cleaning->referenced.empty());
+    EXPECT_EQ(uidsOf(cleaning->records.at(0).unreferenced), (UIDs{a.uid, b.uid}));
+    EXPECT_TRUE(cleaning->records.at(0).referenced.empty());
     EXPECT_EQ(getList(), (UIDs{a.uid, b.uid}));
 
     /// The next cleaner after a crash takes it over, and writes nothing before it deletes.
@@ -806,14 +815,14 @@ TEST_F(SharedMergeTreeCleaningTest, AnnounceDeleteAndFinish)
     ASSERT_TRUE(again);
     EXPECT_EQ(hooked->writes, writes);
     EXPECT_EQ(again->list_version, cleaning->list_version);
-    EXPECT_EQ(uidsOf(again->unreferenced), (UIDs{a.uid, b.uid}));
+    EXPECT_EQ(uidsOf(again->records.at(0).unreferenced), (UIDs{a.uid, b.uid}));
 
     EXPECT_TRUE(finish(*again));
     EXPECT_FALSE(zk->exists(table.logPath(3)));
     EXPECT_TRUE(getList().empty());
-    /// The first one was only slow.
-    EXPECT_TRUE(finish(*cleaning));
-    EXPECT_FALSE(begin(cleaning->garbage));
+    /// The first one was only slow. It looks again and finds nothing to do.
+    EXPECT_FALSE(finish(*cleaning));
+    EXPECT_FALSE(begin(cleaning->records.at(0).garbage));
     EXPECT_TRUE(getList().empty());
     EXPECT_TRUE(find().garbage.empty());
 }
@@ -830,8 +839,8 @@ TEST_F(SharedMergeTreeCleaningTest, ReferencedPartIsRetired)
 
     const auto cleaning = begin(find().garbage.at(0));
     ASSERT_TRUE(cleaning);
-    EXPECT_EQ(uidsOf(cleaning->unreferenced), (UIDs{a.uid}));
-    EXPECT_EQ(uidsOf(cleaning->referenced), (UIDs{b.uid}));
+    EXPECT_EQ(uidsOf(cleaning->records.at(0).unreferenced), (UIDs{a.uid}));
+    EXPECT_EQ(uidsOf(cleaning->records.at(0).referenced), (UIDs{b.uid}));
     EXPECT_EQ(getList(), (UIDs{a.uid}));
     EXPECT_TRUE(finish(*cleaning));
     EXPECT_FALSE(zk->exists(table.logPath(3)));
@@ -874,14 +883,15 @@ TEST_F(SharedMergeTreeCleaningTest, TwoCleanersDivideAgain)
     };
     const auto cleaning = begin(found.garbage[0]);
     ASSERT_TRUE(cleaning && other);
-    EXPECT_EQ(uidsOf(cleaning->unreferenced), (UIDs{a.uid, b.uid}));
+    EXPECT_EQ(uidsOf(cleaning->records.at(0).unreferenced), (UIDs{a.uid, b.uid}));
     EXPECT_EQ(getList(), (UIDs{c.uid, d.uid, a.uid, b.uid}));
 
     /// What the other one is deleting stays in the list.
     EXPECT_TRUE(finish(*cleaning));
     EXPECT_EQ(getList(), (UIDs{c.uid, d.uid}));
     EXPECT_FALSE(zk->exists(table.retiredPath(b.uid)));
-    EXPECT_TRUE(finish(*other));
+    EXPECT_FALSE(finish(*other));
+    EXPECT_FALSE(begin(found.garbage[0]));
     EXPECT_EQ(getList(), (UIDs{c.uid, d.uid}));
 }
 
@@ -902,7 +912,7 @@ TEST_F(SharedMergeTreeCleaningTest, OldDivisionCannotFinish)
     zk->remove(table.referencesPath(b.uid) + "/" + referrer);
     const auto fast = begin(garbage);
     ASSERT_TRUE(fast);
-    EXPECT_EQ(uidsOf(fast->unreferenced), (UIDs{a.uid, b.uid}));
+    EXPECT_EQ(uidsOf(fast->records.at(0).unreferenced), (UIDs{a.uid, b.uid}));
     EXPECT_FALSE(finish(*slow));
     EXPECT_TRUE(zk->exists(table.logPath(3)));
     EXPECT_FALSE(zk->exists(table.retiredPath(b.uid)));
@@ -1041,6 +1051,153 @@ TEST_F(SharedMergeTreeCleaningTest, MissingReferenceStopsCleaning)
     EXPECT_FALSE(begin(garbage));
 }
 
+TEST_F(SharedMergeTreeCleaningTest, BatchFinishesOnlyWhatIsGone)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    auto c = insert(3);
+    c.deps.push_back({b.uid, marker.incarnation, b.own_blobs, b.own_bytes});
+    addReference(b, c.uid);
+    const auto d = insert(4);
+    merge({a, b}, "all_1_2_1");
+    merge({c}, "all_3_3_1");
+    merge({d}, "all_4_4_1");
+    insert(5);
+    setPositions(8);
+    const auto found = find();
+    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{5, 6, 7}));
+
+    auto writes = hooked->writes;
+    auto plan = beginAll(found.garbage);
+    EXPECT_EQ(hooked->writes, writes + 1);
+    ASSERT_EQ(plan.records.size(), 3);
+    EXPECT_EQ(uidsOf(plan.records[0].referenced), (UIDs{b.uid}));
+    EXPECT_EQ(getList(), (UIDs{a.uid, c.uid, d.uid}));
+
+    /// An object of the last record is left.
+    plan.records.pop_back();
+    writes = hooked->writes;
+    EXPECT_TRUE(finish(plan));
+    EXPECT_EQ(hooked->writes, writes + 1);
+    EXPECT_FALSE(zk->exists(table.logPath(5)));
+    EXPECT_FALSE(zk->exists(table.logPath(6)));
+    EXPECT_TRUE(zk->exists(table.logPath(7)));
+    EXPECT_EQ(getList(), (UIDs{d.uid}));
+
+    /// The reference has gone in the same write as the record of its owner has come.
+    EXPECT_FALSE(zk->exists(table.referencePath(b.uid, c.uid)));
+    const auto rest = find();
+    ASSERT_EQ(sequencesOf(rest.garbage), (Numbers{7, -1}));
+    plan = beginAll(rest.garbage);
+    ASSERT_EQ(plan.records.size(), 2);
+    EXPECT_EQ(getList(), (UIDs{d.uid, b.uid}));
+    EXPECT_TRUE(finish(plan));
+    EXPECT_TRUE(getList().empty());
+    EXPECT_TRUE(zk->getChildren("/t/retired").empty());
+}
+
+TEST_F(SharedMergeTreeCleaningTest, FinishedRecordLeavesTheBatch)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    const auto c = insert(3);
+    merge({a}, "all_1_1_1");
+    merge({b}, "all_2_2_1");
+    merge({c}, "all_3_3_1");
+    insert(4);
+    setPositions(7);
+    const auto garbage = find().garbage;
+    ASSERT_EQ(sequencesOf(garbage), (Numbers{4, 5, 6}));
+
+    /// Before the first one writes, ...
+    hooked->before_write = [&]
+    {
+        const auto other = begin(garbage[0]);
+        ASSERT_TRUE(other && finish(*other));
+    };
+    const auto slow = beginAll(garbage);
+    EXPECT_EQ(slow.finished_entries, (Numbers{4}));
+    ASSERT_EQ(slow.records.size(), 2);
+    EXPECT_EQ(getList(), (UIDs{b.uid, c.uid}));
+
+    /// ... and while it deletes.
+    const auto other = begin(garbage[2]);
+    ASSERT_TRUE(other && finish(*other));
+    EXPECT_FALSE(finish(slow));
+    EXPECT_TRUE(zk->exists(table.logPath(5)));
+    EXPECT_EQ(getList(), (UIDs{b.uid}));
+    const auto again = beginAll(garbage);
+    EXPECT_EQ(again.finished_entries, (Numbers{4, 6}));
+    EXPECT_TRUE(finish(again));
+    EXPECT_TRUE(getList().empty());
+    EXPECT_TRUE(find().garbage.empty());
+}
+
+TEST_F(SharedMergeTreeCleaningTest, DamagedRecordStopsTheBatch)
+{
+    const auto a = insert(1);
+    auto b = insert(2);
+    b.deps.push_back({a.uid, marker.incarnation, a.own_blobs, a.own_bytes});
+    const auto c = insert(3);
+    merge({c}, "all_3_3_1");
+    merge({b}, "all_2_2_1");
+    merge({c}, "all_3_3_2");
+    insert(4);
+    setPositions(7);
+    const auto garbage = find().garbage;
+    ASSERT_EQ(garbage.size(), 3);
+
+    const auto writes = hooked->writes;
+    EXPECT_EQ(errorOf([&] { beginAll({garbage[0], garbage[1]}); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(errorOf([&] { beginAll({garbage[0], garbage[2]}); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(hooked->writes, writes);
+    EXPECT_TRUE(getList().empty());
+}
+
+TEST_F(SharedMergeTreeCleaningTest, ListHasRoomForSomeOfTheBatch)
+{
+    const auto a = insert(1);
+    const auto b = insert(2);
+    const auto c = insert(3);
+    const auto d = insert(4);
+    merge({a, b}, "all_1_2_1");
+    merge({c}, "all_3_3_1");
+    merge({d}, "all_4_4_1");
+    insert(5);
+    setPositions(8);
+    const auto garbage = find().garbage;
+    ASSERT_EQ(garbage.size(), 3);
+    auto fill = [&](size_t size)
+    {
+        UIDs uids;
+        for (size_t i = 0; i < size; ++i)
+            uids.push_back(AttemptID{String(32, 'e'), 'i', i}.toString());
+        setList(uids);
+    };
+
+    fill(998);
+    EXPECT_EQ(beginAll(garbage).records.size(), 1);
+    EXPECT_EQ(getList().size(), 1000);
+
+    /// The first one goes even if it does not fit, otherwise a large one would never go.
+    fill(1000);
+    EXPECT_EQ(beginAll(garbage).records.size(), 1);
+    EXPECT_EQ(getList().size(), 1002);
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{5}));
+
+    fill(1001);
+    EXPECT_TRUE(beginAll(garbage).records.empty());
+    EXPECT_EQ(getList().size(), 1001);
+
+    /// It was begun while its second part had a reference.
+    auto uids = getList();
+    uids.push_back(a.uid);
+    setList(uids);
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{5}));
+    EXPECT_EQ(beginAll(garbage).records.size(), 1);
+    EXPECT_EQ(getList().size(), 1003);
+}
+
 TEST_F(SharedMergeTreeCleaningTest, OrphanIsOnlyWhatNobodyCanOwn)
 {
     auto uid_of = [](const Member & member, char kind, UInt64 counter) { return AttemptID{member.owner.epoch, kind, counter}.toString(); };
@@ -1147,19 +1304,31 @@ TEST_F(SharedMergeTreeCleaningTest, FeatureStopsSweep)
     EXPECT_EQ(find_orphans().size(), 1);
 
     const auto format = zk->get("/t/format");
-    zk->set("/t/format", format + "feature: recovery draft\n");
-    EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
-    EXPECT_TRUE(table.readSweepTimes(*zk, first.joined).has_recovery);
+    zk->set("/t/format", format + "feature: recovery\n");
+    EXPECT_EQ(find_orphans().size(), 1);
+    EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).feature_without_sweep);
+
+    /// The parts of the recovered table use the objects of this one.
+    zk->create("/t/replaced", "format version: 1\ngeneration: 1\n", zkutil::CreateMode::Persistent);
+    EXPECT_EQ(errorOf([&] { find_orphans(); }), ErrorCodes::TABLE_IS_READ_ONLY);
+    zk->remove("/t/replaced");
+    EXPECT_EQ(find_orphans().size(), 1);
 
     /// The records of patch parts are where all the others are.
-    zk->set("/t/format", format + "feature: lightweight updates\n");
-    EXPECT_EQ(find_orphans().size(), 1);
-    EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).has_recovery);
+    for (const auto * features : {"feature: lightweight updates\n", "feature: lightweight updates\nfeature: recovery\n"})
+    {
+        zk->set("/t/format", format + features);
+        EXPECT_EQ(find_orphans().size(), 1);
+        EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).feature_without_sweep);
+    }
 
     /// A newer server can keep objects for reasons that this one does not know.
     zk->set("/t/format", format + "feature: future\n");
     EXPECT_NE(errorOf([&] { find_orphans(); }), 0);
     EXPECT_NE(errorOf([&] { table.readSweepTimes(*zk, first.joined); }), 0);
+    Format future;
+    future.features = {String(Format::recovery), "future"};
+    EXPECT_EQ(SharedMergeTreeKeeper::findFeatureWithoutSweep(future), "future");
 }
 
 TEST_F(SharedMergeTreeCleaningTest, TimesOfSweep)
@@ -1237,6 +1406,7 @@ TEST_F(SharedMergeTreeCleaningTest, NothingNewWhileListIsLong)
 class SharedMergeTreeRecoverableCleaningTest : public SharedMergeTreeCleaningTest
 {
 protected:
+    /// The joins of both replicas are entries, too, so the first insert has the number 3.
     SharedMergeTreeRecoverableCleaningTest() : SharedMergeTreeCleaningTest(/*has_recovery=*/ true) { }
 
     void setRecovery(Int64 position) const
@@ -1252,12 +1422,12 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingAboveTheRecoveryPosition)
     const auto b = insert(2);
     merge({a, b}, "all_1_2_1");
     insert(3);
-    setPositions(4);
+    setPositions(6);
     EXPECT_TRUE(find().garbage.empty());
-    setRecovery(2);
+    setRecovery(4);
     EXPECT_TRUE(find().garbage.empty());
-    setRecovery(3);
-    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{3}));
+    setRecovery(5);
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{5}));
 }
 
 TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsDeletedAfterReplacement)
@@ -1269,11 +1439,11 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsDeletedAfterReplacement)
     const auto d = insert(4);
     merge({c, d}, "all_3_4_1");
     insert(5);
-    setPositions(7);
-    setRecovery(7);
+    setPositions(9);
+    setRecovery(9);
 
     const auto found = find();
-    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{3, 6}));
+    ASSERT_EQ(sequencesOf(found.garbage), (Numbers{5, 8}));
     const auto begun = begin(found.garbage[0]);
     ASSERT_TRUE(begun);
     const auto list = getList();
@@ -1337,19 +1507,87 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, RecoveryLog)
     EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1, /*last_entry=*/ last + 5).entries.size(), last);
     EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid + 1, 1); }), ErrorCodes::TABLE_IS_READ_ONLY);
 
+    /// Whatever the caller expects, the entries are right, and all are there that the caller knows.
+    auto expect = [&](Int64 position, Int64 last_entry)
+    {
+        const SharedMergeTreeKeeper::ExpectedRecoveryLog expected{.position = position, .last_entry = last_entry};
+        const auto found = table.readRecoveryLog(*zk, czxid, 1 << 20, {}, SharedMergeTreeKeeper::LogOf::Table, expected);
+        ASSERT_LE(found.entries.size(), read.entries.size()) << position << " " << last_entry;
+        EXPECT_GE(found.entries.size(), last_entry ? std::min(last_entry, last) : last) << position << " " << last_entry;
+        /// With the right position, not one more.
+        if (!position && last_entry)
+            EXPECT_EQ(found.entries.size(), std::min(last_entry, last)) << last_entry;
+        for (size_t i = 0; i < found.entries.size(); ++i)
+        {
+            EXPECT_EQ(found.entries[i].number, read.entries[i].number);
+            EXPECT_EQ(found.entries[i].text, read.entries[i].text);
+        }
+        EXPECT_EQ(found.version, read.version);
+    };
+    for (const auto & [position, last_entry] : std::vector<std::pair<Int64, Int64>>{
+        {0, last}, {0, last - 3}, {0, last + 5}, {0, 0}, {2, last}, {last, last}, {last + 1, 1}, {0, 1000}})
+        expect(position, last_entry);
+
     const auto id = parseRecord<LogEntry>(read.entries[2].text).id;
-    EXPECT_TRUE(table.advanceRecovery(*zk, czxid, read, 3, id));
+    /// A key of a later version can say something about the earlier position.
+    auto with_key = read;
+    with_key.recovery.extensions.emplace_back("x-about: the earlier position");
+    EXPECT_TRUE(table.advanceRecovery(*zk, czxid, with_key, 3, id));
     /// Another replica with the same delta is too late.
     EXPECT_FALSE(table.advanceRecovery(*zk, czxid, read, 3, id));
     EXPECT_EQ(errorOf([&] { table.advanceRecovery(*zk, czxid, read, 0, id); }), ErrorCodes::CORRUPTED_DATA);
     const auto next = table.readRecoveryLog(*zk, czxid, 1);
     EXPECT_EQ(next.recovery.position, 3);
     EXPECT_EQ(next.recovery.id, id);
+    EXPECT_TRUE(next.recovery.extensions.empty());
     ASSERT_EQ(next.entries.size(), 1);
     EXPECT_EQ(next.entries[0].number, 4);
 
+    /// What comes before a lost entry is still there, unless somebody needs a later one.
     zk->remove(table.logPath(5));
-    EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid, 1 << 20); }), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(table.readRecoveryLog(*zk, czxid, 1 << 20).entries.size(), 1);
+    EXPECT_EQ(errorOf([&] { table.readRecoveryLog(*zk, czxid, 1 << 20, /*last_entry=*/ 6); }), ErrorCodes::CORRUPTED_DATA);
+}
+
+TEST_F(SharedMergeTreeRecoverableCleaningTest, LostLogEntry)
+{
+    for (size_t i = 1; i <= 10; ++i)
+        insert(i);
+    setRecovery(3);
+    const auto czxid = first.joined.marker_czxid;
+    const auto last = static_cast<Int64>(zk->getChildren(table.logPath()).size()) - 1;
+    auto get_time = [&](Int64 number)
+    {
+        Coordination::Stat stat;
+        EXPECT_TRUE(zk->exists(table.logPath(number), &stat));
+        return stat.ctime;
+    };
+    auto expect_found = [&](Int64 position, Int64 number)
+    {
+        const auto found = table.findEntryAfter(*zk, position);
+        ASSERT_TRUE(found);
+        EXPECT_EQ(found->number, number);
+        EXPECT_EQ(found->time_ms, get_time(number));
+    };
+
+    expect_found(3, 4);
+    EXPECT_FALSE(table.findEntryAfter(*zk, last));
+    EXPECT_NO_THROW(table.checkHasEntryAfter(*zk, czxid, 3, last));
+
+    zk->remove(table.logPath(4));
+    zk->remove(table.logPath(5));
+    expect_found(3, 6);
+    EXPECT_THROW(table.readRecoveryLog(*zk, czxid, 1 << 20), LostLogEntryException);
+    EXPECT_THROW(table.checkHasEntryAfter(*zk, czxid, 3, last), LostLogEntryException);
+    /// Somebody has written a delta meanwhile, or the table is another one.
+    EXPECT_NO_THROW(table.checkHasEntryAfter(*zk, czxid, 4, last));
+    EXPECT_NO_THROW(table.checkHasEntryAfter(*zk, czxid + 1, 3, last));
+    /// The table has stopped.
+    table.setReplaced(*zk, czxid, 1);
+    EXPECT_NO_THROW(table.checkHasEntryAfter(*zk, czxid, 3, last));
+    /// Somebody is removing the table.
+    zk->removeRecursive(table.logPath());
+    EXPECT_FALSE(table.findEntryAfter(*zk, 3));
 }
 
 TEST_F(SharedMergeTreeRecoverableCleaningTest, NothingIsWrittenAfterReplacement)
@@ -1382,8 +1620,8 @@ TEST_F(SharedMergeTreeRecoverableCleaningTest, ReplacementBeforeAnnouncement)
     const auto b = insert(2);
     merge({a, b}, "all_1_2_1");
     insert(3);
-    setPositions(4);
-    setRecovery(4);
+    setPositions(6);
+    setRecovery(6);
 
     const auto found = find();
     ASSERT_EQ(found.garbage.size(), 1);

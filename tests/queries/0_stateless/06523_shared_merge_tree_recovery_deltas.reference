@@ -1,7 +1,7 @@
 -- inserts do not wait, a statement does
-0
-0
+2
 1
+2
 -- a delta contains the entries as they are in Keeper
 1	0
 -- a writer stops after its delta: the next one goes on from there
@@ -30,8 +30,8 @@
 2
 -- somebody recovers the table in another Keeper: nothing is deleted any more
 -- the table stays like this until somebody drops it, so its next looks at Keeper write nothing
+-- when its last replica is dropped, all nodes and objects stay for the recovered table, and there is no `end`
 -- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop
-(UNKNOWN_STATUS_OF_TRANSACTION)
 format version: 1\ngeneration: 1\n
 (TABLE_IS_READ_ONLY)
 (TABLE_IS_READ_ONLY)

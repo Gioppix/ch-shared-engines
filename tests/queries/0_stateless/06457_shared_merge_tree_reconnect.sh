@@ -2,7 +2,7 @@
 # Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
 # no-parallel: failpoints, and SYSTEM RECONNECT ZOOKEEPER
-# long: a replica writes its position every 10 to 20 seconds
+# long: a replica writes its position every 30 to 60 seconds
 
 # The client also prints log messages of the server, and one of them can name another error than the statement.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -18,6 +18,7 @@ function disable_failpoints()
         SYSTEM DISABLE FAILPOINT smt_insert_pause_before_commit;
         SYSTEM DISABLE FAILPOINT smt_join_lose_reply;
         SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome;
+        SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime;
         SYSTEM DISABLE FAILPOINT smt_session_pause;
     "
 }
@@ -81,8 +82,26 @@ function wait_until_writable()
     wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't'"
 }
 
-# The cleaner must not remove entries of the log that the test looks at.
-sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+# An attempt whose reply was lost together with the session leaves its objects to a sweep. It takes them only when the position of the replica
+# says that the attempt has failed, and that is written with a delay.
+function sweep()
+{
+    local start end=$((SECONDS + 120))
+    start=$(sql "SELECT now64(6)")
+    sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
+    while ((SECONDS < end)); do
+        sql "SYSTEM START CLEANUP $1; SYSTEM FLUSH LOGS text_log"
+        [[ $(sql "SELECT count() > 0 FROM system.text_log WHERE event_date >= yesterday() AND event_time_microseconds >= '$start'
+            AND position(logger_name, '$CLICKHOUSE_DATABASE.$1 ') > 0 AND message LIKE 'The sweep has deleted the objects of 1 parts%'") == 1 ]] && break
+        sleep 0.5
+    done
+    ((SECONDS < end)) || echo "timeout: no sweep has deleted the objects"
+    sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
+}
+
+# The cleaner must not remove entries of the log that the test looks at. With recovery, the object storage would get the log as it is at any
+# moment, and the test changes it by hand.
+sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
 epoch=$(get_epoch)
 sql "INSERT INTO t VALUES (1)"
 
@@ -105,8 +124,7 @@ expect UNKNOWN_STATUS_OF_INSERT "INSERT INTO t VALUES (4)"
 reconnect
 wait_until_writable
 sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
-# As long as an outcome is unknown, the replica holds back its position. The audit after the test finds the object of the part
-# that was not inserted, if it is still there.
+# As long as an outcome is unknown, the replica holds back its position.
 wait_for "SELECT extract(value, 'applied: ([0-9-]*)') = (SELECT toString(toUInt64(max(substring(name, 5)))) FROM system.zookeeper WHERE path = '$path/log')
     FROM system.zookeeper WHERE path = '$path/epochs/$epoch' AND name = 'position'"
 sql "SELECT k FROM t ORDER BY k"
@@ -174,3 +192,6 @@ $CLICKHOUSE_KEEPER_CLIENT -q "set '$path/log/$last' '$record'"
 sql "ATTACH TABLE t"
 wait_until_writable
 sql "SELECT count() FROM t"
+
+# The insert of 3 was refused only in the next session. The audit after the test finds its object, if it is still there.
+sweep t

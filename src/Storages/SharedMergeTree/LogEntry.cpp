@@ -18,14 +18,19 @@ using namespace RecordIO;
 namespace
 {
 
-void checkType(std::string_view type)
+bool isKnownType(std::string_view type)
 {
     static constexpr std::string_view types[] =
     {
         "create", "recovered", "insert", "update", "attach", "merge", "mutate", "drop", "detach", "replace",
         "move out", "move in", "alter", "mutation", "forget mutation", "close epoch", "empty",
     };
-    require(std::ranges::contains(types, type), "log type");
+    return std::ranges::contains(types, type);
+}
+
+void checkType(std::string_view type)
+{
+    require(isKnownType(type), "log type");
 }
 
 /// The cleaner uses just a removal to enumerate objects. A dependency on the
@@ -414,6 +419,21 @@ template <> struct Codec<LogEntry>
 template <> LogEntry parseRecord<LogEntry>(std::string_view text)
 {
     return read<LogEntry>(text, Codec<LogEntry>{}, Reader::Kind::Log);
+}
+
+LogEntry parseEntryOfDelta(std::string_view text)
+{
+    /// It is the first key, and no value contains a line break.
+    static constexpr std::string_view key = "\ntype: ";
+    if (const auto begin = text.find(key); begin != std::string_view::npos)
+    {
+        const auto type = text.substr(begin + key.size(), text.find('\n', begin + key.size()) - begin - key.size());
+        if (!isKnownType(type))
+            throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION,
+                "The log in the object storage has an entry of the type '{}', which this version of SharedMergeTree does not know",
+                type.substr(0, 64));
+    }
+    return parseRecord<LogEntry>(text);
 }
 
 template String serializeRecord<LogEntry>(const LogEntry &);

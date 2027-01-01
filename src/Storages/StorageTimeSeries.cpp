@@ -191,6 +191,26 @@ std::vector<StorageTimeSeries::Target> StorageTimeSeries::findTargets(const ASTC
 }
 
 
+Strings StorageTimeSeries::getInnerTableNames(const ASTCreateQuery & create_query, const StorageID & table_id)
+{
+    Strings names;
+    for (const auto & target : findTargets(create_query))
+        if (target.is_inner_table)
+            names.push_back(getTimeSeriesInnerTableName(target.kind, table_id, getTimeSeriesVersion(create_query)));
+    return names;
+}
+
+Strings StorageTimeSeries::getPossibleInnerTableNames(const ASTStorage & engine, const StorageID & table_id)
+{
+    ASTCreateQuery create_query;
+    create_query.set(create_query.storage, engine.clone());
+    Strings names;
+    for (auto target_kind : getTargetKinds())
+        names.push_back(getTimeSeriesInnerTableName(target_kind, table_id, getTimeSeriesVersion(create_query)));
+    return names;
+}
+
+
 std::vector<StorageTimeSeries::Target> StorageTimeSeries::buildTargets(
     const ASTCreateQuery & create_query,
     const StorageID & table_id,
@@ -228,7 +248,7 @@ std::vector<StorageTimeSeries::Target> StorageTimeSeries::buildTargets(
                     : ASTPtr{});
             createTimeSeriesInnerTable(
                 target.kind, target.table_id.uuid, *inner_columns, inner_engine, table_id, getTimeSeriesVersion(create_query), local_context,
-                is_restore_from_backup);
+                is_restore_from_backup, create_query.fillsNewTable());
         }
     }
 

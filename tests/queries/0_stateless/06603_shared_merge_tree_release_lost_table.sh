@@ -14,7 +14,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
 root=$($CLICKHOUSE_CLIENT -q "SELECT value FROM system.server_settings WHERE name = 'shared_merge_tree_root_path'")
-other=$(printf 'f%.0s' {1..32})
+# A random one, because some of its objects stay for ever, and other tests in this bucket invent incarnations, too.
+other=$($CLICKHOUSE_CLIENT -q "SELECT lower(hex(randomString(16)))")
 
 function sql()
 {
@@ -112,7 +113,7 @@ count_blobs "$first"
 is_registered "$first"
 
 # Another recovery of the first table has stopped after the second one had won.
-read_object "$first/table" | sed "s/$first/$other/" | write_object "$other/table"
+read_object "$first/table" | sed "/^x-checksum: /d; s/$first/$other/" | write_object "$other/table"
 read_object "$second/predecessors" | write_object "$other/predecessors"
 printf 'format version: 1\nroot id: %s\n' "$other" | write_object "$first/attempt-$other"
 

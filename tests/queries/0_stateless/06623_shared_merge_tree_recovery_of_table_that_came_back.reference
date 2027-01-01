@@ -1,0 +1,14 @@
+-- nobody can create a table over it
+refused
+refused
+refused
+1
+nothing in Keeper
+-- the objects of the first one are needed, so they stay
+-- it can be recovered
+recoverable	5
+0	5	7
+1	5	7
+2	5	7
+3	5	7
+10	6	7

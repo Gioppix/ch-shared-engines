@@ -2,97 +2,125 @@
 EXTENDS Naturals
 
 \* Two cleaners can overlap when a lease is lost. Both use the old
-\* incarnation. Entry N is drained, followed by an empty head. Only
-\* uid 2 has a reference. A separate retired uid 3 is ready too.
+\* incarnation. Each one cleans several records in one batch. Record
+\* entry is drained, it has removed uid 2 and maybe uid 1, and only 2
+\* has a reference. Record three is a retired uid without one. Record
+\* two exists after uid 2 has moved from the entry to retired.
 CONSTANT Fault
 Workers == {1, 2}
-Inputs == {1, 2}
-VARIABLES entry, retired, cleaning, version, reused, referenced, started, gone, work
+Names == {"entry", "two", "three"}
+VARIABLES inputs, entry, retired, cleaning, version, reused, referenced, started, gone, work
+
+UidsOf(record) == CASE record = "entry" -> inputs [] record = "two" -> {2} [] record = "three" -> {3}
+Uids(batch) == UNION {UidsOf(record) : record \in batch}
+Exists(record) == IF record = "entry" THEN entry ELSE UidsOf(record) \subseteq retired
 
 Init ==
+    /\ inputs \in {{1, 2}, {2}}
     /\ entry = TRUE /\ retired = {3} /\ referenced = TRUE
     /\ cleaning = {} /\ version = 0 /\ reused = FALSE
     /\ started = {} /\ gone = {}
-    /\ work = [i \in Workers |-> [phase |-> "pick", job |-> {}, mine |-> {},
+    /\ work = [i \in Workers |-> [phase |-> "pick", batch |-> {}, mine |-> {},
                                  seen |-> 0, saved |-> {}, retried |-> FALSE]]
 
 Release ==
     /\ referenced /\ referenced' = FALSE
-    /\ UNCHANGED <<entry, retired, cleaning, version, reused, started, gone, work>>
+    /\ UNCHANGED <<inputs, entry, retired, cleaning, version, reused, started, gone, work>>
 
-\* A new table at this path has another N. Its cleaning list is
+\* A new table at this path has another entry. Its cleaning list is
 \* empty, either initially or after cleaning an unrelated entry.
 Reuse ==
     /\ ~reused /\ reused' = TRUE
     /\ entry' = TRUE /\ retired' = {} /\ cleaning' = {} /\ version' \in {0, 2}
-    /\ UNCHANGED <<referenced, started, gone, work>>
+    /\ UNCHANGED <<inputs, referenced, started, gone, work>>
 
-Exists(job) == IF job = Inputs THEN entry ELSE job \subseteq retired
-
+\* A retired uid is only picked without a reference. That is final.
 Pick(i) ==
     /\ ~reused /\ work[i].phase = "pick"
-    /\ \E job \in {Inputs, {2}, {3}} :
-        /\ Exists(job)
-        \* Isolate the division of N before and after the last reference vanishes.
-        /\ Fault # "NoFinishVersion" \/ job = Inputs
-        /\ work' = [work EXCEPT ![i].job = job, ![i].phase = "read"]
-    /\ UNCHANGED <<entry, retired, cleaning, version, reused, referenced, started, gone>>
+    /\ \E batch \in (SUBSET Names) \ {{}} :
+        /\ \A record \in batch : Exists(record)
+        /\ "two" \in batch => ~referenced
+        /\ work' = [work EXCEPT ![i].batch = batch, ![i].phase = "read"]
+    /\ UNCHANGED <<inputs, entry, retired, cleaning, version, reused, referenced, started, gone>>
 
-\* Observe the list and divide the work. A lost comparison can
-\* trigger one fresh read, including a new decision about uid 2.
+\* One moment: the list, the references, and which records are still
+\* there. The others are finished and leave the batch. After a lost
+\* comparison, everything is decided again once.
 Read(i) ==
     LET w == work[i]
-        retry == w.phase \in {"publish", "delete"} /\ w.seen # version
-        mine == IF referenced /\ Fault # "IgnoreReference" THEN w.job \ {2} ELSE w.job
-    IN /\ ~reused /\ mine # {}
+        batch == IF Fault \in {"NoRecord", "OneRecord"} THEN w.batch ELSE {record \in w.batch : Exists(record)}
+        retry == w.phase \in {"publish", "delete"}
+                 /\ (w.seen # version \/ \E record \in w.batch : ~Exists(record))
+        mine == IF referenced /\ Fault # "IgnoreReference" THEN Uids(batch) \ {2} ELSE Uids(batch)
+    IN /\ ~reused /\ batch # {}
        /\ w.phase = "read" \/ (retry /\ ~w.retried)
-       /\ work' = [work EXCEPT ![i].phase = "publish", ![i].mine = mine,
+       /\ work' = [work EXCEPT ![i].phase = "publish", ![i].batch = batch, ![i].mine = mine,
                                ![i].saved = cleaning, ![i].seen = version, ![i].retried = retry]
-       /\ UNCHANGED <<entry, retired, cleaning, version, reused, referenced, started, gone>>
+       /\ UNCHANGED <<inputs, entry, retired, cleaning, version, reused, referenced, started, gone>>
 
 Publish(i) ==
     LET w == work[i]
-    IN /\ w.phase = "publish"
+    IN /\ w.phase = "publish" /\ ~(w.mine \subseteq w.saved)
        /\ ~reused \/ Fault = "NoPublishMarker"
-       /\ Exists(w.job) \/ Fault = "NoRecord"
+       /\ \/ \A record \in w.batch : Exists(record)
+          \/ Fault = "NoRecord"
+          \/ Fault = "OneRecord" /\ \E record \in w.batch : Exists(record)
        /\ version = w.seen \/ Fault = "NoPublishVersion"
        /\ cleaning' = IF Fault = "Overwrite" THEN w.mine ELSE w.saved \cup w.mine
        /\ version' = version + 1
        /\ work' = [work EXCEPT ![i].phase = "delete", ![i].seen = version', ![i].saved = cleaning']
-       /\ UNCHANGED <<entry, retired, reused, referenced, started, gone>>
+       /\ UNCHANGED <<inputs, entry, retired, reused, referenced, started, gone>>
 
-\* Each uid has two objects. The manifest goes last. A retry of
-\* a successful delete can confirm absence without changing state.
+\* If all uids are in the list already, or none has to go there, nothing
+\* is written, and nothing is checked before the deletion.
+Skip(i) ==
+    LET w == work[i]
+    IN /\ w.phase = "publish" /\ w.mine \subseteq w.saved
+       /\ work' = [work EXCEPT ![i].phase = "delete"]
+       /\ UNCHANGED <<inputs, entry, retired, cleaning, version, reused, referenced, started, gone>>
+
+\* Each uid has two objects. The manifest goes last. The object storage
+\* can refuse each of them, so some uids of a batch can stay for ever. A
+\* retry of a successful delete can confirm absence without changing state.
 Delete(i) ==
     /\ work[i].phase = "delete" \/ (Fault = "EarlyDelete" /\ work[i].phase = "publish")
     /\ \E uid \in work[i].mine \ gone :
         /\ started' = started \cup {uid}
         /\ gone' = IF uid \in started THEN gone \cup {uid} ELSE gone
-    /\ UNCHANGED <<entry, retired, cleaning, version, reused, referenced, work>>
+    /\ UNCHANGED <<inputs, entry, retired, cleaning, version, reused, referenced, work>>
 
+\* Only the records whose uids are all gone or referenced. The others
+\* stay in the log or in retired, and their uids in the list. If no uid
+\* of the finished ones is in the list, the list is not touched.
 Finish(i) ==
     LET w == work[i]
-    IN /\ w.phase = "delete"
-       /\ w.mine \subseteq (IF Fault = "EarlyFinish" THEN started ELSE gone)
+        confirmed == IF Fault = "EarlyFinish" THEN started ELSE gone
+        complete == {record \in w.batch : (UidsOf(record) \cap w.mine) \subseteq confirmed}
+        done == IF Fault = "FinishAll" /\ complete # {} THEN w.batch ELSE complete
+        cleaned == IF Fault = "ForgetRefused" THEN w.mine ELSE Uids(done) \cap w.mine
+    IN /\ w.phase = "delete" /\ done # {}
        /\ ~reused \/ Fault = "NoFinishMarker"
-       /\ Exists(w.job)
-       /\ version = w.seen \/ (Fault = "NoFinishVersion" /\ w.mine = {1} /\ 2 \in cleaning)
-       /\ entry' = (entry /\ w.job # Inputs)
-       /\ retired' = (retired \ w.job) \cup (IF Fault = "NoRetire" THEN {} ELSE w.job \ w.mine)
-       /\ cleaning' = w.saved \ w.mine
-       /\ version' = version + 1
+       /\ \A record \in done : Exists(record)
+       /\ version = w.seen \/ cleaned = {} \/ Fault = "NoFinishVersion"
+       /\ entry' = (entry /\ "entry" \notin done)
+       /\ retired' = (retired \ Uids(done)) \cup (IF Fault = "NoRetire" THEN {} ELSE Uids(done) \ w.mine)
+       /\ cleaning' = IF cleaned = {} THEN cleaning ELSE w.saved \ cleaned
+       /\ version' = IF cleaned = {} THEN version ELSE version + 1
        /\ work' = [work EXCEPT ![i].phase = "done"]
-       /\ UNCHANGED <<referenced, started, gone, reused>>
+       /\ UNCHANGED <<inputs, referenced, started, gone, reused>>
 
-Next == Release \/ Reuse \/ \E i \in Workers : Pick(i) \/ Read(i) \/ Publish(i) \/ Delete(i) \/ Finish(i)
+Next == Release \/ Reuse \/ \E i \in Workers : Pick(i) \/ Read(i) \/ Publish(i) \/ Skip(i) \/ Delete(i) \/ Finish(i)
 
-Records == IF reused THEN {} ELSE retired \cup (IF entry THEN Inputs ELSE {})
+Records == IF reused THEN {} ELSE retired \cup (IF entry THEN inputs ELSE {})
 Listed == (started \intersect Records) \subseteq cleaning
 Backed == cleaning \subseteq Records
 Kept == referenced => 2 \notin (cleaning \cup started)
-Tracked == reused \/ (Inputs \cup {3}) \subseteq (Records \cup gone)
+Tracked == reused \/ (inputs \cup {3}) \subseteq (Records \cup gone)
 NewTable == reused => entry
 NoRetireWitness == Fault # "RetireProbe" \/ ~(~reused /\ ~entry /\ 2 \in gone /\ 2 \notin retired /\ cleaning = {}
-                                             /\ \E i \in Workers : work[i].job = {2})
+                                             /\ \E i \in Workers : "two" \in work[i].batch)
 NoRetryWitness == Fault # "RetryProbe" \/ ~(\E i \in Workers : work[i].retried /\ work[i].phase = "done")
+\* One cleaner has finished only one record of its batch, and the other cleaner the rest.
+NoPartWitness == Fault # "PartProbe" \/ ~(work[1].batch = {"entry", "three"} /\ work[2].batch = {"entry"}
+                                         /\ \A i \in Workers : work[i].phase = "done")
 =============================================================================

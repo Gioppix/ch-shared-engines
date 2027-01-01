@@ -55,11 +55,11 @@ function show()
     sql "SELECT count(), sum(v) FROM $1"
 }
 
-# What the statements have written to the log of the table, each one once.
+# What the statements have written to the log of the table, each one once. With recovery, the first join has an `empty` entry.
 function show_log()
 {
     sql "SELECT arrayStringConcat(groupArray(type), ', ') FROM (SELECT extract(value, 'type: ([a-z ]+)') AS type FROM system.zookeeper
-        WHERE path = '$path/$1/log' AND type NOT IN ('create', 'insert', 'merge', 'mutate', 'forget mutation') ORDER BY name)"
+        WHERE path = '$path/$1/log' AND type NOT IN ('create', 'empty', 'insert', 'merge', 'mutate', 'forget mutation') ORDER BY name)"
 }
 
 for recovery in 0 10000; do

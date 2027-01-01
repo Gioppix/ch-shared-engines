@@ -79,7 +79,8 @@ public:
         std::unique_ptr<MergeTreeSettings> settings_,
         const ZooKeeperRetriesInfo & create_query_zookeeper_retries_info,
         const String & create_query_without_secrets_,
-        const ZooKeeperMetadataTransactionPtr & database_transaction);
+        const ZooKeeperMetadataTransactionPtr & database_transaction,
+        bool is_filled_by_create);
 
     ~StorageSharedMergeTree() override;
 
@@ -322,6 +323,9 @@ private:
     /// For an `ALTER` that replaces the definition in the `Replicated` database by the one of this shard, which has the structure `metadata`.
     /// Throws if they differ, because the shard has missed another `ALTER`: nobody would get that one from the definition any more.
     void checkDefinitionInDatabase(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
+    /// The database refuses a definition by which the table depends on itself, for example through a dictionary. It must not get such an `ALTER`
+    /// after the commit, because then the definition on disk could never be written.
+    void checkDependencies(const StorageInMemoryMetadata & metadata, const ContextPtr & query_context) const;
     void takeSettingsAndComments(const ASTPtr & create_query, const ContextPtr & query_context);
     /// Calls `step` with the session, again after each error that can go away, like a lost connection. Throws after `timeout_ms`, or if
     /// `check_stopped` throws. `step` gets a function that throws in these cases.
@@ -345,9 +349,16 @@ private:
         const CheckCancelled & check_cancelled) const;
     /// For `alter_sync = 2`: until all replicas that are alive have applied the entry.
     void waitForActiveReplicas(Int64 entry, const CheckCancelled & check_cancelled) const;
-    /// For a part that was written with `written_with`, if the table was altered since. Returns the version with which it can be
-    /// committed all the same, or throws.
-    Int32 getMetadataVersionForCommit(
+    struct ChangedStructure
+    {
+        StorageMetadataPtr metadata;
+        /// Nothing if the part is as good as every older one. Then it can be committed with the version of `metadata`. Otherwise its rows have
+        /// to be written again, and this is what the `ALTER`s have done to their columns, see `applyAlters`. That can be nothing at all.
+        std::optional<MutationCommands> alters;
+    };
+    /// For a part that was written with `written_with`, if Keeper has refused it because the table was altered since. Throws if nobody knows any
+    /// more what has happened to the columns.
+    ChangedStructure getChangedStructure(
         const SharedMergeTreeSession::JoinedPtr & joined, const StorageInMemoryMetadata & written_with, const CheckCancelled & check_cancelled);
 
     /// What this server knows about a mutation besides its text. Each server finds it out for itself.
@@ -429,6 +440,18 @@ private:
     SharedMergeTreeRecoveryObjects getRecoveryObjects(const String & incarnation) const;
     /// Other Keepers can see from now on that the tables of this root are in use.
     void showSignOfLife() const;
+    /// Why no objects may be deleted here at present, if that is so: nothing proves that Keeper has not started with an older copy of its data.
+    /// See `SharedMergeTreeMarks`. The proof counts for the session of `current`, and usually it is there already. If the problem ends by itself,
+    /// the next mark can bring the proof.
+    std::optional<SharedMergeTreeSession::RecoveryProblem> findMarksObstacle(const SharedMergeTreeSession::Joined & current) const;
+    /// Throws then.
+    void checkMarks(const SharedMergeTreeSession::Joined & current) const;
+    /// The same for a statement, which cannot wait for the next mark.
+    std::optional<SharedMergeTreeSession::RecoveryProblem> proveKeeper(
+        const zkutil::ZooKeeperPtr & keeper, const SharedMergeTreeKeeper & table, const std::function<void()> & check_cancelled) const;
+    /// For a sweep: when the newest mark was written, by the clock of the object storage. Nothing if there are no marks and none are needed.
+    /// Throws like `checkMarks`.
+    std::optional<time_t> getTimeOfNewestMark(const SharedMergeTreeSession::Joined & current) const;
     /// Where the tables of this root have their data.
     SharedMergeTreeDroppedTablesCleaner::Location getLocation() const;
     /// The objects of all tables below this root in Keeper.
@@ -441,7 +464,8 @@ private:
     UInt64 getMaxLogEntries() const;
     /// After the commit of a statement: returns when the object storage has the entry, if the table can be recovered from it.
     void waitForRecovery(Int64 entry) const;
-    /// As long as the table has not been checked since the start of the server, only the setting is known.
+    /// As long as the table has not been checked since the start of the server, only the setting is known. It is on by default, so then this is
+    /// also true for a table without recovery.
     bool hasRecovery() const;
     /// For a statement of a `Replicated` database that has found nothing to do, maybe because an earlier one was not confirmed. The worker of
     /// the database waits before it reports the statement. Does nothing if there is no transaction, or if it was committed.
@@ -484,6 +508,10 @@ private:
     PackedFilesHeadPtr readMetadata(const SharedMergeTree::PartRecord & record, const std::string & path, size_t size, const String & hash) const;
     /// Compares the object of a tiny part or projection with its archive in the memory of this server. Does nothing for others.
     void checkArchiveInMemory(const IMergeTreeDataPart & part) const;
+    CheckResult checkPart(const DataPartPtr & part) const;
+    /// Throws if a failed check says nothing about the part, because other replicas do not keep its objects for this one any more.
+    /// Otherwise it returns the explanation for a missing object. Asks for the present exception.
+    std::exception_ptr explainFailedCheck(const IMergeTreeDataPart & part) const;
     SharedMergeTree::Manifest readManifest(const SharedMergeTree::PartRecord & record) const;
     /// As the join does it later. Before that, because this server reads the uncertain inserts with its own definition of the table, and the
     /// first state of the new table, which contains their partitions, is written only once. Throws if the definition is the one of another table.
@@ -612,6 +640,15 @@ private:
     /// Throws if this replica has not read the parts of the table since it was loaded.
     void checkHasReadParts() const;
 
+    /// The settings `max_table_size_rows`, `max_table_size_bytes_compressed` and `max_table_size_bytes_uncompressed`. The check of `MergeTreeData`
+    /// at the beginning of an `INSERT` adds up the open parts, and it does not know what the statement adds. These count the records of all parts.
+    bool hasTableSizeLimits() const;
+    /// Before each part of an insert, and before a detached part is attached. As in `MergeTree`, the part that exceeds the limit is still accepted.
+    void checkTableSizeLimits(const ContextPtr & query_context) const;
+    /// Before a partition is copied into this table. All of its parts count together. It is always allowed to add no more than what is replaced.
+    void checkTableSizeLimits(
+        const DataPartsVector & added_parts, const std::optional<String> & replaced_partition_id, const ContextPtr & query_context) const;
+
     void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
     /// The patch parts that all live parts have applied. Once a patch is one of them, it stays so.
@@ -728,6 +765,8 @@ private:
     void attachRestoredParts(MutableDataPartsVector && parts, const ContextPtr & query_context, const std::optional<ZooKeeperRetriesInfo> & zookeeper_retries_info) override;
     /// In the memory of each server alone, every replica would repeat a TTL merge.
     bool persistsTTLMergeTimes(const MergeTreeSettings &) const override { return true; }
+    /// One server makes a merge or a mutation, and the others read the same objects.
+    bool replicasCompareMergedParts() const override { return false; }
 
     const TableZnodeInfo zookeeper_info;
     /// The definition with which the table was created or loaded, for `getDefinitionWithoutSecrets`.

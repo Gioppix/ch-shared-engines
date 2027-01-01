@@ -1579,7 +1579,7 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeProjectionPartImpl(
         /// single one is installed as the projection of the resulting part by renaming, so it is a part of what
         /// replicas compare. Projections written on insert are not compared - other replicas fetch them.
         is_temp
-            ? getWriteSettingsForMergeOrMutation(write_settings, data.supportsReplication())
+            ? getWriteSettingsForMergeOrMutation(write_settings, data.replicasCompareMergedParts())
             : write_settings,
         static_cast<WrittenOffsetSubstreams *>(nullptr),
         try_adaptive_codec,

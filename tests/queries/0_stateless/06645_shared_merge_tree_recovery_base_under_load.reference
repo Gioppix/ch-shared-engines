@@ -1,0 +1,11 @@
+-- the log goes on while a state is written, and the state does not wait for it
+1
+1
+1
+recoverable	10
+-- whoever has written the newest state writes the next one, also if only the other replica writes the log
+['1']
+-- without it, the other one goes on
+['1','2']
+10
+recoverable	10

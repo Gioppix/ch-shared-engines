@@ -3,12 +3,16 @@
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage_fwd.h>
 #include <Interpreters/Context_fwd.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeMarks.h>
 #include <Common/Logger_fwd.h>
+#include <Common/Stopwatch.h>
 #include <base/types.h>
 
 #include <boost/noncopyable.hpp>
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <optional>
 
 
@@ -22,15 +26,25 @@ namespace DB
 
 /** Shows in the object storage that the tables of a root are in use: one of its servers writes the object `recovery_cross/<root id>/alive`
   * in each period, right after it has written to Keeper. Only its age matters. A server with the wrong Keeper configuration sees it, and
-  * does not recover these tables by mistake, see "Is the old side alive?" in `RECOVERY.md`.
+  * does not recover these tables by mistake, see "Is the old side alive?" in `RECOVERY.md`. The same server writes the next of the
+  * `SharedMergeTreeMarks` then, and deletes old ones.
+  *
+  * A server without tables with recovery takes part where there are marks. Otherwise nobody would write any after the last such table has gone,
+  * and the last one would show nothing about a Keeper that has started with an older copy.
   */
 class SharedMergeTreeSignOfLife : private boost::noncopyable
 {
 public:
     /// `prefix` is the key prefix of the disk. Each place in the object storage needs its own sign, because a recovery sees only one.
     SharedMergeTreeSignOfLife(
-        const ContextPtr & context_, String zookeeper_name_, String root_, const String & place, ObjectStoragePtr storage_, String prefix_);
+        const ContextPtr & context_, String zookeeper_name_, String root_, const String & place, std::shared_ptr<SharedMergeTreeMarks> marks_,
+        ObjectStoragePtr storage_, String prefix_);
 
+    /// A table with recovery is in use.
+    void begin();
+
+    /// Does not wait. The request that is under way is the last one.
+    void beginToStop() { stopped = true; }
     void stop();
 
     /// Whose turn it is. Every server looks once in a period.
@@ -62,6 +76,10 @@ private:
     const LoggerPtr log;
     /// Only for the task.
     Turn turn;
+    std::optional<Stopwatch> since_old_marks_are_removed;
+    const std::shared_ptr<SharedMergeTreeMarks> marks;
+    std::atomic<bool> has_recovery = false;
+    std::atomic<bool> stopped = false;
     BackgroundSchedulePoolTaskHolder task;
 };
 

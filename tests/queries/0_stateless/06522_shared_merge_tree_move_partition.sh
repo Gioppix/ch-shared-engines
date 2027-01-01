@@ -79,7 +79,7 @@ for storage in packed full; do
             # The cleaner must not remove the entries that the test counts. Merges come only from `OPTIMIZE`.
             sql "CREATE TABLE ${storage}_$table$i (p UInt8, k UInt64, v String, PROJECTION c (SELECT p, count() GROUP BY p))
                 ENGINE = SharedMergeTree('$path/$table', '$i') PARTITION BY p ORDER BY k
-                SETTINGS storage_policy = 's3_cache', min_bytes_for_full_part_storage = '$min_bytes', min_rows_for_full_part_storage = 0,
+                SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, min_bytes_for_full_part_storage = '$min_bytes', min_rows_for_full_part_storage = 0,
                     cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
         done
     done

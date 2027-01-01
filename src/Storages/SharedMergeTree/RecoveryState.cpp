@@ -125,6 +125,7 @@ void checkState(const TableState & state)
 template <> Delta parseRecord<Delta>(std::string_view text)
 {
     Delta result;
+    checkChecksum(text, Checksum::Required);
     Reader reader(text, Reader::Kind::Payload);
     reader.field("from id", result.from_id);
     Int64 to = 0;
@@ -158,7 +159,7 @@ template <> String serializeRecord<Delta>(const Delta & record)
         out << '\n';
         for (const auto & entry : record.entries)
             out << entry.text;
-    });
+    }, Checksum::Required);
 }
 
 namespace
@@ -190,6 +191,7 @@ void nestedParts(Writer & writer, const Segment & segment)
 
 template <> struct Codec<Segment>
 {
+    static constexpr auto checksum = Checksum::Required;
     static constexpr bool has_end_mark = true;
 
     void operator()(auto & io, auto & r) const
@@ -209,6 +211,7 @@ template <> Segment parseRecord<Segment>(std::string_view text)
 
 template <> struct Codec<TableState>
 {
+    static constexpr auto checksum = Checksum::Required;
     static constexpr bool has_end_mark = true;
 
     void operator()(auto & io, auto & r) const
@@ -304,6 +307,8 @@ void StateFold::apply(Int64 number, const LogEntry & entry)
     state.id = entry.id;
     state.created.reset();
     state.replica.reset();
+    /// They can say something about the state at the earlier position, and this version does not know what.
+    state.extensions.clear();
 }
 
 void StateFold::applyEpochs(const LogEntry & entry)

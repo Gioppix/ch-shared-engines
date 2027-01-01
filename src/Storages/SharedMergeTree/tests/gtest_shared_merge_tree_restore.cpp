@@ -24,6 +24,7 @@
 namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
     extern const int TABLE_IS_READ_ONLY;
 }
 
@@ -936,6 +937,57 @@ TEST_F(SharedMergeTreeRestoreStatementTest, Recover)
     /// Another server is too late, which is no error.
     run(zk);
     EXPECT_EQ(expectRecovered(*zk), incarnation);
+}
+
+/// Otherwise the table is closed for good, and it can neither be recovered nor used again if its old Keeper comes back.
+TEST_F(SharedMergeTreeRestoreStatementTest, DamagedSegment)
+{
+    const auto list = [&] { auto names = objects(source).list(); std::ranges::sort(names); return names; };
+    const auto before = list();
+    const auto name = std::ranges::find_if(before, [](const auto & object) { return object.starts_with("segment-"); });
+    ASSERT_NE(name, before.end());
+    const auto path = std::filesystem::path(directory->path()) / "recovery" / source / std::string(*name);
+    const auto size = std::filesystem::file_size(path);
+    const auto copy = path.parent_path().parent_path() / "copy";
+    std::filesystem::copy_file(path, copy);
+    std::filesystem::resize_file(path, size / 2);
+    waitUntilNotInUse();
+
+    EXPECT_EQ(getError(zk), ErrorCodes::CORRUPTED_DATA);
+    EXPECT_EQ(list(), before);
+    EXPECT_FALSE(zk->exists("/t"));
+    EXPECT_FALSE(zk->exists("/smt"));
+
+    std::filesystem::rename(copy, path);
+    waitUntilNotInUse();
+    run(zk);
+    expectRecovered(*zk);
+}
+
+/// The server that has begun the recovery can have a later version, and have added a key to its decision. It is still the same attempt.
+TEST_F(SharedMergeTreeRestoreStatementTest, EndWithAnUnknownKey)
+{
+    size_t decided = 0;
+    forEachMoment([&](const AtMoment & at_moment)
+    {
+        loseTable();
+        try
+        {
+            run(zk, [&] { at_moment([] { throw Stopped{}; }); });
+        }
+        catch (const Stopped &)
+        {
+            if (auto end = objects(source).tryRead<IncarnationEnd>("end"))
+            {
+                end->extensions.emplace_back("x-about: a later version");
+                objects(source).write("end", *end);
+                ++decided;
+            }
+            run(zk);
+        }
+        expectRecovered(*zk);
+    });
+    EXPECT_GT(decided, 0);
 }
 
 TEST_F(SharedMergeTreeRestoreStatementTest, StopAndRepeat)

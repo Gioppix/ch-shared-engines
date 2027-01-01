@@ -50,7 +50,12 @@ public:
     /// The metadata version of the last `ALTER` that had a mutation, also if the mutation was forgotten. 0 if there was none. A part that
     /// was written with a lower one and is not in the table yet can never be added: no mutation would convert it.
     Int32 getAltered() const { return altered; }
-    void setAltered(Int32 altered_) { altered = altered_; }
+    /// For the first reading of the table, before the mutations that are still there are added. Nobody knows which ones were forgotten before.
+    void setAltered(Int32 altered_) { altered = forgotten_alter = altered_; }
+
+    /// The commands of all `ALTER`s after the metadata version `after`, up to `until`, in their order. Nothing if one of their mutations can have
+    /// been forgotten. An `ALTER` without a mutation is not here, and nobody can tell it from a forgotten one.
+    std::optional<MutationCommands> getCommandsOfAlters(Int32 after, Int32 until) const;
 
     /// The last mutation that a part with this data version has behind it, and the first one that it has not. 0 if there is none.
     /// The names are those that `DistributedMergePredicate` needs.
@@ -94,6 +99,8 @@ private:
     size_t alter_mutations = 0;
     size_t clear_mutations = 0;
     Int32 altered = 0;
+    /// No `ALTER` after this one was forgotten.
+    Int32 forgotten_alter = 0;
 };
 
 using SharedMergeTreeMutationsPtr = std::shared_ptr<const SharedMergeTreeMutations>;

@@ -40,7 +40,7 @@ for storage in packed full; do
     echo "=== $storage"
     path="/clickhouse/tables/$CLICKHOUSE_DATABASE/$storage"
     [[ $storage == packed ]] && min_bytes='1T' || min_bytes=0
-    settings="storage_policy = 's3_cache', min_bytes_for_full_part_storage = '$min_bytes', min_rows_for_full_part_storage = 0,
+    settings="storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = 0, min_bytes_for_full_part_storage = '$min_bytes', min_rows_for_full_part_storage = 0,
         enable_block_number_column = 1, enable_block_offset_column = 1, part_minmax_index_columns = 'with_block_number_offset',
         shared_merge_tree_disable_merges_and_mutations_assignment = 1"
     sql "CREATE TABLE ${storage}_s (p UInt8, k UInt64) ENGINE = SharedMergeTree('$path/s', '1') PARTITION BY p ORDER BY k SETTINGS $settings"

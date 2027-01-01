@@ -1,0 +1,11 @@
+-- one object is refused
+several objects for each part	1
+entries	1
+parts	2
+they are in the list	1
+only their last objects are left	2	2
+the list is empty	1
+201	19900
+-- each request for the objects of several entries fails
+the list is empty	1
+201	19900

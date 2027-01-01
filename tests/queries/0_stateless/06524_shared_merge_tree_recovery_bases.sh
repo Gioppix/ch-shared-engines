@@ -30,22 +30,24 @@ function count_objects()
     sql "SELECT count() FROM s3('$directory/$1', 'clickhouse', 'clickhouse', 'One')"
 }
 
-# Until the newest state is the one at the end of the log, and everything before it is gone. Another base at the same position may stay.
+# Until the newest state is the one at the end of the log, and everything before the state before it is gone. $1: whether that one can be a base, 0 or 1 or both.
 function wait_for_base()
 {
-    local position last
+    local position last objects
     for _ in {1..600}; do
         position=$(get_position)
         last=$(sql "SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$root/log'")
-        if [[ $position == "$last" && $(count_objects "base-0000000001-$(printf %020d "$position")-*") -gt 0
-            && $(count_objects "base-*") == $(count_objects "base-0000000001-$(printf %020d "$position")-*")
-            && $(count_objects "segment-*") == $(count_objects "segment-0000000001-$(printf %020d "$position")-*")
-            && $(count_objects "delta-*") == 0 && $(count_objects "first-*") == 0 ]]; then
-            return
-        fi
+        objects=$(sql "
+            WITH objects AS (SELECT splitByChar('-', _file)[1] AS kind, toInt64(splitByChar('-', _file)[3]) AS position
+                    FROM s3('$directory/{first,base,segment,delta}-*', 'clickhouse', 'clickhouse', 'One')),
+                (SELECT arrayReverseSort(groupUniqArrayIf(position, kind IN ('first', 'base'))) FROM objects) AS states
+            SELECT states[1] = $position, length(states), min(position) = states[2], countIf(kind = 'first') = 0,
+                countIf(kind = 'segment' AND position = states[1]) > 0, countIf(kind = 'delta' AND position = states[2]) > 0
+            FROM objects FORMAT CSV")
+        [[ $position == "$last" && $objects == "1,2,1,"[$1]",1,1" ]] && return
         sleep 0.1
     done
-    echo "timeout: position $position, last entry $last"
+    echo "timeout: position $position, last entry $last, objects $objects"
 }
 
 function check_data()
@@ -76,13 +78,14 @@ sql "ALTER TABLE t_1 DROP PARTITION 3"
 echo "-- the first base"
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_write_base_always"
 sql "INSERT INTO t_1 SELECT number + 200 FROM numbers(50)"
-wait_for_base
+# The failpoint can already have given one before the insert.
+wait_for_base 01
 check_data
 
 echo "-- the next one takes over parts from it, but not the ones that are gone"
 sql "OPTIMIZE TABLE t_2 PARTITION 1 SETTINGS optimize_throw_if_noop = 1"
 sql "ALTER TABLE t_2 DROP PARTITION 2"
-wait_for_base
+wait_for_base 1
 check_data
 
 echo "-- a replica starts from a base, and everybody goes on from there"

@@ -1,0 +1,15 @@
+-- same_session
+1
+1
+-- after_restart
+1
+2
+-- an insert waits for the period, also in a new session
+1
+-- after a restart, the replica joins again, and the insert is written together with the join
+-- the table is recovered in another Keeper, while a new replica waits
+but the object storage does not have it yet
+The table was recovered in another Keeper
+(TABLE_IS_READ_ONLY)
+(UNKNOWN_STATUS_OF_TRANSACTION)
+0

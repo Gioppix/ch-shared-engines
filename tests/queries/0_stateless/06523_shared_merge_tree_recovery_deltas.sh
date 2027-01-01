@@ -15,6 +15,7 @@ trap '
         SYSTEM DISABLE FAILPOINT smt_commit_write_zk_fail_before_op;
         SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome;
         SYSTEM DISABLE FAILPOINT smt_session_pause;
+        SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime;
     "
     ' EXIT
 
@@ -98,7 +99,8 @@ function write_other_delta()
     done
     header=$(IFS=,; echo "${numbers[*]}")
     sql "INSERT INTO FUNCTION s3('$delta', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
-        SELECT concat('format version: 1\nfrom id: $id\nto: $((position + $#))', $header, '\n\n', $(IFS=,; echo "${texts[*]}"))"
+        SELECT concat(content, 'checksum: ', lower(hex(reverse(sipHash128(content)))), '\n')
+        FROM (SELECT concat('format version: 1\nfrom id: $id\nto: $((position + $#))', $header, '\n\n', $(IFS=,; echo "${texts[*]}")) AS content)"
 }
 
 function remove_object()
@@ -106,10 +108,16 @@ function remove_object()
     curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$1"
 }
 
-# Without the state of the table.
+# Without the state of the table. With a second argument, one client looks so many times. Prints each number that it has seen.
 function count_data_objects()
 {
-    sql "SELECT count() FROM s3('$(get_directory "$1" | sed 's|/recovery/|/*/|')/**', 'clickhouse', 'clickhouse', 'One') WHERE _path NOT LIKE '%/recovery/%'"
+    local count query
+    count="SELECT count() FROM s3('$(get_directory "$1" | sed 's|/recovery/|/*/|')/**', 'clickhouse', 'clickhouse', 'One') WHERE _path NOT LIKE '%/recovery/%'"
+    query=$count
+    for _ in $(seq 2 "${2:-1}"); do
+        query+="; SELECT sleep(0.1) FORMAT Null; $count"
+    done
+    sql "$query" | uniq
 }
 
 function close_generation()
@@ -119,7 +127,7 @@ function close_generation()
 }
 
 echo "-- inserts do not wait, a statement does"
-# The period is long, so only the statements write.
+# The period is long, so only the statements write, and the `CREATE` of the second replica.
 create t 1 10000
 create t 2 10000
 sql "INSERT INTO t_1 SELECT number FROM numbers(6)"
@@ -130,17 +138,19 @@ check_waited t
 count_deltas t
 
 echo "-- a delta contains the entries as they are in Keeper"
-sql "SELECT count() > 0, countIf(position((SELECT x FROM s3('$(get_directory t)/delta-0000000001-00000000000000000000', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')), value) = 0)
+sql "SELECT count() > 0, countIf(position((SELECT arrayStringConcat(groupArray(x)) FROM s3('$(get_directory t)/delta-*', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')), value) = 0)
     FROM system.zookeeper WHERE path = '$root/t/log' AND toUInt64(substring(name, 5)) BETWEEN 1 AND $(get_position t)"
 
 echo "-- a writer stops after its delta: the next one goes on from there"
 before=$(get_position t)
+deltas=$(count_deltas t)
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_throw_before_position"
 sql "ALTER TABLE t_1 DROP PARTITION 1" &
 for _ in {1..300}; do
-    [[ $(count_deltas t) == 2 ]] && break
+    [[ $(count_deltas t) == $((deltas + 1)) ]] && break
     sleep 0.1
 done
+[[ $(count_deltas t) == $((deltas + 1)) ]] || echo "the delta was not written"
 [[ $(get_position t) == "$before" ]] || echo "the position has moved"
 sql "INSERT INTO t_2 VALUES (10)"
 jobs -r | wc -l
@@ -232,18 +242,24 @@ sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%The object storage has the log entry $((position + 1)), but Keeper does not have it. The table has to be recovered%'
     FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
-for _ in {1..20}; do
-    [[ $(count_data_objects u) == "$before" ]] || { echo "objects were deleted"; break; }
-    sleep 0.1
-done
-# Now Keeper is right, and the objects are not needed.
+[[ $(count_data_objects u 20) == "$before" ]] || echo "objects were deleted"
+# Now Keeper is right, and the insert has failed. But the session that has sent it is over, so only a sweep deletes the objects.
 remove_object "$delta"
 wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
-for _ in {1..300}; do
+# It waits for the outcome of the insert.
+sql "DETACH TABLE u_1 SYNC"
+[[ $(count_data_objects u) == "$before" ]] || echo "objects were deleted"
+sql "ATTACH TABLE u_1"
+wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'u_1'"
+sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
+sql "SYSTEM START CLEANUP u_1"
+# The sweep can wait for the next mark first, which comes every 30 seconds.
+for _ in {1..1200}; do
     [[ $(count_data_objects u) -lt $before ]] && break
     sleep 0.1
 done
 [[ $(count_data_objects u) -lt $before ]] || echo "the objects are still there"
+sql "SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"
 sql "SELECT k FROM u_1"
 
 echo "-- somebody recovers the table in another Keeper: nothing is deleted any more"
@@ -273,9 +289,22 @@ done
 [[ ${nodes[1]%%$'\t'*} != "${nodes[2]%%$'\t'*}" || ${nodes[1]} == "${nodes[2]}" ]] || echo "written: ${nodes[1]}, then ${nodes[2]}"
 [[ ${nodes[1]} == *active* ]] || echo "no session: ${nodes[1]}"
 
+echo "-- when its last replica is dropped, all nodes and objects stay for the recovered table, and there is no \`end\`"
+directory=$(get_directory c)
+objects="SELECT arraySort(groupArray(_path)) FROM s3('$(sed 's|/recovery/|/*/|' <<< "$directory")/**', 'clickhouse', 'clickhouse', 'One')"
+tree="SELECT arraySort(groupArray((path, name, czxid))) FROM system.zookeeper WHERE path IN ('$root/c', '$root/c/members')"
+before="$(sql "$objects") $(sql "$tree")"
+sql "DROP TABLE c_1 SYNC"
+[[ "$(sql "$objects") $(sql "$tree")" == "$before" ]] || echo "changed, before that it was $before"
+[[ $before == *generation-0000000001* && $before == *replaced* && $before != */end\'* ]] || echo "unexpected: $before"
+
 echo "-- somebody recovers the table in another Keeper: the next statement finds it, and all replicas stop"
 close_generation t
-expect UNKNOWN_STATUS_OF_TRANSACTION "was recovered in another Keeper" "ALTER TABLE t_1 DROP PARTITION 5"
+# Usually it has committed before it finds that out. But the session of the table can have looked a moment earlier, and then nothing is committed.
+output=$(sql "ALTER TABLE t_1 DROP PARTITION 5")
+# The message can also have the error of the last attempt to write to the object storage. The one of the statement comes after it.
+code=$(grep -F "was recovered in another Keeper" <<< "$output" | grep -oE "\((UNKNOWN_STATUS_OF_TRANSACTION|TABLE_IS_READ_ONLY)\)" | tail -n 1)
+echo "$code $(sql "SELECT count() FROM t_1 WHERE k = 5")" | grep -vxE "\(UNKNOWN_STATUS_OF_TRANSACTION\) 0|\(TABLE_IS_READ_ONLY\) 1"
 sql "SELECT value FROM system.zookeeper WHERE path = '$root/t' AND name = 'replaced'"
 wait_for "SELECT countIf(is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%') = 2
     FROM system.replicas WHERE database = currentDatabase() AND table LIKE 't\_%'"
@@ -285,7 +314,7 @@ echo "-- also after a restart, and the rows can still be read"
 sql "DETACH TABLE t_1; ATTACH TABLE t_1"
 wait_for "SELECT is_readonly AND zookeeper_exception LIKE '%recovered in another Keeper%' FROM system.replicas WHERE database = currentDatabase() AND table = 't_1'"
 for replica in 1 2; do
-    sql "SELECT groupArray(k) FROM (SELECT k FROM t_$replica ORDER BY k)"
+    sql "SELECT groupArray(k) FROM (SELECT k FROM t_$replica WHERE k != 5 ORDER BY k)"
 done
 expect TABLE_IS_READ_ONLY "was recovered in another Keeper" "INSERT INTO t_1 VALUES (13)"
 

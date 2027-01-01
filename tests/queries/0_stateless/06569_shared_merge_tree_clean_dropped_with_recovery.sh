@@ -182,20 +182,31 @@ wait_until_gone
 show_objects
 
 echo "-- the drop was interrupted: the cleaner writes the rest of the log and the end, unless the table was recovered or this is another service"
-# The server that drops the tables stops before it writes anything to the object storage, and the cleaner stops after that.
+# The server that drops the tables stops before it writes anything to the object storage, and the cleaner stops after that. A `DROP` compares the
+# table with the object storage before it begins, so what does not fit has to come later. Until then the cleaner leaves the new tables alone.
+create neighbour 0
+sql "CREATE TABLE neighbour_2 (k UInt64) ENGINE = SharedMergeTree('$path/neighbour', 'r2') ORDER BY k SETTINGS storage_policy = 's3_cache'"
+sql "SYSTEM DISABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
 sql "SYSTEM ENABLE FAILPOINT smt_drop_table_throw_before_cleanup"
 for name in interrupted recovered other_service; do
     create "$name"
     incarnations[$name]=$incarnation
     sql "INSERT INTO $name VALUES (1)"
+    sql "DROP TABLE $name SYNC" &
+done
+for name in interrupted recovered other_service; do
+    incarnation=${incarnations[$name]}
+    wait_for "SELECT count() FROM system.zookeeper WHERE path = '$path/$name' AND name = 'dropping-$incarnation'"
     [[ $name == recovered ]] && write_object end "format version: 1\ndecision: successor\nroot id: $other\nsuccessor: $other\n"
     if [[ $name == other_service ]]; then
         table_object=$(sql "SELECT x FROM s3('${url}recovery/$incarnation/table', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') FORMAT TSV")
         delete_object table
     fi
     show_objects
-    sql "DROP TABLE $name SYNC" &
 done
+sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
+# Each `DROP` that ends wakes the cleaner, which looks only once per hour otherwise. This one is not the last replica, so it does not stop.
+sql "DROP TABLE neighbour_2 SYNC"
 incarnation=${incarnations[interrupted]}
 wait_for_error "Injected failure before the nodes"
 show_objects
@@ -211,6 +222,7 @@ wait_for_error "Injected failure before the nodes"
 show_objects
 sql "SYSTEM DISABLE FAILPOINT smt_drop_table_throw_before_cleanup"
 wait
+sql "DROP TABLE neighbour SYNC"
 for name in interrupted recovered other_service; do
     incarnation=${incarnations[$name]}
     wait_until_gone

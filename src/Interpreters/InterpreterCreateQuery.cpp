@@ -27,6 +27,7 @@
 #include <Common/PoolId.h>
 #include <Common/SipHash.h>
 #include <Common/StringUtils.h>
+#include <Common/VectorWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/atomicRename.h>
 #include <Common/filesystemHelpers.h>
@@ -68,6 +69,7 @@
 #include <Storages/MergeTree/MergeTreeData.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/StorageAlias.h>
+#include <Storages/StorageBuffer.h>
 #include <Storages/StorageDictionary.h>
 #include <Storages/StorageFactory.h>
 #include <Storages/StreamingSQLSecurity.h>
@@ -75,7 +77,9 @@
 #include <Storages/SubcolumnCodecs.h>
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageInMemoryMetadata.h>
+#include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#include <Storages/StorageTimeSeries.h>
 #include <Storages/TimeSeries/normalizeTimeSeriesDefinition.h>
 
 #include <Interpreters/Context.h>
@@ -93,6 +97,7 @@
 #include <Interpreters/InterpreterCreateQuery.h>
 #include <Interpreters/replaceLegacyToTime.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
+#include <Interpreters/InterpreterSetQuery.h>
 #include <Interpreters/InterpreterInsertQuery.h>
 #include <Interpreters/InterpreterRenameQuery.h>
 #include <Interpreters/AddDefaultDatabaseVisitor.h>
@@ -175,6 +180,7 @@ namespace Setting
     extern const SettingsSQLSecurityType default_normal_view_sql_security;
     extern const SettingsDefaultTableEngine default_table_engine;
     extern const SettingsDefaultTableEngine default_temporary_table_engine;
+    extern const SettingsString database;
     extern const SettingsString default_view_definer;
     extern const SettingsBool flatten_nested;
     extern const SettingsBool force_primary_key_reverse_order;
@@ -2829,29 +2835,160 @@ bool isReplicated(const ASTStorage & storage)
     return storage_name.starts_with("Replicated") || storage_name.starts_with("Shared");
 }
 
-/// Whether the rows of `AS SELECT` or `POPULATE` go to a `SharedMergeTree`: the new table, the inner table of a view, or its target.
-bool fillsSharedMergeTree(const ASTCreateQuery & create, const ContextPtr & context)
+/// How the servers that execute a statement resolve a database that it does not name.
+struct CurrentDatabaseOfServers
 {
-    auto is_shared = [](const ASTStorage & storage)
+    /// Has the database that `currentDatabase` returns.
+    ContextPtr context;
+    /// The database that an empty name stands for.
+    String for_empty_name;
+};
+
+CurrentDatabaseOfServers getCurrentDatabaseOfServers(const ASTCreateQuery & create, const DatabasePtr & database, const ContextPtr & context)
+{
+    if (database && database->getEngineName() == "Replicated")
     {
-        return storage.engine && storage.engine->name.starts_with("Shared") && storage.engine->name.ends_with("MergeTree");
+        /// The servers execute the statement with this database as the current one, whatever the current one of the session is. This also
+        /// replaces the setting `database` of the session or of a profile, but the one of the statement is applied later, and it wins.
+        auto servers_context = Context::createCopy(context);
+        servers_context->setCurrentDatabase(database->getDatabaseName());
+        if (create.select)
+            InterpreterSetQuery::applySettingsFromQuery(create.select->clone(), servers_context);
+        if (const String from_statement = servers_context->getSettingsRef()[Setting::database]; !from_statement.empty())
+            servers_context->setCurrentDatabase(from_statement);
+        return {servers_context, servers_context->getCurrentDatabase()};
+    }
+
+    /// Before the statement is sent, `currentDatabase` is replaced with the database of the session, and the setting `database` is removed.
+    /// The empty name stays, and the servers execute the statement in their default database.
+    if (!create.cluster.empty())
+        return {context, context->getGlobalContext()->getCurrentDatabase()};
+
+    return {context, context->getCurrentDatabase()};
+}
+
+/// The table that a new `Buffer` table passes its rows on to.
+StoragePtr tryGetDestinationOfNewBuffer(const ASTStorage & storage, const CurrentDatabaseOfServers & servers)
+{
+    if (!storage.engine || storage.engine->name != "Buffer" || !storage.engine->arguments || storage.engine->arguments->children.size() < 2)
+        return nullptr;
+    const auto & arguments = storage.engine->arguments->children;
+    const auto database = evaluateConstantExpressionOrIdentifierAsLiteral(arguments[0]->clone(), servers.context);
+    const auto table = evaluateConstantExpressionOrIdentifierAsLiteral(arguments[1]->clone(), servers.context);
+    auto database_name = checkAndGetLiteralArgument<String>(database, "destination_database");
+    if (database_name.empty())
+        database_name = servers.for_empty_name;
+    const auto table_name = checkAndGetLiteralArgument<String>(table, "destination_table");
+    if (table_name.empty())
+        return nullptr;
+    return DatabaseCatalog::instance().tryGetTable({database_name, table_name}, servers.context);
+}
+
+/// Whether rows that are inserted into this table reach a `SharedMergeTree`, also through other tables and the views of these tables.
+/// `Distributed` is left out: whatever the engine behind it is, it gets the rows once from each server that inserts them.
+bool passesRowsToSharedMergeTree(const StoragePtr & first, const ContextPtr & context)
+{
+    /// All tables that the rows go through, each one only once, because views can lead back to the first table.
+    VectorWithMemoryTracking<StoragePtr> tables;
+    auto add = [&](const StoragePtr & table)
+    {
+        if (table && std::ranges::find(tables, table) == tables.end())
+            tables.push_back(table);
     };
 
-    if (create.storage && is_shared(*create.storage))
+    add(first);
+    for (size_t i = 0; i < tables.size(); ++i)
+    {
+        const StoragePtr table = tables[i];
+        if (const auto alias = castStorage<StorageAlias>(table, DeferredTable::Load))
+        {
+            add(alias->tryGetTargetTable());
+        }
+        else if (const auto buffer = castStorage<StorageBuffer>(table, DeferredTable::Load))
+        {
+            add(buffer->getDestinationTable());
+        }
+        else if (const auto view = castStorage<StorageMaterializedView>(table, DeferredTable::Load))
+        {
+            add(view->tryGetTargetTable());
+        }
+        else if (const auto time_series = castStorage<StorageTimeSeries>(table, DeferredTable::Load))
+        {
+            for (auto kind : StorageTimeSeries::getTargetKinds())
+                if (time_series->hasTarget(kind))
+                    add(time_series->tryGetTargetTable(kind, context));
+        }
+        else if (table->isSharedStorage())
+        {
+            return true;
+        }
+
+        for (const auto & view_id : DatabaseCatalog::instance().getDependentViews(table->getStorageID()))
+            add(DatabaseCatalog::instance().tryGetTable(view_id, context));
+    }
+    return false;
+}
+
+/// Whether the rows of `AS SELECT` or `POPULATE` go to a `SharedMergeTree`: the new table, one of its inner tables, or a table that exists.
+bool fillsSharedMergeTree(const ASTCreateQuery & create, const DatabasePtr & database, const ContextPtr & context)
+{
+    const auto servers = getCurrentDatabaseOfServers(create, database, context);
+    auto fills_shared = [&](const ASTStorage & new_table)
+    {
+        if (new_table.engine && new_table.engine->name.starts_with("Shared") && new_table.engine->name.ends_with("MergeTree"))
+            return true;
+        return passesRowsToSharedMergeTree(tryGetDestinationOfNewBuffer(new_table, servers), context);
+    };
+
+    if (create.storage && fills_shared(*create.storage))
         return true;
+
+    /// A view knows only that its inner table is a `TimeSeries` table. The inner tables of that one are defined when it is created, and the
+    /// setting `default_table_engine` chooses their engines.
+    const auto * inner_time_series = create.is_materialized_view ? create.getTargetInnerEngine(ViewTarget::To) : nullptr;
+    if (inner_time_series && (!inner_time_series->engine || inner_time_series->engine->name != "TimeSeries"))
+        inner_time_series = nullptr;
+    if (inner_time_series
+        && SettingFieldDefaultTableEngine(context->getSettingsRef()[Setting::default_table_engine].value).toString().starts_with("Shared"))
+        return true;
+
+    auto passes_on = [&](const StorageID & table_id)
+    {
+        return passesRowsToSharedMergeTree(DatabaseCatalog::instance().tryGetTable(table_id, context), context);
+    };
+
+    /// The views of a dropped table with the same name are still there. If the database has no UUIDs, they get the rows of the new table, too.
+    /// Otherwise the rows go to a table with a temporary name first. A new view fills its inner table, and only the views of that one get the rows.
+    /// The rows of a `TimeSeries` table also go to its inner tables. It can be the inner table of a view, too.
+    if (database && database->getUUID() == UUIDHelpers::Nil && !create.hasTargetTableID(ViewTarget::To))
+    {
+        const StorageID new_table{create.getDatabase(), create.getTable()};
+        Strings filled{new_table.table_name};
+        if (create.is_materialized_view)
+        {
+            const StorageID inner_table{new_table.database_name, StorageMaterializedView::generateInnerTableName(new_table)};
+            filled = {inner_table.table_name};
+            if (inner_time_series)
+                filled.append_range(StorageTimeSeries::getPossibleInnerTableNames(*inner_time_series, inner_table));
+        }
+        else if (create.is_time_series_table)
+            filled.append_range(StorageTimeSeries::getInnerTableNames(create, new_table));
+        for (const auto & name : filled)
+            if (std::ranges::any_of(DatabaseCatalog::instance().getDependentViews({new_table.database_name, name}), passes_on))
+                return true;
+    }
+
     if (!create.targets)
         return false;
     for (const auto & inner_table_engine : create.targets->getInnerEngines())
-        if (is_shared(*inner_table_engine))
+        if (fills_shared(*inner_table_engine))
             return true;
 
-    if (!create.hasTargetTableID(ViewTarget::To))
-        return false;
-    auto target_id = create.getTargetTableID(ViewTarget::To);
-    if (target_id.database_name.empty())
-        target_id.database_name = create.getDatabase();
-    const auto target = DatabaseCatalog::instance().tryGetTable(target_id, context);
-    return target && target->isSharedStorage();
+    /// The table after `TO`, or the targets of a `TimeSeries` table.
+    for (const auto & target : create.targets->targets)
+        if (target.table_id && passes_on(target.table_id))
+            return true;
+    return false;
 }
 
 /// Blocks dictionary creation in case `enable_xgboost` is disabled, or when ClickHouse wasn't built
@@ -3368,11 +3505,14 @@ BlockIO InterpreterCreateQuery::createTable(ASTCreateQuery & create)
 
     /// Each server that executes the statement would insert its rows into the same table. Nobody can know here whether these are the same rows
     /// on each server or rows of its own, for example of a local table, so it would also be wrong if only one server did it.
-    /// An entry in the log of a `Replicated` database was checked before it was written.
+    /// The first server of a `Replicated` database checks the statement before it writes an entry, and again when it executes the entry. Only
+    /// then it has executed all entries before this one, for example the one that creates the destination of a `Buffer`. It is not committed
+    /// yet, so an exception stops it for all servers. For the other servers it is too late.
     const bool is_for_several_servers = !create.cluster.empty() || getContext()->isDDLOrOnClusterInternal()
         || (database && database->getEngineName() == "Replicated");
-    if (is_for_several_servers && !is_restore_from_backup && !getContext()->getZooKeeperMetadataTransaction()
-        && create.isCreateQueryWithImmediateInsertSelect() && fillsSharedMergeTree(create, getContext()))
+    const auto txn = getContext()->getZooKeeperMetadataTransaction();
+    if (is_for_several_servers && !is_restore_from_backup && (!txn || txn->isInitialQuery())
+        && create.isCreateQueryWithImmediateInsertSelect() && fillsSharedMergeTree(create, database, getContext()))
     {
         std::string_view way = "Create the table empty, for example with EMPTY AS SELECT";
         if (create.is_materialized_view)

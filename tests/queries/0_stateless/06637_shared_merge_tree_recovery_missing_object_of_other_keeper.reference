@@ -1,0 +1,17 @@
+10000
+-- nobody has recovered the table
+Data is lost
+(CORRUPTED_DATA)
+-- the object storage gives no answer that can be read
+It is not known whether data is lost
+(ABORTED)
+-- somebody has recovered it
+The table was recovered in another Keeper
+(TABLE_IS_READ_ONLY)
+The table was recovered in another Keeper
+(TABLE_IS_READ_ONLY)
+-- the same if the server starts afterwards
+The table was recovered in another Keeper
+(TABLE_IS_READ_ONLY)
+-- the object is there again
+10000

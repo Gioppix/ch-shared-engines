@@ -7,7 +7,7 @@ namespace DB::SharedMergeTree
 {
 
 /// The small records of `RECOVERY.md` that decide something. Each object is written once, and whoever comes later reads what was decided.
-/// So they are compared as a whole, including lines that this version does not know.
+/// Compare only the keys that decide: whoever has written the record can be of a later version, and have added others.
 
 /// `generation-<generation>`: how a generation ended.
 struct GenerationEnd
@@ -72,6 +72,39 @@ struct AfterDrop
     bool operator==(const AfterDrop &) const = default;
 };
 
+/// `attempt-<incarnation>`: somebody has tried to recover this table as that incarnation.
+struct RecoveryAttempt
+{
+    /// Of the side that has tried it.
+    String root_id;
+    Extensions extensions;
+
+    bool operator==(const RecoveryAttempt &) const = default;
+};
+
+/// `mark-<number>` in `recovery_cross/<root id>/`: Keeper has announced this number with this id, see "If Keeper starts with an older copy of
+/// its data" in `RECOVERY.md`.
+struct Mark
+{
+    /// Random, because an older copy of Keeper announces the same numbers again.
+    String id;
+    Extensions extensions;
+
+    bool operator==(const Mark &) const = default;
+};
+
+/// The node `<root>/marks/<place>`: the last mark that was announced for this place in the object storage.
+struct AnnouncedMark
+{
+    UInt64 number = 0;
+    String id;
+    /// Of the mark before, which the object storage has. Only the first one has none.
+    std::optional<String> previous_id;
+    Extensions extensions;
+
+    bool operator==(const AnnouncedMark &) const = default;
+};
+
 /// `predecessors`: all incarnations before this one. The last one is the direct predecessor.
 struct Predecessors
 {
@@ -113,7 +146,10 @@ String getSegmentName(const StateName & state, UInt64 number);
 String getDeltaName(UInt64 generation, Int64 from);
 String getGenerationEndName(UInt64 generation);
 String getGenerationStartName(UInt64 generation);
-/// The object contains the `RootID` of the attempt.
+String getMarkName(UInt64 number);
+/// The number, or nothing if the name is not one of a mark.
+std::optional<UInt64> tryParseMarkName(std::string_view name);
+/// The object contains a `RecoveryAttempt`.
 String getRecoveryAttemptName(const String & incarnation);
 /// The incarnation, or nothing if the name is not one of an attempt.
 std::optional<String> tryParseRecoveryAttemptName(std::string_view name);

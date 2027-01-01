@@ -87,6 +87,9 @@ public:
 
     std::string getReplicasDir() const { return replicas_dir; }
 
+    /// Whether one replica of a shard executes the query for all, if the table is replicated.
+    static bool canBeExecutedOnLeader(const ASTPtr & ast_ddl);
+
     void startup();
     virtual void shutdown();
 
@@ -150,9 +153,6 @@ protected:
 
     /// Check that query should be executed on leader replica only
     static bool taskShouldBeExecutedOnLeader(const ASTPtr & ast_ddl, const StoragePtr & storage, const ContextPtr & context);
-    /// Whether that depends on the table at all.
-    static bool canBeExecutedOnLeader(const ASTPtr & ast_ddl);
-
     /// Whether this host, or another replica of its shard, has executed a task of a `Replicated` database already. The table can have new
     /// rows since then, so a second execution would lose them.
     bool isAlreadyExecuted(const DDLTaskBase & task, zkutil::ZooKeeper & zookeeper) const;
@@ -170,6 +170,12 @@ protected:
         std::unique_ptr<zkutil::ZooKeeperLock> & execute_on_single_replica_lock);
 
     bool tryExecuteQuery(DDLTaskBase & task, const ZooKeeperPtr & zookeeper, bool internal);
+
+    /// This host ends a query with an error, but another replica of the shard, or this one before a restart of the worker, can have executed it.
+    /// Then the error has to say so, because whoever repeats `UPDATE v = v + 1` would add 2.
+    void addOutcomeToError(DDLTaskBase & task, zkutil::ZooKeeper & zookeeper) const;
+    /// Whether another replica of the shard has tried the query, and nobody knows how that ended.
+    static bool hasAttemptsOfUnknownOutcome(const DDLTaskBase & task, zkutil::ZooKeeper & zookeeper);
 
     /// For a task of a `Replicated` database that was executed, but is not reported yet, see `IStorage::waitForDurability`. A table that
     /// cannot get there must not block the queue of the database for ever, because `DROP TABLE` has to get through it, too. So after some

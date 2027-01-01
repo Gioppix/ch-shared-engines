@@ -937,9 +937,15 @@ static void checkNoColumnIsLost(
         if (command.type == MutationCommand::Type::DROP_COLUMN)
             dropped.insert(command.column_name);
 
+    /// `DROP COLUMN a.b` also drops `a.b.c`, if the table has no column `a.b`.
+    auto is_dropped = [&](const String & name)
+    {
+        return std::ranges::any_of(dropped, [&](const String & column) { return name == column || name.starts_with(column + "."); });
+    };
+
     for (const auto & [name, type] : part->getColumns())
-        if (!metadata_snapshot->columns.has(name) && !metadata_snapshot->virtuals.has(name) && !dropped.contains(name)
-            && !dropped.contains(Nested::extractTableName(name)) && !alter_conversions.columnHasNewName(name))
+        if (!metadata_snapshot->columns.has(name) && !metadata_snapshot->virtuals.has(name) && !is_dropped(name)
+            && !alter_conversions.columnHasNewName(name))
             throw Exception(ErrorCodes::NO_SUCH_COLUMN_IN_TABLE,
                 "The mutation of the part {} with the metadata version {} would lose the values of the column {}: the table {} does not have it "
                 "at the metadata version {}, and no command of the mutation drops or renames it",
@@ -4325,7 +4331,7 @@ private:
             ctx->source_part->getBytesUncompressedOnDisk(),
             /*reset_columns=*/ true,
             /*blocks_are_granules_size=*/ false,
-            getWriteSettingsForMergeOrMutation(ctx->context->getWriteSettings(), ctx->data->supportsReplication()),
+            getWriteSettingsForMergeOrMutation(ctx->context->getWriteSettings(), ctx->data->replicasCompareMergedParts()),
             static_cast<WrittenOffsetSubstreams *>(nullptr),
             /*try_adaptive_codec=*/ !ctx->is_explicit_recompression,
             ctx->stream_base_manifest);
