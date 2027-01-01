@@ -149,7 +149,7 @@ bool SharedMergeTreeRestore::goOn(zkutil::ZooKeeper & keeper)
     else
     {
         LOG_INFO(log, "Recovering the table {} at {} as {}", record.source, target.table_path, record.incarnation);
-        const auto source = source_objects.tryRead<TableObject>("table");
+        const auto source = source_objects.tryRead<TableObject>("table", /*is_expected=*/ true);
         if (!source || source->incarnation != record.source || source->table_path != target.table_path || source->shards != record.shards)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The object storage has no matching description of the table {}", record.source);
 

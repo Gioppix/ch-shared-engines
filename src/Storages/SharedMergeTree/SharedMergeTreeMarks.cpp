@@ -207,7 +207,7 @@ SharedMergeTreeMarks::Comparison SharedMergeTreeMarks::compare(const KeeperPtr &
     if (*newest + 1 < last->number)
         return answer(Age::Unknown, fmt::format("Keeper has announced the mark {}, but the newest one in the object storage was {}", last->number, *newest));
 
-    const auto mark = objects.tryRead<Mark>(getMarkName(*newest));
+    const auto mark = objects.tryRead<Mark>(getMarkName(*newest), /*is_expected=*/ true);
     if (!mark)
         return answer(Age::Unknown, fmt::format("The mark {} was deleted a moment ago, so there is a newer one", *newest));
     const auto & id = last->number == *newest ? last->id : last->previous_id;

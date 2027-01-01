@@ -88,7 +88,7 @@ public:
                 auto & row = rows.emplace_back();
                 tryRead(row, [&](Row &)
                 {
-                    const auto entry = index.tryRead<RecoveryIndexEntry>(name);
+                    const auto entry = index.tryRead<RecoveryIndexEntry>(name, /*is_expected=*/ true);
                     /// The table was dropped, and the entry was deleted since the listing.
                     if (!entry)
                         return;

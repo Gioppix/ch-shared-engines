@@ -859,7 +859,7 @@ void SharedMergeTreeRecovery::lookAtDamagedObject(const Joined & current)
     /// Often there is more than one, so read everything that a recovery needs. This happens only after a repair.
     try
     {
-        const auto table = objects.tryRead<TableObject>("table");
+        const auto table = objects.tryRead<TableObject>("table", /*is_expected=*/ true);
         if (!table)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The object recovery/{}/table is missing", incarnation);
         readRecoveryState(objects, *table, generation, [this]

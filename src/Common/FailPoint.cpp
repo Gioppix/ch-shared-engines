@@ -102,6 +102,7 @@ namespace DB
     ONCE(smt_create_table_throw_before_recovery_is_on) \
     ONCE(smt_create_table_throw_before_recovery_starts) \
     PAUSEABLE_ONCE(smt_create_table_pause_before_recovery_check) \
+    PAUSEABLE_ONCE(smt_create_table_pause_before_recovery_starts) \
     REGULAR(smt_join_throw_before_request) \
     REGULAR(smt_join_out_of_memory) \
     REGULAR(smt_disconnect_like_crash) \

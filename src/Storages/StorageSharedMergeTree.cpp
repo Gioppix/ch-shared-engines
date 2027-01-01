@@ -462,7 +462,7 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
             checkLifetimeWithRecovery(*getSettings());
             try
             {
-                getRecoveryObjects(object.incarnation).checkConditionalWrites();
+                getRecoveryObjects(object.incarnation).checkConditionalWritesOnce();
             }
             catch (Exception & e)
             {
@@ -514,7 +514,7 @@ void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & ta
 
     /// The names can be equal in two different services, so compare what is stored there.
     const auto path = getObjectPath(fmt::format("recovery/{}/table", marker.incarnation));
-    const auto object = getRecoveryObjects(marker.incarnation).tryRead<TableObject>("table");
+    const auto object = getRecoveryObjects(marker.incarnation).tryRead<TableObject>("table", /*is_expected=*/ true);
     if (!object)
     {
         /// Of a table that was dropped and cleaned, this is what is left.

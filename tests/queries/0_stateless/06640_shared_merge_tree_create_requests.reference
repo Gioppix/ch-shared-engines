@@ -1,0 +1,15 @@
+-- requests of a CREATE, if it is not the first one of the server
+S3PutObject	4
+S3GetObject	4
+S3HeadObject	2
+S3ListObjects	3
+S3DeleteObjects	0
+-- three replicas are created at once: each statement looks for the first state, which another one is about to write
+24	0	3
+-- another replica is faster with the first state, and has rows already
+1
+2
+1
+2
+0	2	2
+on

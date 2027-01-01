@@ -1,6 +1,8 @@
+#include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/Local/LocalObjectStorage.h>
 #include <IO/SharedThreadPools.h>
 #include <IO/WriteBufferFromFileBase.h>
+#include <IO/WriteHelpers.h>
 #include <Storages/SharedMergeTree/RecoveredTree.h>
 #include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/RecoveryIndex.h>
@@ -69,8 +71,17 @@ public:
     /// Called before each listing, with its number.
     std::function<void(size_t)> on_list;
     mutable size_t lists = 0;
-    /// Called after it was found whether an object exists, before anybody knows the answer.
-    std::function<void(const std::string &)> on_metadata;
+    /// Called before an object is read, after it was listed or found.
+    std::function<void(const std::string &)> on_read;
+    /// Called after an object could not be read, before anybody knows.
+    std::function<void()> on_failed_read;
+    /// The size in the reply is smaller by this, as if the connection was lost after so many bytes and only the rest was asked for.
+    size_t read_before_lost_connection = 0;
+    mutable size_t metadata_requests = 0;
+    /// Another service for each test.
+    std::string description = toString(UUIDHelpers::generateV4());
+
+    std::string getDescription() const override { return description; }
 
     std::unique_ptr<WriteBufferFromFileBase> writeObject( /// NOLINT
         const StoredObject & object, WriteMode mode, std::optional<ObjectAttributes> attributes, size_t buf_size, const WriteSettings & settings) override
@@ -112,7 +123,22 @@ public:
     SmallObjectDataWithMetadata readSmallObjectAndGetObjectMetadata( /// NOLINT
         const StoredObject & object, const ReadSettings & read_settings, size_t max_size_bytes, std::optional<size_t> read_hint) const override
     {
-        auto result = LocalObjectStorage::readSmallObjectAndGetObjectMetadata(object, read_settings, max_size_bytes, read_hint);
+        if (on_read)
+            on_read(object.remote_path);
+        if (fail_reads)
+            throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot read");
+        SmallObjectDataWithMetadata result;
+        try
+        {
+            result = LocalObjectStorage::readSmallObjectAndGetObjectMetadata(object, read_settings, max_size_bytes, read_hint);
+        }
+        catch (...)
+        {
+            if (on_failed_read)
+                on_failed_read();
+            throw;
+        }
+        result.metadata.size_bytes -= read_before_lost_connection;
         if (cut_last_line)
             result.data.resize(result.data.rfind('\n', result.data.size() - 2) + 1);
         return result;
@@ -120,12 +146,10 @@ public:
 
     std::optional<ObjectMetadata> tryGetObjectMetadata(const std::string & path, bool with_tags) const override
     {
+        ++metadata_requests;
         if (fail_reads)
             throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot read");
-        auto result = LocalObjectStorage::tryGetObjectMetadata(path, with_tags);
-        if (on_metadata)
-            on_metadata(path);
-        return result;
+        return LocalObjectStorage::tryGetObjectMetadata(path, with_tags);
     }
 };
 
@@ -315,7 +339,7 @@ TEST_F(SharedMergeTreeRecoveryIndex, ObjectsOfFinishedTablesCanBeDeleted)
 TEST_F(SharedMergeTreeRecoveryIndex, EntryDisappearsAfterTheListing)
 {
     const auto file = std::filesystem::path(directory->path()) / "recovery_index" / getRecoveryIndexName(path) / initial;
-    storage->on_metadata = [&](const std::string & name)
+    storage->on_read = [&](const std::string & name)
     {
         if (name.ends_with("/" + initial))
             std::filesystem::remove(file);
@@ -338,7 +362,7 @@ TEST_F(SharedMergeTreeRecoveryIndex, EntryOfAReplacedTableDisappears)
     add(initial, root_a);
     objects(initial).writeOnce("end", replaced);
     index().write(initial, RecoveryIndexEntry{path, {}});
-    storage->on_metadata = [&](const std::string & name)
+    storage->on_read = [&](const std::string & name)
     {
         if (name.ends_with("/" + initial) && std::filesystem::remove(file))
         {
@@ -419,6 +443,57 @@ TEST_F(SharedMergeTreeRecoveryObjectsTest, NothingIsDecidedAfterAnError)
     /// The write was refused, but what was decided cannot be read.
     storage->fail_reads = true;
     EXPECT_THROW(objects.writeOnce("end", dropped), Exception);
+}
+
+TEST_F(SharedMergeTreeRecoveryObjectsTest, OneRequestForAnExpectedObject)
+{
+    const auto objects = makeObjects();
+    objects.write("end", dropped);
+    EXPECT_EQ(objects.tryRead<IncarnationEnd>("end"), dropped);
+    EXPECT_EQ(storage->metadata_requests, 1);
+    EXPECT_EQ(objects.tryRead<IncarnationEnd>("end", /*is_expected=*/ true), dropped);
+    EXPECT_EQ(storage->metadata_requests, 1);
+
+    /// It was deleted since the listing.
+    EXPECT_FALSE(objects.tryRead<IncarnationEnd>("after-drop", /*is_expected=*/ true));
+    EXPECT_EQ(storage->metadata_requests, 2);
+
+    /// Somebody else writes it after the first request.
+    storage->on_failed_read = [&] { objects.write("after-drop", AfterDrop{"deleted", root_a, {}, {}}); };
+    EXPECT_TRUE(objects.tryRead<AfterDrop>("after-drop", /*is_expected=*/ true));
+    EXPECT_EQ(storage->metadata_requests, 3);
+    storage->on_failed_read = {};
+
+    /// The reply does not have the size of the whole object.
+    storage->read_before_lost_connection = 1;
+    EXPECT_EQ(objects.tryRead<IncarnationEnd>("end", /*is_expected=*/ true), dropped);
+    EXPECT_EQ(storage->metadata_requests, 4);
+
+    /// Nobody may take an error for a missing object.
+    storage->fail_reads = true;
+    EXPECT_THROW(objects.tryRead<IncarnationEnd>("end", /*is_expected=*/ true), Exception);
+}
+
+TEST_F(SharedMergeTreeRecoveryObjectsTest, ConditionalWritesAreProvenOnce)
+{
+    /// Only a success is remembered.
+    storage->failure = Failure::IgnoreCondition;
+    EXPECT_THROW(makeObjects().checkConditionalWritesOnce(), Exception);
+    storage->failure = Failure::None;
+    storage->writes = 0;
+    makeObjects().checkConditionalWritesOnce();
+    EXPECT_EQ(storage->writes, 2);
+    makeObjects().checkConditionalWritesOnce();
+    EXPECT_EQ(storage->writes, 2);
+
+    /// Whoever asks for the whole test gets it.
+    makeObjects().checkConditionalWrites();
+    EXPECT_EQ(storage->writes, 4);
+
+    /// Another service.
+    storage->description = toString(UUIDHelpers::generateV4());
+    storage->failure = Failure::IgnoreCondition;
+    EXPECT_THROW(makeObjects().checkConditionalWritesOnce(), Exception);
 }
 
 TEST_F(SharedMergeTreeRecoveryObjectsTest, ConditionalWritesAreProven)
@@ -1680,7 +1755,7 @@ TEST_F(SharedMergeTreeRecoveryBase, MissingSegment)
     /// Another replica writes a newer base and deletes this one, while its segments are read.
     bool is_replaced = false;
     auto chain = read();
-    storage->on_metadata = [&](const std::string & path)
+    storage->on_read = [&](const std::string & path)
     {
         if (!path.ends_with(segment) || std::exchange(is_replaced, true))
             return;
@@ -1690,7 +1765,7 @@ TEST_F(SharedMergeTreeRecoveryBase, MissingSegment)
     };
     EXPECT_FALSE(writeRecoveryBase(makeObjects(), std::move(chain), recoveryAt(7), window, definition));
     EXPECT_TRUE(is_replaced);
-    storage->on_metadata = {};
+    storage->on_read = {};
     EXPECT_EQ(list("base-").size(), 1);
     expectEverything(7);
 
@@ -1772,7 +1847,7 @@ TEST_F(SharedMergeTreeRecoveryBase, ReadsANewerBaseIfReplaced)
     writeDelta(5, 7);
     const auto name = getSegmentName(*base, 0);
     bool replaced_base = false;
-    storage->on_metadata = [&](const std::string & path)
+    storage->on_read = [&](const std::string & path)
     {
         if (!path.ends_with(name) || std::exchange(replaced_base, true))
             return;
@@ -1782,7 +1857,7 @@ TEST_F(SharedMergeTreeRecoveryBase, ReadsANewerBaseIfReplaced)
     };
     EXPECT_EQ(readState().records.size(), 7);
     EXPECT_TRUE(replaced_base);
-    storage->on_metadata = {};
+    storage->on_read = {};
     expectEverything(7);
 }
 
@@ -2053,7 +2128,7 @@ TEST_F(SharedMergeTreeRecoveryChain, DeletedBetweenTwoRequests)
 {
     String victim;
     std::function<void()> replace;
-    storage->on_metadata = [&](const std::string & path)
+    storage->on_read = [&](const std::string & path)
     {
         if (!victim.empty() && path.ends_with(victim))
         {
@@ -2093,23 +2168,26 @@ TEST_F(SharedMergeTreeRecoveryChain, DeletedBetweenTwoRequests)
 TEST_F(SharedMergeTreeRecoveryChain, SizeOfWhatWasRead)
 {
     const auto first = writeState(true, 3, 'd');
-    storage->cut_last_line = true;
-    try
+    for (const bool is_expected : {false, true})
     {
-        makeObjects().tryRead<TableState>(first);
-        FAIL();
+        storage->cut_last_line = true;
+        try
+        {
+            makeObjects().tryRead<TableState>(first, is_expected);
+            FAIL();
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::CANNOT_READ_ALL_DATA) << e.message();
+        }
+        storage->cut_last_line = false;
+        EXPECT_TRUE(makeObjects().tryRead<TableState>(first, is_expected));
     }
-    catch (const Exception & e)
-    {
-        EXPECT_EQ(e.code(), ErrorCodes::CANNOT_READ_ALL_DATA) << e.message();
-    }
-    storage->cut_last_line = false;
-    EXPECT_TRUE(makeObjects().tryRead<TableState>(first));
 
     /// A delayed writer creates a deleted delta again, with an earlier end.
     writeDelta(3, 7);
     bool is_replaced = false;
-    storage->on_metadata = [&](const std::string &)
+    storage->on_read = [&](const std::string &)
     {
         if (std::exchange(is_replaced, true))
             return;
