@@ -20,6 +20,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <set>
 #include <thread>
@@ -1553,7 +1554,7 @@ protected:
 
     RecoveryChain read() const
     {
-        auto chain = readRecoveryChain(makeObjects(), 1);
+        auto chain = readRecoveryChain(makeObjects(), 1, ReadChain::UntilEnd);
         EXPECT_TRUE(chain);
         return std::move(*chain);
     }
@@ -1627,10 +1628,13 @@ protected:
 
     FoldedState readState() const
     {
-        return readRecoveryState(makeObjects(), TableObject{root_a, "/table", "/root", root_b, 16, 1, {}}, 1, [] {});
+        return readRecoveryState(makeObjects(), TableObject{root_a, "/table", "/root", root_b, 16, 1, {}}, 1, ReadChain::UntilEnd, [] {});
     }
 
-    void removeReplaced() const { removeReplacedRecoveryObjects(makeObjects(), 1, [] {}); }
+    void removeReplaced(Int64 own_beginning = std::numeric_limits<Int64>::max()) const
+    {
+        removeReplacedRecoveryObjects(makeObjects(), 1, own_beginning, [] {});
+    }
 
     Names list(const String & prefix) const
     {
@@ -1680,6 +1684,185 @@ protected:
         EXPECT_EQ(serializeRecord(withSegment(std::move(recovered))), serializeRecord(stateAt(position)));
     }
 };
+
+/// Others can write deltas faster than one reader can follow them. Only a recovery goes on until there is no next one.
+TEST_F(SharedMergeTreeRecoveryBase, DeltasThatComeMeanwhile)
+{
+    Int64 last = 5;
+    storage->on_read = [&](const std::string & path)
+    {
+        if (!path.contains("/delta-") || last == 9)
+            return;
+        writeDelta(last, last + 1);
+        ++last;
+    };
+    const auto chain = readRecoveryChain(makeObjects(), 1, ReadChain::Listed);
+    ASSERT_TRUE(chain);
+    EXPECT_EQ(chain->position, 5);
+    EXPECT_EQ(chain->deltas_after_end, 2);
+    EXPECT_EQ(last, 7);
+    EXPECT_EQ(read().position, 9);
+    storage->on_read = {};
+    expectEverything(9);
+}
+
+/// The same for a new session, which compares the end of the chain with Keeper.
+TEST_F(SharedMergeTreeRecoveryBase, EndWhileOthersWrite)
+{
+    Int64 last = 5;
+    storage->on_read = [&](const std::string & path)
+    {
+        if (!path.contains("/delta-") || last == 9)
+            return;
+        writeDelta(last, last + 1);
+        ++last;
+    };
+    const auto end = readRecoveryChainEnd(makeObjects(), 1, 2);
+    ASSERT_TRUE(end);
+    EXPECT_EQ(end->id, log.entries[2].id);
+    EXPECT_EQ(end->entries.size(), 3);
+    EXPECT_EQ(end->ends, VectorWithMemoryTracking<Int64>{5});
+    EXPECT_EQ(last, 7);
+}
+
+/// Others have moved the position in Keeper after the end of the chain was read.
+TEST_F(SharedMergeTreeRecoveryBase, MovedPosition)
+{
+    writeDelta(5, 6);
+    const auto move = [&](const Recovery & now, const std::function<void(RecoveryChainEnd &)> & change = {}) -> std::optional<RecoveryChainEnd>
+    {
+        auto chain = readRecoveryChainEnd(makeObjects(), 1, 2);
+        EXPECT_TRUE(chain);
+        if (change)
+            change(*chain);
+        if (!moveRecoveryChainEnd(*chain, recoveryAt(2), now))
+            return {};
+        return chain;
+    };
+    const auto expect_rest = [&](const Recovery & now, const String & id, const std::vector<Int64> & numbers)
+    {
+        const auto chain = move(now);
+        ASSERT_TRUE(chain) << now.position;
+        EXPECT_EQ(chain->id, id) << now.position;
+        std::vector<Int64> found;
+        for (const auto & entry : chain->entries)
+            found.push_back(entry.number);
+        EXPECT_EQ(found, numbers) << now.position;
+    };
+    expect_rest(recoveryAt(2), log.entries[2].id, {3, 4, 5, 6});
+    expect_rest(recoveryAt(5), log.entries[5].id, {6});
+    expect_rest(recoveryAt(6), log.entries[6].id, {});
+    expect_rest(recoveryAt(8), log.entries[8].id, {});
+
+    /// Keeper has another entry at this position. The id of the chain stays, so the caller sees that they differ.
+    auto other = recoveryAt(5);
+    other.id = String(32, '7') + "-f0";
+    expect_rest(other, log.entries[5].id, {6});
+    other = recoveryAt(6);
+    other.id = String(32, '7') + "-f0";
+    expect_rest(other, log.entries[6].id, {});
+
+    /// Nothing of this says that Keeper has lost something, so everything is read again.
+    EXPECT_FALSE(move(recoveryAt(0)));
+    EXPECT_FALSE(move(recoveryAt(4)));
+    auto changed = recoveryAt(5);
+    changed.generation = 2;
+    EXPECT_FALSE(move(changed));
+    changed = recoveryAt(5);
+    changed.state = "off";
+    EXPECT_FALSE(move(changed));
+    /// A newer base lies above the old position, or the object there is damaged.
+    EXPECT_FALSE(move(recoveryAt(5), [](RecoveryChainEnd & chain) { chain = {}; }));
+    EXPECT_FALSE(move(recoveryAt(5), [](RecoveryChainEnd & chain) { chain.id = String(32, '7') + "-f0"; }));
+}
+
+/// A new base needs only the chain up to a position that Keeper has shown.
+TEST_F(SharedMergeTreeRecoveryBase, FixedEnd)
+{
+    writeDelta(5, 7);
+    VectorWithMemoryTracking<BaseCandidate> asked;
+    std::function<bool()> is_due = [] { return true; };
+    const auto read_for_base = [&](Int64 position, size_t max_deltas = 100)
+    {
+        asked.clear();
+        return readRecoveryChainForBase(makeObjects(), 1, position, max_deltas, [&](const BaseCandidate & found)
+        {
+            asked.push_back(found);
+            return is_due();
+        });
+    };
+    const auto expect_candidate = [&](const BaseCandidate & expected)
+    {
+        ASSERT_FALSE(asked.empty());
+        EXPECT_EQ(asked.back().beginning, expected.beginning);
+        EXPECT_EQ(asked.back().end, expected.end);
+        EXPECT_EQ(asked.back().deltas, expected.deltas);
+        EXPECT_EQ(asked.back().deltas_after_end, expected.deltas_after_end);
+    };
+    const auto expect_error = [&](Int64 position, std::string_view text)
+    {
+        try
+        {
+            read_for_base(position);
+            ADD_FAILURE() << "No delta ends at " << position;
+        }
+        catch (const Exception & e)
+        {
+            EXPECT_EQ(e.code(), ErrorCodes::CORRUPTED_DATA);
+            EXPECT_TRUE(e.message().contains(text)) << e.message();
+        }
+    };
+
+    /// The names are enough to know that none is needed.
+    Names reads;
+    storage->on_read = [&](const std::string & path) { reads.push_back(path.substr(path.rfind('/') + 1)); };
+    is_due = [] { return false; };
+    EXPECT_FALSE(read_for_base(5));
+    expect_candidate({.beginning = 0, .end = 5, .deltas = 2, .deltas_after_end = 1});
+    EXPECT_EQ(reads, Names{getGenerationStartName(1)});
+    storage->on_read = {};
+    is_due = [] { return true; };
+
+    /// Not more deltas than fit into memory.
+    auto chain = read_for_base(7, /*max_deltas=*/ 1);
+    expect_candidate({.beginning = 0, .end = 2, .deltas = 1, .deltas_after_end = 2});
+    ASSERT_TRUE(chain);
+    EXPECT_EQ(chain->position, 2);
+    EXPECT_EQ(chain->deltas_after_end, 2);
+
+    expect_error(6, "none that ends at 6");
+    expect_error(9, "only up to the entry 7");
+
+    /// Somebody else is faster, and deletes what was already read.
+    bool is_replaced = false;
+    storage->on_read = [&](const std::string & path)
+    {
+        if (!path.ends_with(getDeltaName(1, 2)) || std::exchange(is_replaced, true))
+            return;
+        writeState(false, 2, 'a');
+        remove(getDeltaName(1, 0));
+    };
+    chain = read_for_base(5);
+    storage->on_read = {};
+    EXPECT_EQ(asked.size(), 2);
+    expect_candidate({.beginning = 2, .end = 5, .deltas = 1, .deltas_after_end = 1});
+    ASSERT_TRUE(chain);
+    EXPECT_EQ(chain->position, 5);
+    EXPECT_EQ(chain->deltas.size(), 1);
+
+    /// Keeper and the chain have gone on.
+    const auto base = writeRecoveryBase(makeObjects(), std::move(*chain), recoveryAt(7), window, definition);
+    ASSERT_TRUE(base);
+    EXPECT_EQ(base->position, 5);
+    expectEverything(7);
+
+    /// Nothing is left to do at this position, or before it.
+    for (const Int64 position : {2, 5})
+    {
+        EXPECT_FALSE(read_for_base(position));
+        expect_candidate({.beginning = 5, .end = position, .deltas = 0, .deltas_after_end = 1});
+    }
+}
 
 /// This version keeps the keys of later versions, but only as long as the state is the same.
 TEST_F(SharedMergeTreeRecoveryBase, KeyOfALaterVersion)
@@ -1793,6 +1976,31 @@ TEST_F(SharedMergeTreeRecoveryBase, LateObjects)
     makeObjects().write(getSegmentName(next, 0), *makeObjects().tryRead<Segment>(getSegmentName(*base, 0)));
     removeReplaced();
     EXPECT_EQ(list(getSegmentName(next, 0)).size(), 1);
+}
+
+/// Keeper can start with an older copy while two other replicas are writing bases. Then the delta at its position has to stay, otherwise the servers write
+/// it again with other entries, and nobody notices that Keeper has lost the old ones.
+TEST_F(SharedMergeTreeRecoveryBase, BasesOfOthersAfterTheOwnOne)
+{
+    writeDelta(5, 7);
+    const auto own = writeState(false, 5, 'a');
+    writeState(false, 7, 'b');
+    writeDelta(7, 9);
+    writeState(false, 9, 'c');
+    const auto all = list("");
+
+    /// The own base has replaced the first state, so nobody has a position below that one.
+    removeReplaced(0);
+    EXPECT_EQ(list(""), all);
+    /// The next one has replaced the own one.
+    removeReplaced(5);
+    EXPECT_EQ(list("delta-"), (Names{getDeltaName(1, 5), getDeltaName(1, 7)}));
+    EXPECT_EQ(list("base-").front(), own);
+    EXPECT_TRUE(list("first-").empty());
+    expectEverything(9);
+    removeReplaced(7);
+    EXPECT_EQ(list("delta-"), Names{getDeltaName(1, 7)});
+    expectEverything(9);
 }
 
 TEST_F(SharedMergeTreeRecoveryBase, MissingSegment)
@@ -1915,7 +2123,7 @@ TEST_F(SharedMergeTreeRecoveryBase, RefusesAnIncompleteOrForeignState)
 {
     const auto objects = makeObjects();
     const TableObject table{root_b, "/table", "/root", root_a, 16, 1, {}};
-    EXPECT_THROW(readRecoveryState(objects, table, 1, [] {}), Exception);
+    EXPECT_THROW(readRecoveryState(objects, table, 1, ReadChain::UntilEnd, [] {}), Exception);
     remove(getDeltaName(1, 0));
     EXPECT_THROW(readState(), Exception);
     remove(getGenerationStartName(1));
@@ -1930,7 +2138,7 @@ TEST_F(SharedMergeTreeRecoveryBase, NothingIsDeleted)
     ASSERT_TRUE(writeBase(7));
     const auto all = list("");
     EXPECT_THROW(
-        removeReplacedRecoveryObjects(makeObjects(), 1, [] { throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "closed"); }), Exception);
+        removeReplacedRecoveryObjects(makeObjects(), 1, 7, [] { throw Exception(ErrorCodes::TABLE_IS_READ_ONLY, "closed"); }), Exception);
     EXPECT_EQ(list(""), all);
 
     setObjectDeletionEnabled(false);
@@ -1951,13 +2159,31 @@ TEST_F(SharedMergeTreeRecoveryChain, ManyDeltas)
     EXPECT_THROW(read(), Exception);
 }
 
+/// The listing has gone past the place of a delta when it is written, and then comes to the next one.
+TEST_F(SharedMergeTreeRecoveryChain, DeltaThatTheListingHasMissed)
+{
+    start(writeState(true, 0, 'd'));
+    writeDelta(0, 2);
+    writeDelta(5, 7);
+    bool is_written = false;
+    /// The second one shows that the delta is missing, and the third one decides.
+    storage->on_list = [&, before = storage->lists](size_t number)
+    {
+        if (number == before + 3 && !std::exchange(is_written, true))
+            writeDelta(2, 5);
+    };
+    expectState(7);
+    EXPECT_TRUE(is_written);
+    storage->on_list = {};
+}
+
 TEST_F(SharedMergeTreeRecoveryChain, FromDeltaToDelta)
 {
-    EXPECT_FALSE(readRecoveryChain(makeObjects(), 1));
+    EXPECT_FALSE(readRecoveryChain(makeObjects(), 1, ReadChain::UntilEnd));
     writeState(true, 3, 'e');
     const auto first = writeState(true, 0, 'd');
     /// Candidates never count by themselves.
-    EXPECT_FALSE(readRecoveryChain(makeObjects(), 1));
+    EXPECT_FALSE(readRecoveryChain(makeObjects(), 1, ReadChain::UntilEnd));
     start(first);
     expectState(0);
     writeDelta(0, 2);

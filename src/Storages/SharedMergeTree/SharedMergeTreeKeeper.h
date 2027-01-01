@@ -204,8 +204,8 @@ public:
     String newEpoch(const zkutil::ZooKeeper & keeper, const UUID & random = UUIDHelpers::generateV4()) const;
 
     /// For a table that was opened with the state `starting`, after its generation has got a first state in the object storage. Nobody
-    /// joins before. If somebody else was faster, nothing changes. Open the table again in both cases.
-    void setRecoveryOn(zkutil::ZooKeeper & keeper, const OpenResult & opened, Int64 position, const String & id) const;
+    /// joins before, so the position stays the one of this state. If somebody else was faster, nothing changes. Open the table again in both cases.
+    void setRecoveryOn(zkutil::ZooKeeper & keeper, const OpenResult & opened) const;
 
     /// `T/recovery` and the entries of the log after its position.
     struct RecoveryLog

@@ -41,6 +41,18 @@ if [[ ${3-} == --recovery-only ]]; then
     check SkipVersion 12 'Invariant Healthy is violated'
     check NoRelist 12 'Invariant Healthy is violated'
 
+    model=ValidateLoad
+    check None 0 'Model checking completed. No error has been found.'
+    check None 0 'Model checking completed. No error has been found.' Fault ValidateLoadThree
+    check BeginAgain 13 'Action property Steady is violated'
+    check AccuseAtOnce 12 'Invariant Healthy is violated'
+    check TrustVersion 12 'Invariant Complete is violated'
+    check NoCompare 12 'Invariant Complete is violated'
+    check LateLimit 12 'Invariant Complete is violated' Fault ValidateLoadThree
+    check PassedProbe 12 'Invariant NoPassed is violated'
+    check InsideProbe 12 'Invariant NoInside is violated'
+    check AlarmProbe 12 'Invariant NoAlarm is violated'
+
     model=ActivateChain
     check None 0 'Model checking completed. No error has been found.'
     check LatestCandidate 12 'Invariant I22 is violated'

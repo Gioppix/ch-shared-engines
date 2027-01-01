@@ -1662,6 +1662,13 @@ bool SharedMergeTreePartsUpdater::waitForHead(
     return true;
 }
 
+void SharedMergeTreePartsUpdater::checkCurrent(const JoinedPtr & joined_) const
+{
+    std::lock_guard lock(state_mutex);
+    if (joined != joined_)
+        throwNotCurrent();
+}
+
 SharedMergeTreePartsUpdater::Snapshot SharedMergeTreePartsUpdater::applyToHead(
     const JoinedPtr & joined_, const NameSet & partition_ids, const CheckCancelled & check_cancelled)
 {

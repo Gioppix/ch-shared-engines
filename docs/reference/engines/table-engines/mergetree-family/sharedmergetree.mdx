@@ -107,6 +107,8 @@ The statements work as for [other engines](/reference/statements/alter/partition
 
 The mutations of a partition run one after the other. If one fails, it is tried again, and the later ones wait behind it. If that happens while a statement waits for its mutation (`mutations_sync`, `alter_sync`), it ends with `UNFINISHED` and the error of the earlier one. Its own mutation is accepted nevertheless, so do not repeat the statement: it goes on when the earlier one is done, or after `KILL MUTATION`. With `ON CLUSTER`, the code of such an error is `ABORTED`, and the statement is executed only once. The column `latest_fail_reason` of `system.mutations` is only filled on the server that has tried the mutation, so read it from all servers with `clusterAllReplicas`.
 
+**If existing values cannot be converted to the new type, the mutation of this `MODIFY COLUMN` never ends.** The column cannot be read in these parts, and later statements wait or are refused. Examples are a text that is no number, `NULL` inside an `Array` or a `Tuple`, and a column that is not `Nullable` any more and whose `DEFAULT` reads another column, even if no value is `NULL`. `MergeTree` has the same limits. Nothing is lost: run `KILL MUTATION` for this `ALTER`, and then `MODIFY COLUMN` back to the old type. For the last example, first run `UPDATE n = k + 100 WHERE n IS NULL`, then change the type with a constant `DEFAULT`, and then set the one that you want.
+
 ### What an ALTER waits for {#what-an-alter-waits-for}
 
 An `ALTER` that rewrites parts waits until all earlier mutations of the table are done, also an `UPDATE` or `DELETE`. So does every `ALTER` that changes an existing column, for example its `DEFAULT` or the values of an `Enum`, because the earlier mutations still need the old definition. Only a change of the comment, the codec, the statistics, the settings or the `TTL` of a column does not wait for them, and `ADD COLUMN` does not either. It waits for at most `lock_acquire_timeout`, 120 seconds by default, and then ends with `CANNOT_ASSIGN_ALTER` and changes nothing. So a long `UPDATE` holds it up, and with a steady stream of them it can fail. Meanwhile, other `ALTER` statements of the structure on the same server wait too, and can end with `TIMEOUT_EXCEEDED`:
@@ -117,9 +119,16 @@ ALTER TABLE events RENAME COLUMN message TO text SETTINGS lock_acquire_timeout =
 
 ### Inserts during an ALTER {#inserts-during-an-alter}
 
-An `ALTER` that rewrites parts or changes a `TTL` stops the inserts that are running at this moment. They end with `METADATA_MISMATCH` and have to be repeated. Other changes, such as `ADD COLUMN`, `UPDATE` or `DELETE`, do not disturb them.
+An `ALTER` does not stop the inserts that are running at this moment. If it rewrites parts or changes a `TTL`, such an insert counts as executed before it: the server converts the rows in the same way as the parts that exist, and writes them once more. So a value of a dropped column is gone, and a renamed column has its values. A `NULL` in a column that is not `Nullable` any more becomes the default that the column has when the insert ends. If `optimize_on_insert` merges the rows, it does so with the new columns. The insert takes longer, but its rows are there once, and a client can repeat it as usual. But if the type of a column was changed, a repeated insert is only recognized by its `insert_deduplication_token`. Without one, the table compares the values, and they are different now.
 
-**With `async_insert = 1` and `wait_for_async_insert = 0`, no client gets this error, and the rows are lost.** So use `wait_for_async_insert = 1`, the default, or stop these inserts before such an `ALTER`, and then run `SYSTEM FLUSH ASYNC INSERT QUEUE` on each server, because the rows can still be in its queue. `system.asynchronous_insert_log` shows the inserts that have failed, if this log is enabled on the server.
+An insert still ends with an error, and has to be repeated, in these cases:
+
+- A value cannot be converted to the new type of its column. Then the `ALTER` would also have failed for a part with this value. If it is in an asynchronous insert, all inserts of the same flush end with this error.
+- The server does not know any more what the `ALTER` has done (`METADATA_MISMATCH`). Its mutation was removed while the insert was running, by `KILL MUTATION` or because there were many newer ones, or the server was away from Keeper for so long that it has read the whole table again.
+- It was a `CLEAR COLUMN`, and there was another `ALTER` during the same insert (`METADATA_MISMATCH`).
+- The rows are still in the queue for asynchronous inserts when a column that they name is dropped or renamed (`NO_SUCH_COLUMN_IN_TABLE`).
+
+**With `async_insert = 1` and `wait_for_async_insert = 0`, no client gets such an error, and the rows are lost.** So use `wait_for_async_insert = 1`, the default, or stop these inserts before you drop or rename a column or change its type, and then run `SYSTEM FLUSH ASYNC INSERT QUEUE` on each server. `system.asynchronous_insert_log` shows the inserts that have failed, if this log is enabled on the server.
 
 ### In a Replicated database {#changes-in-a-replicated-database}
 
@@ -167,6 +176,23 @@ One `ALTER` can change a column only once. It also cannot drop an index, a proje
 ALTER TABLE events DROP COLUMN message;
 ALTER TABLE events ADD COLUMN message LowCardinality(String);
 ```
+
+### Columns with a point in the name {#columns-with-a-point-in-the-name}
+
+The columns `user.id` and `user.name` belong to the `Nested` structure `user`, unless the table was created with `share_nested_offsets = 0`. So an `ALTER` cannot add a column `user` beside them or give this name to another column. It ends with `DUPLICATE_COLUMN`. Use another name.
+
+The other way round, a table with a column `user` can get a column `user.id`, but not if it is an array. As long as the table has both, `user` cannot be dropped, cleared or renamed (`ALTER_OF_COLUMN_IS_FORBIDDEN`), because the values of `user.id` could be lost too. The same holds for `user.id` beside `user.id.hash`. Stop the inserts, copy the values into a column with another name, and drop the old one first:
+
+```sql
+ALTER TABLE events ADD COLUMN user_id UInt64;
+ALTER TABLE events UPDATE user_id = `user.id` WHERE 1 SETTINGS mutations_sync = 2;
+ALTER TABLE events DROP COLUMN `user.id`;
+ALTER TABLE events DROP COLUMN user;
+```
+
+A table can have both with an array `user.id` since its `CREATE` or from an earlier version. Nothing can be written to it: an `INSERT` ends with `ILLEGAL_COLUMN` and `Cannot add column user`. Drop `user.id`. If it has values, copy them first as above. Neither works if an earlier version has accepted a `RENAME COLUMN` to `user` and the mutation of it fails for ever, see `system.mutations`, because every other `ALTER` waits for it. If all parts of such a table are compact (`part_type` in `system.parts`), copy the rows into a new table with `INSERT ... SELECT`. Do not copy from wide parts, because `user.id` is read from them as empty. The values are still in the parts, so keep the table.
+
+`DROP COLUMN user` without a column `user` drops the whole structure, but only if no other columns stand between its columns and the first one is not an `ALIAS` or `EPHEMERAL` column. A column that was added later can stand apart from the others. Otherwise the statement ends with `ALTER_OF_COLUMN_IS_FORBIDDEN`, and so does every `CLEAR COLUMN user` for a whole structure. Drop or clear the columns one by one, the message names them.
 
 ### Columns with a projection, a TTL or an index {#columns-with-a-projection-a-ttl-or-an-index}
 
