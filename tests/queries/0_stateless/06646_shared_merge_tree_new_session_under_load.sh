@@ -45,7 +45,8 @@ sql "DETACH TABLE t_2"
 # The failpoint stays on, so whoever compares a second time stops there.
 echo "-- a replica that comes back"
 sql "SYSTEM ENABLE FAILPOINT $failpoint"
-sql "ATTACH TABLE t_2"
+# It returns after the first comparison.
+sql "ATTACH TABLE t_2" &
 move_position 0
 end=$((SECONDS + 60))
 until [[ $(sql "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 't_2'") == 0 ]]; do
