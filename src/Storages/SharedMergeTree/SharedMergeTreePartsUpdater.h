@@ -234,6 +234,8 @@ public:
         String epoch;
         Int32 version = 0;
         String record;
+        /// When this version was read for the first time, by the monotonic clock.
+        UInt64 since_ns = 0;
     };
     /// Nothing if the log was not read in this epoch yet.
     std::optional<SeenRecovery> tryGetSeenRecovery(const String & epoch) const;

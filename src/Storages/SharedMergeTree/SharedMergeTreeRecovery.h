@@ -103,12 +103,20 @@ public:
     /// After Keeper has refused a commit because of `T/replaced`.
     [[noreturn]] void throwReplaced();
 
+    /// How long a replica waits after the delta that has given `T/recovery` this version before it writes the next one. If the replica that has
+    /// written it is there, it writes again, and the others see that in time. But after some deltas another one comes before it: otherwise one server
+    /// would write for all tables that it has created or changed, as long as it lives. `hash` decides which one, and it has to be another one for each
+    /// table, replica and change. `is_alone`: nobody else has written at the last change.
+    static UInt64 getWaitMs(UInt64 period_ms, std::optional<Int32> version, bool is_last_writer, bool is_alone, UInt64 hash);
+
 private:
     /// A table that is the same in Keeper and in the object storage.
     struct Compared
     {
         UInt64 generation = 0;
         Int64 position = 0;
+        /// Of `T/recovery`.
+        Int32 version = 0;
         /// The newest state, and how many deltas follow it.
         Int64 base_position = 0;
         size_t deltas_after_base = 0;
@@ -125,6 +133,8 @@ private:
     /// What can take long, apart from `run`: meanwhile the log has to be written, and somebody has to look for the end of the generation.
     void runForBase();
     UInt64 getPeriodMs() const;
+    /// Each delta raises the version of `T/recovery` by one, whoever has written it.
+    void countDeltas(Int32 version);
 
     /// With `write_mutex`. Writes the next entries of the log up to `last_entry`, or as many as fit into one delta, and moves the position.
     /// Returns false if there are none. If another replica was faster, its delta counts. With `seen`, only if `T/recovery` still has this
@@ -195,6 +205,8 @@ private:
     std::optional<Int32> seen_version;
     String seen_epoch;
     Stopwatch since_seen;
+    /// Only for `run`, see `getWaitMs`.
+    bool is_alone = false;
     /// `run` has to call `findMissingJoin`: the session is new, or a statement has given up.
     std::atomic<bool> may_lack_join = false;
     /// `runForBase` has to write a new state if one is due.
@@ -206,6 +218,8 @@ private:
     /// one since. Whoever wants to write a base finds that out.
     std::atomic<Int64> base_position = 0;
     std::atomic<size_t> deltas_after_base = 0;
+    /// The version of `T/recovery` up to which they are counted.
+    std::atomic<Int32> counted_version = 0;
     /// The position of the last state that this replica has written. After a failure or a restart it is as all others.
     std::atomic<Int64> last_own_base = -1;
     /// Of the table that this process has written to the index by path.

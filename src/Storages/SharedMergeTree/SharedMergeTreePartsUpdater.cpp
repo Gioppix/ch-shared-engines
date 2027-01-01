@@ -338,7 +338,10 @@ std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater:
         if (responses[2].error != Error::ZOK)
             throw Coordination::Exception::fromPath(responses[2].error, paths[2]);
         std::lock_guard lock(seen_recovery_mutex);
-        seen_recovery = SeenRecovery{current.epoch.epoch, responses[2].stat.version, std::move(responses[2].data)};
+        const auto version = responses[2].stat.version;
+        const bool is_same = seen_recovery && seen_recovery->epoch == current.epoch.epoch && seen_recovery->version == version;
+        const UInt64 since_ns = is_same ? seen_recovery->since_ns : clock_gettime_ns();
+        seen_recovery = SeenRecovery{current.epoch.epoch, version, std::move(responses[2].data), since_ns};
     }
     /// Before the entry is parsed, because it can be one that this server cannot read.
     if (responses[first_entry].error == Error::ZOK)

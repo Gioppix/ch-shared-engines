@@ -7,6 +7,7 @@
 #include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/RecoveryIndex.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/Exception.h>
@@ -2157,6 +2158,33 @@ TEST_F(SharedMergeTreeRecoveryChain, ManyDeltas)
     expectState(9);
     remove(getDeltaName(1, 4));
     EXPECT_THROW(read(), Exception);
+}
+
+/// Who writes the next delta: the first one whose time is over.
+TEST(SharedMergeTreeRecovery, WaitForTheNextDelta)
+{
+    constexpr UInt64 period = 30'000;
+    const auto get = [](std::optional<Int32> version, bool is_last_writer, bool is_alone = false, UInt64 hash = 0)
+    {
+        return SharedMergeTreeRecovery::getWaitMs(period, version, is_last_writer, is_alone, hash);
+    };
+    for (const auto version : {std::optional<Int32>{}, std::optional<Int32>{1}, std::optional<Int32>{19}, std::optional<Int32>{21}})
+    {
+        EXPECT_EQ(get(version, true), period);
+        EXPECT_EQ(get(version, false, false, 12'345), period + 10'000);
+    }
+    /// Another one is always earlier than the last writer, and never later than it would have been.
+    for (const auto hash : {UInt64(0), UInt64(9'999), UInt64(10'000), std::numeric_limits<UInt64>::max()})
+    {
+        EXPECT_GE(get(20, false, false, hash), 20'000);
+        EXPECT_LT(get(20, false, false, hash), period);
+    }
+    EXPECT_NE(get(40, false, false, 1), get(40, false, false, 2));
+    EXPECT_EQ(get(40, true), period + 10'000);
+    /// Nobody else has come the last time.
+    EXPECT_EQ(get(40, true, true), period);
+    /// The shortest period.
+    EXPECT_EQ(SharedMergeTreeRecovery::getWaitMs(1, 20, false, false, 7), 0);
 }
 
 /// The listing has gone past the place of a delta when it is written, and then comes to the next one.
