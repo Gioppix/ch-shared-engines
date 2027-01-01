@@ -1010,12 +1010,14 @@ void StorageSharedMergeTree::checkHasReadParts() const
 static SharedMergeTreePartsUpdater::Totals getSizeOfRecords(const SharedMergeTreePartsUpdater::Snapshot & snapshot)
 {
     SharedMergeTreePartsUpdater::Totals size;
-    for (const auto & part : snapshot.parts)
+    snapshot.forEachPart([&](const auto & part)
     {
-        size.rows += part.record->rows;
+        /// Like `MergeTreeData::calculatePartsSize`: patch parts have new values for rows of other parts, but they need space.
+        if (!part.info.isPatch())
+            size.rows += part.record->rows;
         size.bytes += part.record->bytes;
         size.uncompressed_bytes += part.record->uncompressed_bytes;
-    }
+    });
     return size;
 }
 

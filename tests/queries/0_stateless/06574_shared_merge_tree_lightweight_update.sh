@@ -89,6 +89,32 @@ sql "SELECT count() FROM system.parts WHERE database = currentDatabase() AND tab
 sql "SELECT sum(v) FROM without SETTINGS apply_patch_parts = 0"
 sql "SELECT sum(v) FROM without"
 
+echo "-- in the limits for the size of a table it has bytes, but no rows"
+function limit()
+{
+    sql "ALTER TABLE sized MODIFY SETTING max_table_size_rows = $1, max_table_size_bytes_compressed = $2"
+}
+# Without the patch parts.
+function get_bytes()
+{
+    sql "SELECT sum(bytes_on_disk) FROM system.parts WHERE database = currentDatabase() AND table = 'sized' AND active AND partition_id = 'all'"
+}
+function insert_row()
+{
+    sql "INSERT INTO sized SELECT max(k) + 1, 0 FROM sized" 2>&1 | grep -o -m1 "TABLE_SIZE_LIMIT_EXCEEDED"
+    sql "SELECT count() FROM sized"
+}
+sql "CREATE TABLE sized (k UInt64, v UInt64) ENGINE = SharedMergeTree('${path}_sized', '1') ORDER BY k SETTINGS $settings"
+sql "INSERT INTO sized SELECT number, number FROM numbers(10)"
+limit 0 "$(get_bytes)"
+insert_row
+limit 0 "$(get_bytes)"
+sql "UPDATE sized SET v = 1 WHERE 1"
+insert_row
+limit 11 0
+insert_row
+insert_row
+
 echo "-- a mutation applies it before its own commands"
 sql "ALTER TABLE r1 UPDATE v = v * 2 WHERE 1 SETTINGS mutations_sync = 2"
 show 0
