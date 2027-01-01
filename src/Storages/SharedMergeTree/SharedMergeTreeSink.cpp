@@ -886,11 +886,22 @@ std::variant<Int64, SharedMergeTreeSink::Refusal> SharedMergeTreeSink::send(
         insert.reset();
         const auto refused_version = checked_metadata_version.value_or(record.metadata_version);
         const auto query_status = context->getProcessListElement();
-        auto changed = storage.getChangedStructure(joined_ptr, *new_part.metadata, [&]
+        StorageSharedMergeTree::ChangedStructure changed;
+        try
         {
-            if (query_status)
-                query_status->checkTimeLimit();
-        });
+            changed = storage.getChangedStructure(joined_ptr, *new_part.metadata, [&]
+            {
+                if (query_status)
+                    query_status->checkTimeLimit();
+            });
+        }
+        catch (const Exception & e)
+        {
+            /// The session was lost, or the epoch was closed. Nothing of the part is in the table, so the next session can try it again.
+            if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY)
+                throw;
+            throw Coordination::Exception(Coordination::Error::ZSESSIONEXPIRED, "Cannot look for the new columns of the table: {}", e.message());
+        }
         const auto version = changed.metadata->getMetadataVersion();
         /// An `ALTER` changes the node together with the log, so by now the version is a higher one. Otherwise somebody else has changed the
         /// node, and every further try would be refused too.
