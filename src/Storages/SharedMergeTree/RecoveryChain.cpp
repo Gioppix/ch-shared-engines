@@ -82,7 +82,7 @@ void append(RecoveryChain & chain, Delta && delta)
 
 std::optional<StateName> tryReadFirst(const SharedMergeTreeRecoveryObjects & objects, UInt64 generation)
 {
-    const auto start = objects.tryRead<GenerationStart>(getGenerationStartName(generation));
+    const auto start = objects.tryRead<GenerationStart>(getGenerationStartName(generation), /*is_expected=*/ true);
     if (!start)
         return {};
     auto first = StateName::parse(start->first);
@@ -149,7 +149,7 @@ UnorderedMapWithMemoryTracking<String, Delta> readListedDeltas(
     VectorWithMemoryTracking<std::optional<Delta>> deltas(listed.size());
     ThreadPoolCallbackRunnerLocal<void> runner(getIOThreadPool().get(), ThreadName::REMOTE_FS_READ_THREAD_POOL);
     for (size_t i = 0; i < listed.size(); ++i)
-        runner.enqueueAndKeepTrack([&objects, &name = listed[i], &delta = deltas[i]] { delta = objects.tryRead<Delta>(name); });
+        runner.enqueueAndKeepTrack([&objects, &name = listed[i], &delta = deltas[i]] { delta = objects.tryRead<Delta>(name, /*is_expected=*/ true); });
     runner.waitForAllToFinishAndRethrowFirstError();
 
     UnorderedMapWithMemoryTracking<String, Delta> result;
@@ -195,7 +195,7 @@ std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObje
         RecoveryChain chain;
         const auto beginning = findBeginning(names, first);
         chain.beginning = beginning.toString();
-        if (auto state = objects.tryRead<TableState>(chain.beginning))
+        if (auto state = objects.tryRead<TableState>(chain.beginning, /*is_expected=*/ true))
         {
             chain.state = checkState(std::move(*state), beginning);
             chain.position = chain.state.position;
@@ -215,7 +215,7 @@ std::optional<RecoveryChain> readRecoveryChain(const SharedMergeTreeRecoveryObje
             const auto name = getDeltaName(generation, chain.position);
             if (auto node = listed.extract(name))
                 return std::move(node.mapped());
-            return objects.tryRead<Delta>(name);
+            return objects.tryRead<Delta>(name, /*is_expected=*/ std::ranges::contains(names, name));
         };
 
         auto step = Step::GoOn;
@@ -236,11 +236,11 @@ namespace
 /// Sets `damaged` and returns nothing if the object is there, but damaged.
 template <typename T>
 std::optional<T> tryReadUnlessDamaged(
-    const SharedMergeTreeRecoveryObjects & objects, const String & name, std::optional<DamagedRecoveryObject> & damaged)
+    const SharedMergeTreeRecoveryObjects & objects, const String & name, bool is_expected, std::optional<DamagedRecoveryObject> & damaged)
 {
     try
     {
-        return objects.tryRead<T>(name);
+        return objects.tryRead<T>(name, is_expected);
     }
     catch (const DamagedRecoveryObjectException & e)
     {
@@ -284,7 +284,7 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
         result.deltas = deltas;
         if (!last.empty())
         {
-            if (const auto delta = tryReadUnlessDamaged<Delta>(objects, last, result.damaged))
+            if (const auto delta = tryReadUnlessDamaged<Delta>(objects, last, /*is_expected=*/ true, result.damaged))
             {
                 end = delta->entries.back().number;
                 result.id = parseEntryOfDelta(delta->entries.back().text).id;
@@ -295,7 +295,7 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
                 end = position;
             }
         }
-        else if (const auto state = tryReadUnlessDamaged<TableState>(objects, beginning.toString(), result.damaged))
+        else if (const auto state = tryReadUnlessDamaged<TableState>(objects, beginning.toString(), /*is_expected=*/ true, result.damaged))
         {
             const auto checked = checkState(*state, beginning);
             end = checked.position;
@@ -331,7 +331,7 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
         {
             const auto name = getDeltaName(generation, last_position);
             std::optional<DamagedRecoveryObject> damaged;
-            auto delta = tryReadUnlessDamaged<Delta>(objects, name, damaged);
+            auto delta = tryReadUnlessDamaged<Delta>(objects, name, /*is_expected=*/ std::ranges::contains(names, name), damaged);
             if (damaged)
                 throw Exception(ErrorCodes::CORRUPTED_DATA,
                     "The object {} is damaged. According to Keeper, the object storage has the log only up to the entry {}, so this object can have "
@@ -402,7 +402,7 @@ bool visitRecords(
     {
         check_cancelled();
         const auto name = getSegmentName(beginning, number);
-        auto segment = objects.tryRead<Segment>(name);
+        auto segment = objects.tryRead<Segment>(name, /*is_expected=*/ true);
         if (!segment)
         {
             const auto first = tryReadFirst(objects, beginning.generation);
@@ -509,7 +509,7 @@ std::optional<FirstState> readFirstState(
     const auto name = tryReadFirst(objects, generation);
     if (!name)
         return {};
-    auto state = objects.tryRead<TableState>(name->toString());
+    auto state = objects.tryRead<TableState>(name->toString(), /*is_expected=*/ true);
     if (!state)
     {
         if (findBeginning(objects.list(), *name) != *name)
@@ -571,10 +571,10 @@ bool isNeededAndDamaged(const SharedMergeTreeRecoveryObjects & objects, UInt64 g
 
     std::optional<DamagedRecoveryObject> damaged;
     if (name == "table")
-        return !tryReadUnlessDamaged<TableObject>(objects, name, damaged);
+        return !tryReadUnlessDamaged<TableObject>(objects, name, /*is_expected=*/ true, damaged);
     const auto beginning = findBeginning(objects.list(), *first);
     if (name.starts_with("delta-"))
-        return name >= getDeltaName(generation, beginning.position) && !tryReadUnlessDamaged<Delta>(objects, name, damaged);
+        return name >= getDeltaName(generation, beginning.position) && !tryReadUnlessDamaged<Delta>(objects, name, /*is_expected=*/ true, damaged);
 
     /// Only one state counts, with its segments. If somebody has taken a damaged one away, that is the state before it. The name of a segment
     /// contains the one of its state, except for the kind.
@@ -582,8 +582,8 @@ bool isNeededAndDamaged(const SharedMergeTreeRecoveryObjects & objects, UInt64 g
     if (!name.substr(name.find('-')).starts_with(state.substr(state.find('-'))))
         return false;
     if (name.starts_with("segment-"))
-        return !tryReadUnlessDamaged<Segment>(objects, name, damaged);
-    return !tryReadUnlessDamaged<TableState>(objects, name, damaged);
+        return !tryReadUnlessDamaged<Segment>(objects, name, /*is_expected=*/ true, damaged);
+    return !tryReadUnlessDamaged<TableState>(objects, name, /*is_expected=*/ true, damaged);
 }
 
 void removeReplacedRecoveryObjects(
@@ -627,7 +627,7 @@ void removeReplacedRecoveryObjects(
         return;
 
     /// The chain has to go on from a state that can be read.
-    if (!objects.tryRead<TableState>(beginning.toString()))
+    if (!objects.tryRead<TableState>(beginning.toString(), /*is_expected=*/ true))
         return;
     look();
     objects.remove(replaced);

@@ -299,8 +299,8 @@ private:
     using OpenResult = SharedMergeTreeKeeper::OpenResult;
     using JoinMode = SharedMergeTreeKeeper::JoinMode;
 
-    /// Writes the first state of a new table to the object storage, and turns recovery on.
-    void startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const;
+    /// Writes the first state of a new table to the object storage, and turns recovery on. `is_own`: this statement has created the table.
+    void startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened, bool is_own) const;
 
     OpenResult open(zkutil::ZooKeeper & keeper) const;
 

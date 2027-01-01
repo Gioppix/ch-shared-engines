@@ -74,6 +74,7 @@ namespace FailPoints
     extern const char smt_create_table_throw_before_recovery_is_on[];
     extern const char smt_create_table_throw_before_recovery_starts[];
     extern const char smt_create_table_pause_before_recovery_check[];
+    extern const char smt_create_table_pause_before_recovery_starts[];
     extern const char smt_drop_replica_pause_before_removal[];
     extern const char smt_disconnect_like_crash[];
     extern const char smt_epoch_status_fail[];
@@ -573,7 +574,7 @@ void SharedMergeTreeSession::createOrJoin(
         if (opened.recovery.state == "starting")
         {
             /// Also if somebody else has created the table, whose server can be gone. What counts is what the next look finds.
-            startRecovery(*keeper, definition, opened);
+            startRecovery(*keeper, definition, opened, /*is_own=*/ opened.table->getMarker().incarnation == progress.created);
             continue;
         }
         FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_recovery_check);
@@ -721,25 +722,30 @@ void SharedMergeTreeSession::createTable(zkutil::ZooKeeper & keeper, const Defin
 
 /// `start-1` is written before any epoch can exist, so before the first part, and it is never deleted. Whoever cleans up dropped tables
 /// relies on that: `T/format` is gone by then, and only a table that has nothing but the object `table` is one without recovery.
-void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened) const
+void SharedMergeTreeSession::startRecovery(
+    zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened, bool is_own) const
 {
     const auto & table = *opened.table;
     const auto & recovery = opened.recovery;
     const auto objects = callbacks.get_recovery_objects(table.getMarker().incarnation);
 
-    auto chain = readRecoveryChain(objects, recovery.generation);
+    /// If this statement has created the table, somebody else can only have been faster a moment ago, and then `writeOnce` returns that state.
+    auto chain = is_own ? std::nullopt : readRecoveryChain(objects, recovery.generation);
+    String beginning;
+    Int64 position = recovery.position;
+    String id = *recovery.id;
     if (!chain)
     {
-        const auto path = table.logPath(recovery.position);
+        const auto path = table.logPath(position);
         String data;
         String format;
         /// Entries are removed only after recovery was turned on, so somebody else was faster.
         if (!keeper.tryGet(path, data) || !keeper.tryGet(table.tablePath() + "/format", format))
             return;
         const auto entry = parseRecord<LogEntry>(data);
-        if (entry.id != recovery.id)
+        if (entry.id != id)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} has the id {}, but the recovery of the table starts with {}",
-                path, entry.id, *recovery.id);
+                path, entry.id, id);
 
         TableState nothing;
         nothing.incarnation = table.getMarker().incarnation;
@@ -748,30 +754,40 @@ void SharedMergeTreeSession::startRecovery(zkutil::ZooKeeper & keeper, const Def
         nothing.generation = recovery.generation;
         nothing.definition = definition.create_query;
         StateFold fold(std::move(nothing), definition.token_window);
-        fold.apply(recovery.position, entry);
-        const auto name = StateName{
-            .is_first = true, .generation = recovery.generation, .position = recovery.position, .id = randomID()}.toString();
-        objects.write(name, std::move(fold).finish().state);
+        fold.apply(position, entry);
+        beginning = StateName{
+            .is_first = true, .generation = recovery.generation, .position = position, .id = randomID()}.toString();
+        objects.write(beginning, std::move(fold).finish().state);
 
         fiu_do_on(FailPoints::smt_create_table_throw_before_recovery_starts,
         {
             throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before the first state of the table counts");
         });
-        objects.writeOnce(getGenerationStartName(recovery.generation), GenerationStart{name, {}});
+        FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_recovery_starts);
+        const auto start = objects.writeOnce(getGenerationStartName(recovery.generation), GenerationStart{beginning, {}});
 
-        /// It can be the state of somebody else.
-        chain = readRecoveryChain(objects, recovery.generation);
-        if (!chain)
-            throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the table at {} was written, but it is not there",
-                getGenerationStartName(recovery.generation), identity.table_path);
+        /// It can be the state of somebody else. The own one ends with this entry, and `check_recovery` reads it before the table is joined.
+        if (!is_own || start.first != beginning)
+        {
+            chain = readRecoveryChain(objects, recovery.generation);
+            if (!chain)
+                throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the table at {} was written, but it is not there",
+                    getGenerationStartName(recovery.generation), identity.table_path);
+        }
+    }
+    if (chain)
+    {
+        beginning = chain->beginning;
+        position = chain->position;
+        id = chain->id;
     }
 
     fiu_do_on(FailPoints::smt_create_table_throw_before_recovery_is_on,
     {
         throw Exception(ErrorCodes::FAULT_INJECTED, "Injected failure before recovery is turned on");
     });
-    table.setRecoveryOn(keeper, opened, chain->position, chain->id);
-    LOG_DEBUG(log, "The recovery of the table {} at {} starts with {}", table.getMarker().incarnation, identity.table_path, chain->beginning);
+    table.setRecoveryOn(keeper, opened, position, id);
+    LOG_DEBUG(log, "The recovery of the table {} at {} starts with {}", table.getMarker().incarnation, identity.table_path, beginning);
 }
 
 void SharedMergeTreeSession::rememberFirstLook(const OpenResult & opened)

@@ -390,7 +390,7 @@ private:
     /// Two services can have the same names, and nobody would find what is written into the wrong one.
     void checkTableObject(const RegistryEntry & registry) const
     {
-        const auto object = getRecoveryObjects(registry.incarnation).tryRead<TableObject>("table");
+        const auto object = getRecoveryObjects(registry.incarnation).tryRead<TableObject>("table", /*is_expected=*/ true);
         if (!object || object->incarnation != registry.incarnation || object->table_path != registry.table_path || object->root != location.root
             || object->root_id != registry.root_id || object->shards != registry.shards)
             throw Exception(ErrorCodes::CORRUPTED_DATA,

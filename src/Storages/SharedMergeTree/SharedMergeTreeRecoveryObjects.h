@@ -58,10 +58,11 @@ public:
     /// Only its time matters. The only object that is written again and again.
     void touch(const String & name) const { writeContent(name, {}); }
 
+    /// `is_expected` only saves a request: an object that is there then needs one instead of two, and one that is missing two instead of one.
     template <typename T>
-    std::optional<T> tryRead(const String & name) const
+    std::optional<T> tryRead(const String & name, bool is_expected = false) const
     {
-        const auto content = tryReadContent(name);
+        const auto content = tryReadContent(name, is_expected);
         return content ? std::make_optional(parse<T>(name, *content)) : std::nullopt;
     }
 
@@ -86,6 +87,8 @@ public:
     /// this one does. It cannot find a service that checks the condition, but not atomically with the write. Has to be called before the
     /// first object is written that decides something. The object `scratch-<id>` can stay behind.
     void checkConditionalWrites() const;
+    /// The same, but not again if the same bucket of the same service has passed since the server was started.
+    void checkConditionalWritesOnce() const;
 
     /// The clock that `last_modified` is from. Nobody knows how far the own one is from it. Writes an object `scratch-<id>`, too.
     time_t getStorageTime() const;
@@ -108,7 +111,7 @@ private:
     [[noreturn]] void throwWithObject(Exception & e, const String & name) const;
     void writeContent(const String & name, const String & content) const;
     String writeContentOnce(const String & name, const String & content) const;
-    std::optional<String> tryReadContent(const String & name) const;
+    std::optional<String> tryReadContent(const String & name, bool is_expected) const;
     /// Throws if the object exists, but also after any other error.
     void writeIfAbsent(const String & name, const String & content) const;
     void tryRemoveScratch(const String & name) const;
