@@ -888,23 +888,28 @@ void StorageSharedMergeTree::writeDefinition()
     definition_task->scheduleAfter(definition_retry_ms);
 }
 
-Int32 StorageSharedMergeTree::getMetadataVersionForCommit(
+StorageSharedMergeTree::ChangedStructure StorageSharedMergeTree::getChangedStructure(
     const SharedMergeTreeSession::JoinedPtr & joined, const StorageInMemoryMetadata & written_with, const CheckCancelled & check_cancelled)
 {
     updater->waitForHead(joined, check_cancelled);
+    /// In this order, because the updater shows a mutation before the structure of its `ALTER`.
     const auto current = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
-    /// One number decides, and not the difference of the structures: after `DROP COLUMN c` and `ADD COLUMN c` they are equal, but readers
+    ChangedStructure result{.metadata = current, .alters = {}};
+    auto alters = updater->getMutations()->getCommandsOfAlters(written_with.getMetadataVersion(), result.metadata->getMetadataVersion());
+    /// But `activate` shows the structure first. If it had run between the two lines above, an `ALTER` could be missing here unnoticed.
+    updater->checkCurrent(joined);
+    if (!alters)
+        throw Exception(ErrorCodes::METADATA_MISMATCH,
+            "Columns of the table were changed during the insert, and the mutation that did it is not known any more. Repeat the query");
+
+    /// The commands decide, and not the difference of the structures: after `DROP COLUMN c` and `ADD COLUMN c` they are equal, but readers
     /// apply the mutation of the first one to every part that was written before it. And the mutation itself never reaches this part, because
     /// its block number is higher.
-    if (written_with.getMetadataVersion() < updater->getMutations()->getAltered())
-        throw Exception(ErrorCodes::METADATA_MISMATCH,
-            "Columns of the table were changed during the insert. Repeat the query");
-    /// Otherwise the part is as good as every older one, except that nobody would apply a new TTL to it, and rows can have been removed by
+    /// Without any, the part is as good as every older one, except that nobody would apply a new TTL to it, and rows can have been removed by
     /// the old one.
-    if (getTTLs(written_with) != getTTLs(*current))
-        throw Exception(ErrorCodes::METADATA_MISMATCH,
-            "The TTL of the table was changed during the insert. Repeat the query");
-    return current->getMetadataVersion();
+    if (!alters->empty() || getTTLs(written_with) != getTTLs(*result.metadata))
+        result.alters = std::move(alters);
+    return result;
 }
 
 }
