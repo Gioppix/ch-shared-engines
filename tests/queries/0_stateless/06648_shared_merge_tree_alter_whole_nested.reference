@@ -1,0 +1,225 @@
+compact: Compact	Full
+  CLEAR COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN IF EXISTS n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN n IN PARTITION tuple(): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN `m.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `m.b.c`, `m.b.d`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN IF EXISTS q: (NO_ERROR)
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN `m.b.c`: (NO_ERROR)
+    [0, [0], ["y"], 5, [7], "", "d", "e"]
+    [1, [1], ["y"], 5, [8], "", "d", "e"]
+  CLEAR COLUMN n.y: (NO_ERROR)
+    [0, [0], [""], 5, [7], "", "d", "e"]
+    [1, [1], [""], 5, [8], "", "d", "e"]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], [""], 5, [7], "", "d", "e"]
+    [1, [1], [""], 5, [8], "", "d", "e"]
+  DROP COLUMN IF EXISTS n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], [""], 5, [7], "", "d", "e"]
+    [1, [1], [""], 5, [8], "", "d", "e"]
+  DROP COLUMN `m.b`: (NO_ERROR)
+    [0, [0], [""], 5, [7], "e"]
+    [1, [1], [""], 5, [8], "e"]
+  DROP COLUMN n.w: (NO_ERROR)
+    [0, [0], [""], 5, "e"]
+    [1, [1], [""], 5, "e"]
+  DROP COLUMN n: (NO_ERROR)
+    [0, 5, "e"]
+    [1, 5, "e"]
+  DROP COLUMN `m.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `m.b.c`, `m.b.d`
+    [0, "c", 5, "d"]
+    [1, "c", 5, "d"]
+  DROP COLUMN m: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `m.b.c`, `m.b.d`
+    [0, "c", 5, "d"]
+    [1, "c", 5, "d"]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.a`, `n.x`
+    [0, [50], 1]
+    [1, [51], 1]
+  DROP COLUMN n.a: (NO_ERROR)
+    [0, [50], 1]
+    [1, [51], 1]
+  ADD COLUMN n.b UInt8 ALIAS 1 AFTER k, DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`
+    [0, [50], 1]
+    [1, [51], 1]
+  DROP COLUMN n: (NO_ERROR)
+    [0, 1]
+    [1, 1]
+  ADD COLUMN n.x Array(UInt64): (NO_ERROR)
+    [0, 1, []]
+    [1, 1, []]
+  UPDATE z = 2 WHERE 1: (NO_ERROR)
+    [0, 2, []]
+    [1, 2, []]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.a`, `n.x`
+    [0, [50], 1]
+    [1, [51], 1]
+packed: Wide	Packed
+  CLEAR COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN IF EXISTS n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN n IN PARTITION tuple(): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN `m.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `m.b.c`, `m.b.d`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN IF EXISTS q: (NO_ERROR)
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN `m.b.c`: (NO_ERROR)
+    [0, [0], ["y"], 5, [7], "", "d", "e"]
+    [1, [1], ["y"], 5, [8], "", "d", "e"]
+  CLEAR COLUMN n.y: (NO_ERROR)
+    [0, [0], [""], 5, [7], "", "d", "e"]
+    [1, [1], [""], 5, [8], "", "d", "e"]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], [""], 5, [7], "", "d", "e"]
+    [1, [1], [""], 5, [8], "", "d", "e"]
+  DROP COLUMN IF EXISTS n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], [""], 5, [7], "", "d", "e"]
+    [1, [1], [""], 5, [8], "", "d", "e"]
+  DROP COLUMN `m.b`: (NO_ERROR)
+    [0, [0], [""], 5, [7], "e"]
+    [1, [1], [""], 5, [8], "e"]
+  DROP COLUMN n.w: (NO_ERROR)
+    [0, [0], [""], 5, "e"]
+    [1, [1], [""], 5, "e"]
+  DROP COLUMN n: (NO_ERROR)
+    [0, 5, "e"]
+    [1, 5, "e"]
+  DROP COLUMN `m.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `m.b.c`, `m.b.d`
+    [0, "c", 5, "d"]
+    [1, "c", 5, "d"]
+  DROP COLUMN m: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `m.b.c`, `m.b.d`
+    [0, "c", 5, "d"]
+    [1, "c", 5, "d"]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.a`, `n.x`
+    [0, [50], 1]
+    [1, [51], 1]
+  DROP COLUMN n.a: (NO_ERROR)
+    [0, [50], 1]
+    [1, [51], 1]
+  ADD COLUMN n.b UInt8 ALIAS 1 AFTER k, DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`
+    [0, [50], 1]
+    [1, [51], 1]
+  DROP COLUMN n: (NO_ERROR)
+    [0, 1]
+    [1, 1]
+  ADD COLUMN n.x Array(UInt64): (NO_ERROR)
+    [0, 1, []]
+    [1, 1, []]
+  UPDATE z = 2 WHERE 1: (NO_ERROR)
+    [0, 2, []]
+    [1, 2, []]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.a`, `n.x`
+    [0, [50], 1]
+    [1, [51], 1]
+full: Wide	Full
+  CLEAR COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN IF EXISTS n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN n IN PARTITION tuple(): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN `m.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `m.b.c`, `m.b.d`
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN IF EXISTS q: (NO_ERROR)
+    [0, [0], ["y"], 5, [7], "c", "d", "e"]
+    [1, [1], ["y"], 5, [8], "c", "d", "e"]
+  CLEAR COLUMN `m.b.c`: (NO_ERROR)
+    [0, [0], ["y"], 5, [7], "", "d", "e"]
+    [1, [1], ["y"], 5, [8], "", "d", "e"]
+  CLEAR COLUMN n.y: (NO_ERROR)
+    [0, [0], [""], 5, [7], "", "d", "e"]
+    [1, [1], [""], 5, [8], "", "d", "e"]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], [""], 5, [7], "", "d", "e"]
+    [1, [1], [""], 5, [8], "", "d", "e"]
+  DROP COLUMN IF EXISTS n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`, `n.y`, `n.w`
+    [0, [0], [""], 5, [7], "", "d", "e"]
+    [1, [1], [""], 5, [8], "", "d", "e"]
+  DROP COLUMN `m.b`: (NO_ERROR)
+    [0, [0], [""], 5, [7], "e"]
+    [1, [1], [""], 5, [8], "e"]
+  DROP COLUMN n.w: (NO_ERROR)
+    [0, [0], [""], 5, "e"]
+    [1, [1], [""], 5, "e"]
+  DROP COLUMN n: (NO_ERROR)
+    [0, 5, "e"]
+    [1, 5, "e"]
+  DROP COLUMN `m.b`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `m.b.c`, `m.b.d`
+    [0, "c", 5, "d"]
+    [1, "c", 5, "d"]
+  DROP COLUMN m: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `m.b.c`, `m.b.d`
+    [0, "c", 5, "d"]
+    [1, "c", 5, "d"]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.a`, `n.x`
+    [0, [50], 1]
+    [1, [51], 1]
+  DROP COLUMN n.a: (NO_ERROR)
+    [0, [50], 1]
+    [1, [51], 1]
+  ADD COLUMN n.b UInt8 ALIAS 1 AFTER k, DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.x`
+    [0, [50], 1]
+    [1, [51], 1]
+  DROP COLUMN n: (NO_ERROR)
+    [0, 1]
+    [1, 1]
+  ADD COLUMN n.x Array(UInt64): (NO_ERROR)
+    [0, 1, []]
+    [1, 1, []]
+  UPDATE z = 2 WHERE 1: (NO_ERROR)
+    [0, 2, []]
+    [1, 2, []]
+  DROP COLUMN n: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    one by one: `n.a`, `n.x`
+    [0, [50], 1]
+    [1, [51], 1]

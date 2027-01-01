@@ -1,0 +1,11 @@
+Injected failure before recovery is turned on
+starting	0
+1
+starting	0
+-- a new replica
+(TABLE_IS_READ_ONLY)
+Cannot create a replica of the table
+0
+on	0
+-- the operator recovers the table
+[1,3]

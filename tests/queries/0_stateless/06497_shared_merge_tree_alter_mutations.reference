@@ -35,15 +35,15 @@ read2	55	45	0
 read1	65	45	0
 read2	65	45	0
 -- an insert that has begun before
-METADATA_MISMATCH
-ins1	[(1,0)]
-ins2	[(1,0)]
 no error
-ins1	[(1,0,5),(3,0,5)]
-ins2	[(1,0,5),(3,0,5)]
-METADATA_MISMATCH
-ins1	[(1,0,5),(3,0,5)]
-ins2	[(1,0,5),(3,0,5)]
+ins1	[(1,0),(2,0)]
+ins2	[(1,0),(2,0)]
+no error
+ins1	[(1,0,5),(2,0,5),(3,0,5)]
+ins2	[(1,0,5),(2,0,5),(3,0,5)]
+no error
+ins1	[(1,0,5),(2,0,5),(3,0,5),(4,0,5)]
+ins2	[(1,0,5),(2,0,5),(3,0,5),(4,0,5)]
 -- another statement commits first
 no error
 race1	[(1,'11')]	String

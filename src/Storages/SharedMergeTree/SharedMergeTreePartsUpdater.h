@@ -149,6 +149,8 @@ public:
     Snapshot applyToHeadInBackground(const JoinedPtr & joined_, const NameSet & partition_ids);
     /// The same without the parts. Returns false after the timeout.
     bool waitForHead(const JoinedPtr & joined_, const CheckCancelled & check_cancelled, std::optional<UInt64> timeout_ms = {});
+    /// Throws if `joined_` is not the current session any more. Otherwise `activate` has not run since it was the current one.
+    void checkCurrent(const JoinedPtr & joined_) const;
 
     /// After something else than an entry of the log has let the position go on.
     void schedule();

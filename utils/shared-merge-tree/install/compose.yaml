@@ -1,0 +1,87 @@
+# The whole system on one machine, to try it out: three Keeper nodes, two servers, and MinIO in the place of S3.
+# It uses the same files as a real installation. Not for data that you want to keep: everything is on one machine.
+# INSTALL.md, at the top, has the commands.
+name: shared-merge-tree
+
+x-keeper: &keeper
+    image: ${IMAGE:?}
+    user: clickhouse
+    entrypoint: ["clickhouse", "keeper", "--config-file=/etc/clickhouse-keeper/keeper_config.xml"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+x-server: &server
+    image: ${IMAGE:?}
+    restart: unless-stopped
+    stop_grace_period: 120s
+    ulimits: {nofile: 262144}
+    depends_on:
+        bucket: {condition: service_completed_successfully}
+
+x-server-environment: &server-environment
+    CLICKHOUSE_SKIP_USER_SETUP: 1
+    CLUSTER_SECRET: ${CLUSTER_SECRET:?}
+    ADMIN_PASSWORD_SHA256: ${ADMIN_PASSWORD_SHA256:?}
+    S3_ENDPOINT: http://minio:9000/my-bucket/clickhouse/
+    S3_REGION: us-east-1
+    AWS_ACCESS_KEY_ID: clickhouse
+    AWS_SECRET_ACCESS_KEY: ${S3_SECRET:?}
+
+services:
+    keeper1:
+        <<: *keeper
+        hostname: keeper1
+        environment: {KEEPER_ID: 1}
+        volumes: ["./keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro", "keeper1:/var/lib/clickhouse"]
+    keeper2:
+        <<: *keeper
+        hostname: keeper2
+        environment: {KEEPER_ID: 2}
+        volumes: ["./keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro", "keeper2:/var/lib/clickhouse"]
+    keeper3:
+        <<: *keeper
+        hostname: keeper3
+        environment: {KEEPER_ID: 3}
+        volumes: ["./keeper.xml:/etc/clickhouse-keeper/keeper_config.xml:ro", "keeper3:/var/lib/clickhouse"]
+
+    server1:
+        <<: *server
+        hostname: server1
+        environment: {<<: *server-environment, REPLICA: server1}
+        volumes:
+            - ./server.xml:/etc/clickhouse-server/config.d/shared.xml:ro
+            - ./users.xml:/etc/clickhouse-server/users.d/admin.xml:ro
+            - server1:/var/lib/clickhouse
+    server2:
+        <<: *server
+        hostname: server2
+        environment: {<<: *server-environment, REPLICA: server2}
+        volumes:
+            - ./server.xml:/etc/clickhouse-server/config.d/shared.xml:ro
+            - ./users.xml:/etc/clickhouse-server/users.d/admin.xml:ro
+            - server2:/var/lib/clickhouse
+
+    minio:
+        image: clickhouse/minio-minio:RELEASE.2026-08-04T00-00-00Z
+        command: server /data
+        environment: {MINIO_ROOT_USER: root, MINIO_ROOT_PASSWORD: "${S3_SECRET:?}", MC_HOST_s3: "http://root:${S3_SECRET:?}@localhost:9000"}
+        volumes: ["minio:/data"]
+    # Makes the bucket, with versions, a user that has only the rights in bucket-policy.json, the brake, and a bucket for backups.
+    bucket:
+        image: clickhouse/minio-minio:RELEASE.2026-08-04T00-00-00Z
+        depends_on: [minio]
+        environment: {SECRET: "${S3_SECRET:?}", MC_HOST_s3: "http://root:${S3_SECRET:?}@minio:9000"}
+        volumes: ["./bucket-policy.json:/bucket-policy.json:ro", "./bucket-deny-delete.json:/bucket-deny-delete.json:ro"]
+        tmpfs: /data # otherwise each start leaves a volume without a name
+        entrypoint: ["/bin/sh", "-ec"]
+        command:
+            - |
+                until mc ls s3; do sleep 1; done
+                mc mb --ignore-existing --with-versioning s3/my-bucket
+                mc mb --ignore-existing s3/my-backups
+                mc admin policy create s3 deny-delete /bucket-deny-delete.json
+                mc admin policy create s3 clickhouse /bucket-policy.json
+                mc admin user add s3 clickhouse "$$SECRET"
+                mc admin policy attach s3 clickhouse --user clickhouse || mc admin user info s3 clickhouse
+
+volumes: {keeper1: , keeper2: , keeper3: , server1: , server2: , minio: }

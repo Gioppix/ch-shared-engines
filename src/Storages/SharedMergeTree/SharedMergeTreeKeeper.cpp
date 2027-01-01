@@ -888,16 +888,13 @@ SharedMergeTreeKeeper::JoinedEpoch SharedMergeTreeKeeper::join(
     return {owner.epoch, reads[0].stat.czxid, reads[1].stat.czxid};
 }
 
-void SharedMergeTreeKeeper::setRecoveryOn(
-    zkutil::ZooKeeper & keeper, const OpenResult & opened, Int64 position, const String & id) const
+void SharedMergeTreeKeeper::setRecoveryOn(zkutil::ZooKeeper & keeper, const OpenResult & opened) const
 {
     if (opened.recovery.state != "starting")
         throw Exception(ErrorCodes::LOGICAL_ERROR, "The recovery of the table {} is {} instead of starting", tablePath(), opened.recovery.state);
 
     auto recovery = opened.recovery;
     recovery.state = "on";
-    recovery.position = position;
-    recovery.id = id;
     /// The path can belong to another table by now, whose record can have the same version.
     Requests ops{
         checkIdentity(markerPath(), opened.marker_czxid),
