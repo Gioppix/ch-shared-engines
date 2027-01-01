@@ -10,7 +10,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 # A column is renamed on another replica while a lightweight UPDATE of this column runs. Either the UPDATE fails and changes nothing, or its values
-# are in the column with the new name, whatever has become of the mutation of the ALTER.
+# are in the column with the new name, whatever has become of the mutation of the ALTER. If the column is dropped and another one gets its name, no
+# value may get into the new one.
 
 function disable_failpoints()
 {
@@ -42,7 +43,9 @@ sql "SYSTEM ENABLE FAILPOINT smt_forget_done_mutations_early"
 number=0
 for window in before_block_number after_block_number before_commit; do
     # No mutation goes past an update with a lower block number, so it can only be done and forgotten if the update has none yet.
-    for state in waiting $([[ $window == before_block_number ]] && echo forgotten) killed; do
+    # After a merge, the part has the new name already, and the patch has the old one.
+    for state in waiting $([[ $window == before_block_number ]] && echo forgotten) $([[ $window == before_commit ]] && echo merged) killed \
+        $([[ $window == before_commit ]] && echo replaced); do
         number=$((number + 1))
         # Then no mutation runs, but `OPTIMIZE` does.
         is_paused=$([[ $state == forgotten ]] && echo 0 || echo 1)
@@ -62,11 +65,19 @@ for window in before_block_number after_block_number before_commit; do
         update=$!
         timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_update_pause_$window PAUSE" || echo "timeout: update"
 
-        # Without a mutation, a merge gives the part the new name.
-        sql "ALTER TABLE t${number}_2 RENAME COLUMN a TO b SETTINGS alter_sync = 0, mutations_sync = 0;
-            $([[ $state == killed ]] && echo "OPTIMIZE TABLE t${number}_2 FINAL;
-                KILL MUTATION WHERE database = currentDatabase() AND table = 't${number}_2' SYNC FORMAT Null")"
-        [[ $state == forgotten || $state == killed ]] && wait_for_no_mutations "t${number}_2"
+        # Without a mutation, a merge gives the part the new name, or takes the column away.
+        column=b
+        change="RENAME COLUMN a TO b"
+        if [[ $state == replaced ]]; then
+            column=a
+            change="DROP COLUMN a"
+        fi
+        sql "ALTER TABLE t${number}_2 $change SETTINGS alter_sync = 0, mutations_sync = 0;
+            $([[ $state == merged || $state == killed || $state == replaced ]] && echo "OPTIMIZE TABLE t${number}_2 FINAL;")
+            $([[ $state == killed || $state == replaced ]] && echo "KILL MUTATION WHERE database = currentDatabase() AND table = 't${number}_2'
+                SYNC FORMAT Null")"
+        [[ $state == forgotten || $state == killed || $state == replaced ]] && wait_for_no_mutations "t${number}_2"
+        [[ $state == replaced ]] && sql "ALTER TABLE t${number}_2 ADD COLUMN a UInt64 SETTINGS alter_sync = 0, mutations_sync = 0"
 
         sql "SYSTEM DISABLE FAILPOINT smt_update_pause_$window"
         if wait "$update"; then
@@ -76,12 +87,12 @@ for window in before_block_number after_block_number before_commit; do
         fi
         rm "$result"
 
-        before=$(sql "SYSTEM SYNC REPLICA t${number}_1; SELECT sum(b) FROM t${number}_1")
+        before=$(sql "SYSTEM SYNC REPLICA t${number}_1; SELECT sum($column) FROM t${number}_1")
         sql "ALTER TABLE t${number}_1 MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
             ALTER TABLE t${number}_2 MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
             OPTIMIZE TABLE t${number}_2 FINAL"
         wait_for_no_mutations "t${number}_2" "NOT is_done"
-        echo "$window $state: $outcome $before $(sql "SELECT sum(b) FROM t${number}_2; SYSTEM STOP MERGES t${number}_1; SYSTEM STOP MERGES t${number}_2")"
+        echo "$window $state: $outcome $before $(sql "SELECT sum($column) FROM t${number}_2; SYSTEM STOP MERGES t${number}_1; SYSTEM STOP MERGES t${number}_2")"
     done
 done
 
