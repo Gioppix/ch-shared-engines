@@ -56,4 +56,17 @@ for type in compact packed full; do
     sql "INSERT INTO apart_$type SELECT number, 'c', 5, 'd' FROM numbers(2)"
     alter "apart_$type" "DROP COLUMN \`m.b\`"
     alter "apart_$type" "DROP COLUMN m"
+
+    # The first column of the structure has no values in the parts.
+    create "alias_$type" "\`n.a\` Array(UInt64) ALIAS [1], \`n.x\` Array(UInt64), z UInt64"
+    sql "INSERT INTO alias_$type SELECT number, [number + 50], 1 FROM numbers(2)"
+    alter "alias_$type" "DROP COLUMN n"
+    alter "alias_$type" "DROP COLUMN n.a"
+    alter "alias_$type" "ADD COLUMN n.b UInt8 ALIAS 1 AFTER k, DROP COLUMN n"
+    alter "alias_$type" "DROP COLUMN n"
+    alter "alias_$type" "ADD COLUMN n.x Array(UInt64)"
+    alter "alias_$type" "UPDATE z = 2 WHERE 1"
+    create "ephemeral_$type" "\`n.a\` Array(UInt64) EPHEMERAL, \`n.x\` Array(UInt64), z UInt64"
+    sql "INSERT INTO ephemeral_$type (k, n.x, z) SELECT number, [number + 50], 1 FROM numbers(2)"
+    alter "ephemeral_$type" "DROP COLUMN n"
 done

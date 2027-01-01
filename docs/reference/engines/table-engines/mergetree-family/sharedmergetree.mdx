@@ -183,7 +183,7 @@ ALTER TABLE events DROP COLUMN user;
 
 A table can have both with an array `user.id` since its `CREATE` or from an earlier version. Nothing can be written to it: an `INSERT` ends with `ILLEGAL_COLUMN` and `Cannot add column user`. Drop `user.id`. If it has values, copy them first as above. Neither works if an earlier version has accepted a `RENAME COLUMN` to `user` and the mutation of it fails for ever, see `system.mutations`, because every other `ALTER` waits for it. If all parts of such a table are compact (`part_type` in `system.parts`), copy the rows into a new table with `INSERT ... SELECT`. Do not copy from wide parts, because `user.id` is read from them as empty. The values are still in the parts, so keep the table.
 
-`DROP COLUMN user` without a column `user` drops the whole structure, but only if no other columns stand between its columns. A column that was added later can stand apart from the others. Then the statement ends with `ALTER_OF_COLUMN_IS_FORBIDDEN`, and so does every `CLEAR COLUMN user` for a whole structure. Drop or clear the columns one by one, the message names them.
+`DROP COLUMN user` without a column `user` drops the whole structure, but only if no other columns stand between its columns and the first one is not an `ALIAS` or `EPHEMERAL` column. A column that was added later can stand apart from the others. Otherwise the statement ends with `ALTER_OF_COLUMN_IS_FORBIDDEN`, and so does every `CLEAR COLUMN user` for a whole structure. Drop or clear the columns one by one, the message names them.
 
 ### Columns with a projection, a TTL or an index {#columns-with-a-projection-a-ttl-or-an-index}
 

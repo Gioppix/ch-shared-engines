@@ -10,6 +10,8 @@
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/quoteString.h>
 
+#include <algorithm>
+
 #include <fmt/ranges.h>
 
 namespace DB
@@ -38,14 +40,25 @@ NameSet getArraysBesideColumns(const ColumnsDescription & columns)
     return result;
 }
 
-/// The stored columns `name.*`, with quotes for a message.
-VectorWithMemoryTracking<String> getStoredMembers(const ColumnsDescription & columns, const String & name)
+/// The columns `name.*`, with quotes for a message.
+VectorWithMemoryTracking<String> getMembers(const ColumnsDescription & columns, const String & name, bool only_stored)
 {
     VectorWithMemoryTracking<String> result;
     for (const auto & column : columns)
-        if (column.name.starts_with(name + ".") && columns.hasPhysical(column.name))
+        if (column.name.starts_with(name + ".") && (!only_stored || columns.hasPhysical(column.name)))
             result.push_back(backQuote(column.name));
     return result;
+}
+
+VectorWithMemoryTracking<String> getStoredMembers(const ColumnsDescription & columns, const String & name)
+{
+    return getMembers(columns, name, /*only_stored=*/ true);
+}
+
+bool changesMemberOf(const AlterCommand & command, const String & name)
+{
+    return !command.ignore && !command.isCommentAlter()
+        && (command.column_name.starts_with(name + ".") || command.rename_to.starts_with(name + "."));
 }
 
 }
@@ -90,19 +103,26 @@ void checkColumnsBesideNested(
     {
         if (command.type != AlterCommand::DROP_COLUMN || command.ignore || old_columns.has(command.column_name))
             continue;
-        const auto members = getStoredMembers(old_columns, command.column_name);
+        const auto & name = command.column_name;
+        const auto members = getStoredMembers(old_columns, name);
+        if (members.empty())
+            continue;
 
         /// A mutation that copies the files of a wide part does not find a column with this name and changes nothing.
-        if (command.clear && !members.empty())
+        if (command.clear)
             throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
                 "The Nested structure {} cannot be cleared as a whole. Clear its columns one by one: {}",
-                backQuote(command.column_name), fmt::join(members, ", "));
+                backQuote(name), fmt::join(members, ", "));
 
-        /// The table loses only the columns that stand next to each other, but the parts lose all of them.
-        if (!command.clear && !members.empty() && !getStoredMembers(new_columns, command.column_name).empty())
+        /// The table loses only the columns that stand next to each other, but the parts lose all of them. And if the first column is not stored,
+        /// the command has no mutation, so the values stay in the parts (`AlterCommand::getMutationStageDecision`). Another command of this
+        /// `ALTER` could change which column is the first one.
+        if (!getStoredMembers(new_columns, name).empty() || !old_columns.hasColumnOrNested(GetColumnsOptions::AllPhysical, name)
+            || std::ranges::any_of(commands, [&](const auto & other) { return changesMemberOf(other, name); }))
             throw Exception(ErrorCodes::ALTER_OF_COLUMN_IS_FORBIDDEN,
-                "The Nested structure {} cannot be dropped as a whole, because there are other columns between its columns, or the same ALTER adds "
-                "a column to it. Drop its columns one by one: {}", backQuote(command.column_name), fmt::join(members, ", "));
+                "The Nested structure {} cannot be dropped as a whole, because there are other columns between its columns, its first column is not "
+                "stored, or another command of this ALTER changes one of its columns. Drop its columns one by one: {}",
+                backQuote(name), fmt::join(getMembers(old_columns, name, /*only_stored=*/ false), ", "));
     }
 
     /// A mutation takes `DROP COLUMN` and `RENAME COLUMN` of these for commands on the whole structure, at least in a part that does not store the
