@@ -1146,6 +1146,7 @@ public:
     {
     public:
         using Commit::resolve;
+        using Commit::wasSentIn;
         using Commit::mayBeCommitted;
         using Commit::fencePath;
         using BlockNumbers = Mutation::BlockNumbers;

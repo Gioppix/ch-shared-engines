@@ -38,6 +38,7 @@ namespace ErrorCodes
 namespace FailPoints
 {
     extern const char smt_update_pause_before_commit[];
+    extern const char smt_update_pause_before_resolve[];
 }
 
 using namespace SharedMergeTree;
@@ -288,8 +289,15 @@ std::optional<Int64> SharedMergeTreeSinkPatch::send(LogEntry & entry)
         {
             try
             {
-                return storage.waitForOutcome(
-                    joined, entry.type, unknown->error, [&](auto & keeper) { return update.resolve(keeper); }, [&] { checkCancelled(); });
+                FailPointInjection::pauseFailPoint(FailPoints::smt_update_pause_before_resolve);
+                auto resolve = [&](auto & keeper)
+                {
+                    if (!update.wasSentIn(keeper))
+                        for (auto & new_part : new_parts)
+                            new_part.attempt->setReplyLost();
+                    return update.resolve(keeper);
+                };
+                return storage.waitForOutcome(joined, entry.type, unknown->error, resolve, [&] { checkCancelled(); });
             }
             catch (...)
             {
