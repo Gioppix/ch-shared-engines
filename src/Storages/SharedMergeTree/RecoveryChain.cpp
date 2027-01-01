@@ -117,11 +117,14 @@ Step findNextStep(
     if (later == names.end())
         return Step::End;
 
-    /// A listing with several pages does not show one moment. If the delta was deleted meanwhile, there is a newer base now.
+    /// A listing with several pages does not show one moment. If the delta was deleted meanwhile, there is a newer base now. It can also have been
+    /// written meanwhile, before the later one.
     const auto existing = *later;
     names = objects.list();
     if (findBeginning(names, first) != beginning)
         return Step::StartAgain;
+    if (std::ranges::contains(names, next))
+        return Step::GoOn;
     throw Exception(ErrorCodes::CORRUPTED_DATA, "{} is missing, but {} exists", next, existing);
 }
 
@@ -411,10 +414,16 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
         if (*end != position)
             return RecoveryChainEnd{};
 
+        /// Others can write deltas faster than they can be read here, so this does not follow them. Keeper is asked again after this, and whatever is
+        /// written after the listing comes from a Keeper that has the entries.
+        const auto listed = findDeltas(names, generation, position);
+        const Int64 listed_end = listed.empty() ? position : listed.back() + 1;
         String last_id = result.id;
         Int64 last_position = position;
-        auto read_next = [&]
+        auto read_next = [&] -> std::optional<Delta>
         {
+            if (last_position >= listed_end)
+                return {};
             const auto name = getDeltaName(generation, last_position);
             std::optional<DamagedRecoveryObject> damaged;
             auto delta = tryReadUnlessDamaged<Delta>(objects, name, /*is_expected=*/ std::ranges::contains(names, name), damaged);
@@ -440,10 +449,13 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
                         getDeltaName(generation, last_position), last_id);
                 last_position = delta->entries.back().number;
                 last_id = parseEntryOfDelta(delta->entries.back().text).id;
+                result.ends.push_back(last_position);
                 for (auto & entry : delta->entries)
                     result.entries.push_back(std::move(entry));
             }
             step = findNextStep(objects, *first, beginning, last_position, names);
+            if (step == Step::GoOn && last_position >= listed_end)
+                step = Step::End;
         }
         if (step == Step::End)
         {
@@ -451,6 +463,34 @@ std::optional<RecoveryChainEnd> readRecoveryChainEnd(const SharedMergeTreeRecove
             return result;
         }
     }
+}
+
+bool moveRecoveryChainEnd(RecoveryChainEnd & chain, const Recovery & before, const Recovery & now)
+{
+    if (now.state != "on" || now.generation != before.generation || now.position < before.position)
+        return false;
+    /// The object at the old position can be damaged, or a newer base can lie above it. Both are normal when the position has moved since.
+    if (chain.id.empty() || chain.id != *before.id)
+        return false;
+
+    const Int64 end = before.position + static_cast<Int64>(chain.entries.size());
+    if (now.position > end)
+    {
+        chain.id = *now.id;
+        chain.entries.clear();
+        chain.ends.clear();
+    }
+    else if (now.position > before.position)
+    {
+        const auto it = std::ranges::find(chain.ends, now.position);
+        if (it == chain.ends.end())
+            return false;
+        chain.ends.erase(chain.ends.begin(), it + 1);
+        const auto next = chain.entries.begin() + (now.position - before.position);
+        chain.id = parseEntryOfDelta(std::prev(next)->text).id;
+        chain.entries.erase(chain.entries.begin(), next);
+    }
+    return true;
 }
 
 namespace
