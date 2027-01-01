@@ -6,7 +6,7 @@ For the person who operates servers with `SharedMergeTree` tables. Each part say
 
 ## Never do this
 
-- **Never delete or change objects in the bucket by hand**, and set no lifecycle rule that expires objects. The names of the objects do not show which ones are needed. A rule that aborts incomplete multipart uploads is right and useful.
+- **Never delete or change objects in the bucket by hand**, and set no lifecycle rule that expires **current** objects. The names of the objects do not show which ones are needed. A rule that aborts incomplete multipart uploads is right and useful, and so is one that removes old versions after some days, see `INSTALL.md`, part 4.
 - **Never change nodes in ClickHouse Keeper by hand.** For a replica that is gone there is `SYSTEM DROP REPLICA`.
 - **Never restore ClickHouse Keeper from a snapshot while servers with these tables run**, see "Keeper has lost data".
 - **Never start a copy of a server beside the original**, for example from a snapshot of its disk or of the whole virtual machine. The copy has the identity of the original.
@@ -178,7 +178,7 @@ Read this part once to the end before you begin. After step 2 nothing is urgent 
 
 ### Stop everything
 
-1. **Deny `DeleteObject`** in the policy of the bucket, for the prefix of the disk of these tables **and for nothing else**. Do this first. When a server starts, ClickHouse tests its disks: it writes a small object and deletes it. For some disks, such as those with `plain_rewritable` metadata, the start waits for that. If the policy covers such a disk too, the server does not answer on its ports, and its log shows "removing object" again and again (seen on 2026-12-29). Then make the policy narrower, or set `skip_access_check` to `1` for this disk in the config until the policy is gone. If you cannot deny it at all, set `shared_merge_tree_delete_objects` to `0` in the config of every server after step 2, and start none without it.
+1. **Deny `DeleteObject`** in the policy of the bucket, for the prefix of the disk of these tables **and for nothing else**. Do this first. When a server starts, ClickHouse tests its disks: it writes a small object and deletes it. For some disks, such as those with `plain_rewritable` metadata, the start waits for that. If the policy covers such a disk too, the server does not answer on its ports, and its log shows "removing object" again and again (seen on 2026-12-29). Then make the policy narrower, or set `skip_access_check` to `1` for this disk in the config until the policy is gone. If you cannot deny it at all, set `shared_merge_tree_delete_objects` to `0` in the config of every server after step 2, and start none without it. **If the bucket has a lifecycle rule that removes old versions, disable it too.** S3 runs such rules itself, so no policy stops them, and they would remove the last copy of what was deleted. It takes effect after a short delay. `INSTALL.md`, part 4, has the command.
 2. **Stop all servers** with these tables, and write down when the last one has stopped. A server that goes on alone with an old state accepts rows that the recovered table does not get.
 3. **Keep everything as it is:** the bucket, the disks of the servers, and what is left of Keeper. Move its old directories away, do not delete them. From now on, do not drop any table (one exception is in step 8), and do not create one at the path of a lost one. If you need a new, empty table in the meantime, give it another path. `CREATE TABLE` refuses the old one only if the lost table had recovery.
 4. **Tables without recovery cannot be restored from the bucket.** Their objects are still there, but the list of the parts is not. Load their rows again, or restore a backup into a table with another path. If you have neither, ask somebody who knows the engine before you go on. Tables with recovery were created with `shared_merge_tree_recovery_period_seconds` above 0.
@@ -330,7 +330,7 @@ DROP TABLE only_here;
 
 ### Finish
 
-12. **Allow `DeleteObject` again,** or remove the setting of step 1, after **all** tables were compared.
+12. **Allow `DeleteObject` again,** or remove the setting of step 1, after **all** tables were compared. Enable the lifecycle rule for old versions when you need none of them any more.
 13. **Look at what else was in this Keeper:** `ReplicatedMergeTree` tables need their own `SYSTEM RESTORE REPLICA`. If your config keeps users, functions or named collections in Keeper, they are gone. Queues such as `S3Queue` have lost what they had already read. Decide what they may read now, for example create them again with `last_processed_path` or for a new prefix, and only then give them access to their source again.
 14. The objects that only the lost table had stay in the bucket. When you are sure that you need nothing from it, run `SYSTEM RELEASE LOST TABLE db.table` once for each recovered table. It needs the rights `SYSTEM RESTORE REPLICA` and `DROP TABLE`. After one day (`shared_merge_tree_dropped_tables_lifetime`) they are deleted for good, also rows that only servers with the old Keeper have accepted. Until then, `system.shared_merge_tree_dropped` lists the lost table. The table that uses its objects needs no change. **Two kinds of objects stay for ever,** because the new Keeper does not know their tables: those of the lost tables without recovery, and those of tables that were dropped less than one day before Keeper was lost. No statement deletes them yet, and they cost only storage. A lost table with recovery keeps its objects, too, until you have recovered it. If you do not need it, recover it and drop it.
 
@@ -338,7 +338,7 @@ DROP TABLE only_here;
 
 For example because somebody has removed them, and the other tables work. **Do not start an empty Keeper,** because then all tables lose their last inserts.
 
-1. Deny `DeleteObject` as above. Make sure that this is the Keeper that the tables have always used, and not a copy of it.
+1. Deny `DeleteObject` and disable the lifecycle rule for old versions, as in step 1 above. Make sure that this is the Keeper that the tables have always used, and not a copy of it.
 2. On each server that has such a table: `DETACH TABLE db.table` and `ATTACH TABLE db.table`, or restart the server. In a `Replicated` database only a restart is possible. If the nodes of the database are gone as well, go on with step 7 above after that.
 3. On one server: `SYSTEM RESTORE REPLICA db.table FORCE`. Here `FORCE` is right: without it, the statement refuses as long as any server uses another table of this Keeper. Repeat it on the other servers, and go on with step 10.
 
@@ -346,7 +346,7 @@ For example because somebody has removed them, and the other tables work. **Do n
 
 `SYSTEM RESTORE REPLICA` reads everything that it needs before it changes anything. If one byte of an object is wrong, or if an object is missing, it stops with `CORRUPTED_DATA` and names the object, below `recovery/<incarnation>/`. Nothing was recovered or closed then, and you can repeat the statement when the object is repaired. **No object is left out by itself,** because nobody would know which rows are missing. **Copy the whole directory `recovery/<incarnation>` before you change anything in it, for example to `recovery/<incarnation>-copy`, and delete nothing.** Never leave a copy of one object under another name in the directory itself: the servers read the names there, and an unknown one that begins with `base-` makes the table readonly.
 
-1. **Always first:** if the bucket keeps versions, bring back the last good version of this object, and repeat the statement. If Keeper still has the table, look at `system.shared_merge_tree_recoverable` instead. **Do that after each repair:** often more than one object is damaged, and an error names only one.
+1. **Always first:** if the bucket has a lifecycle rule that removes old versions, disable it, and enable it again when the table is recovered. Then, if the bucket keeps versions, bring back the last good version of this object, and repeat the statement. If Keeper still has the table, look at `system.shared_merge_tree_recoverable` instead. **Do that after each repair:** often more than one object is damaged, and an error names only one.
 2. If it does not, it depends on the object:
 
 | Object | What you can do |
@@ -448,7 +448,7 @@ WHERE database = 'db' AND table = 'events' GROUP BY ALL;
 
 If data was dropped by mistake, or if you do not know why objects disappear. **First stop, then think.** Do all three steps, on all servers:
 
-1. Switch on the policy of the bucket that denies `DeleteObject` for the prefix, and only for it: if it covers other disks too, a server may not start any more, see step 1 of "Keeper has lost data". It works at once, also for a server that you have forgotten.
+1. Switch on the policy of the bucket that denies `DeleteObject` for the prefix, and only for it: if it covers other disks too, a server may not start any more, see step 1 of "Keeper has lost data". It works at once, also for a server that you have forgotten. It does not stop a lifecycle rule that removes old versions, so disable that as well: `INSTALL.md`, part 4, has the command.
 2. `SYSTEM STOP CLEANUP ON CLUSTER my_cluster`. It ends with a restart of the server.
 3. Set `shared_merge_tree_delete_objects` to `0` in the config of every server. It needs no restart. Use a file that is still there after a restart: some tools write the configuration again each time the server starts. Check it:
 
@@ -463,7 +463,7 @@ After that:
 - **`DROP TABLE` by mistake:** `UNDROP TABLE db.events` on each server on which the table was dropped, within 8 minutes, in an `Atomic` database and only after a `DROP TABLE` without `SYNC`. Do this before the three steps. Later there is no way back.
 - **`DROP PARTITION` or `TRUNCATE` by mistake:** "Restore a dropped partition" on the page for users, within one day.
 - **`DROP DETACHED` by mistake:** the objects stay for 8 minutes, and after that as long as the deletion is stopped, but no tool brings the parts back yet. Ask somebody who knows the engine.
-- **Switch the deletion on again** in the order 3, 2, 1, and look at `last_cleaning_error` after some minutes. **While it is off, every merge leaves an entry in the log of its table.** Inserts are delayed at 100,000 entries and refused at 200,000. With one merge per second in a table, the first limit is reached after a bit more than one day. So watch `SharedMergeTreeMaxLogEntries` as long as the deletion is off.
+- **Switch the deletion on again** in the order 3, 2, 1, the lifecycle rule last and only when you need no old version any more, and look at `last_cleaning_error` after some minutes. **While it is off, every merge leaves an entry in the log of its table.** Inserts are delayed at 100,000 entries and refused at 200,000. With one merge per second in a table, the first limit is reached after a bit more than one day. So watch `SharedMergeTreeMaxLogEntries` as long as the deletion is off.
 
 ## Disk and memory of a server
 

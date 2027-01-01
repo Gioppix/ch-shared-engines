@@ -2,7 +2,7 @@
 
 For one person who hosts this and has never seen the code: from nothing to two servers that share their tables in a bucket. What to do when something goes wrong is in `RUNBOOK.md`. The statements are explained on the page for users, `docs/reference/engines/table-engines/mergetree-family/sharedmergetree.mdx`. All files that are named here are in `utils/shared-merge-tree/install/`.
 
-**Know this first.** We have tested the engine **only on ARM** (`aarch64`), and only with AWS S3 and MinIO. Another object storage has to support conditional writes (`If-None-Match`), which `CREATE TABLE` checks. The engine is not finished, so have a backup of everything that you cannot load again.
+**Know this first.** The engine is new. It was tested **on ARM servers only** (`aarch64`), mostly with a stand-in for Amazon S3 (MinIO), and for some hours with Amazon S3. So keep a backup of everything that you cannot load again. Another object storage has to support conditional writes (`If-None-Match`), which `CREATE TABLE` checks.
 
 **Try it on one machine before you rent anything.** Build the image (part 2), then start `compose.yaml`: three Keeper nodes, two servers and MinIO, with the same configuration files as a real installation. Parts 5 to 8 work there too.
 
@@ -69,7 +69,7 @@ clickhouse client --host server1 --user admin --ask-password --query "SELECT cou
 
 - `shared_merge_tree_root_path`: the same on all servers, and never changed while there are tables.
 - `shared_merge_tree_recovery_period_seconds` (30): with 0, a table is lost together with the data of Keeper.
-- `background_schedule_pool_size` (512) and `wait_for_async_insert` (1).
+- `background_schedule_pool_size` (512) and `wait_for_async_insert` (1). With about 1,000 tables, also set the three pools for loading and stopping tables that the runbook names there.
 - No `compatibility` with a version below 27.1 in the profiles of the users.
 - The macro `shard`: all servers that share their data have the same one.
 - The default path of the tables, `/clickhouse/tables/{uuid}/{shard}`.
@@ -77,9 +77,10 @@ clickhouse client --host server1 --user admin --ask-password --query "SELECT cou
 ## 4. The bucket
 
 - **Rights:** `bucket-policy.json` has the five that the servers need, and no more. Give them to a role of the machines, or to a user with a key.
-- **Versions: on.** They are the only way back if an object was deleted by mistake.
+- **Versions: on.** They are the only way back if an object was deleted by mistake. The key of the servers cannot bring one back, and that is right: only an administrator of the bucket should be able to.
 - **Lifecycle:** `bucket-lifecycle.json` ends unfinished uploads after 7 days, and removes versions that were deleted or replaced 7 days ago. **Never add a rule that expires current objects.** Their age does not say whether they are needed.
-- **The brake:** `bucket-deny-delete.json` forbids all deletion. It is the first step in most emergencies, so try it once now: switch it on, restart a server, and switch it off again.
+- **The 7 days are the time in which you have to notice that an object is missing.** In a partition that nobody reads, nobody notices it. A full `BACKUP` needs every object, an incremental one does not read what its base has. So make a full one more often than every 7 days, or choose a larger number, also if nobody looks for longer, for example in holidays. The price is the storage of everything that merges have replaced in that time, several times the inserted data.
+- **The brake:** `bucket-deny-delete.json` forbids all deletion. It is the first step in most emergencies, so try it once now: switch it on, restart a server, and switch it off again. **It does not stop the lifecycle rule,** because S3 runs that itself. So if something was deleted or damaged by mistake, also disable the rule for old versions, as shown below, and enable it again at the end.
 - **Nothing else writes there,** and no second Keeper ever works on it. **So never start a copy of a server or of Keeper from a snapshot,** also not as a test environment. The copy would delete objects that the original needs.
 
 The rights and the brake were tried with MinIO. These commands for AWS were not tried:
@@ -89,6 +90,8 @@ aws s3api put-bucket-versioning --bucket my-bucket --versioning-configuration St
 aws s3api put-bucket-lifecycle-configuration --bucket my-bucket --lifecycle-configuration file://bucket-lifecycle.json
 aws iam put-role-policy --role-name my-role --policy-name clickhouse --policy-document file://bucket-policy.json
 aws iam put-role-policy --role-name my-role --policy-name deny-delete --policy-document file://bucket-deny-delete.json   # the brake on
+sed '/drop-deleted-versions/,$s/Enabled/Disabled/' bucket-lifecycle.json > keep-versions.json                                # and no old version is removed
+aws s3api put-bucket-lifecycle-configuration --bucket my-bucket --lifecycle-configuration file://keep-versions.json
 aws iam delete-role-policy --role-name my-role --policy-name deny-delete                                                 # and off
 ```
 
