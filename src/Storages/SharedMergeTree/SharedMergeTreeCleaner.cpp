@@ -823,7 +823,6 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & has_se
     const Stopwatch watch;
     size_t removed_entries = 0;
     size_t removed_parts = 0;
-    bool goes_alone = false;
     SCOPE_EXIT({
         has_removed_something |= removed_entries > 0;
         if (removed_entries)
@@ -878,6 +877,7 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & has_se
         removed_entries += found.empty_entries.size();
 
         bool has_failed = false;
+        size_t end_of_failed_batch = 0;
         for (size_t position = 0; position < found.garbage.size();)
         {
             if (watch.elapsedMilliseconds() >= max_round_ms)
@@ -885,7 +885,7 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & has_se
             /// Only between two batches. If the limit stopped the deletion in the middle, a large entry would never be finished.
             if (!findObstacle().empty())
                 break;
-            const auto batch = takeBatch(Batch(found.garbage).subspan(position), goes_alone);
+            const auto batch = takeBatch(Batch(found.garbage).subspan(position), /*goes_alone=*/ position < end_of_failed_batch);
             RemovedRecords removed;
             const auto outcome = removeBatch(current, held, batch, removed);
             if (outcome == Outcome::Stop)
@@ -900,7 +900,7 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & has_se
             if (outcome == Outcome::Failed && !removed.count && batch.size() > 1)
             {
                 /// An object can spoil the whole request, each time. So that it holds back no others, the same ones go again, one by one.
-                goes_alone = true;
+                end_of_failed_batch = position + batch.size();
                 continue;
             }
             has_failed |= outcome == Outcome::Failed;

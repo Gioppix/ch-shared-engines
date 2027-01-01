@@ -625,10 +625,12 @@ SharedMergeTreeKeeper::CleaningPlan SharedMergeTreeKeeper::beginCleaning(
                 record.referenced.push_back(part);
             }
 
-            /// The first one can be larger than the list should be. It is never split, so it would not go otherwise.
+            /// The first one can be larger than the list should be. It is never split, so it would not go otherwise. And one that was begun
+            /// has to be finished, also if a reference to another part of it has gone since.
             const size_t listed = result.list.uids.size();
             const size_t room = max_uids_in_list - std::min(listed, max_uids_in_list);
-            if (new_uids.size() > room && (!result.records.empty() || listed > max_uids_in_list))
+            const bool is_begun = new_uids.size() < record.unreferenced.size();
+            if (!is_begun && new_uids.size() > room && (!result.records.empty() || listed > max_uids_in_list))
                 continue;
             result.list.uids.insert(result.list.uids.end(), new_uids.begin(), new_uids.end());
             result.records.push_back(std::move(record));

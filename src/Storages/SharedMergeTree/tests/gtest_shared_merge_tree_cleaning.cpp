@@ -1188,6 +1188,14 @@ TEST_F(SharedMergeTreeCleaningTest, ListHasRoomForSomeOfTheBatch)
     fill(1001);
     EXPECT_TRUE(beginAll(garbage).records.empty());
     EXPECT_EQ(getList().size(), 1001);
+
+    /// It was begun while its second part had a reference.
+    auto uids = getList();
+    uids.push_back(a.uid);
+    setList(uids);
+    EXPECT_EQ(sequencesOf(find().garbage), (Numbers{5}));
+    EXPECT_EQ(beginAll(garbage).records.size(), 1);
+    EXPECT_EQ(getList().size(), 1003);
 }
 
 TEST_F(SharedMergeTreeCleaningTest, OrphanIsOnlyWhatNobodyCanOwn)
