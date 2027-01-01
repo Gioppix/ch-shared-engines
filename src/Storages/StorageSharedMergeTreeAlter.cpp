@@ -900,7 +900,7 @@ StorageSharedMergeTree::ChangedStructure StorageSharedMergeTree::getChangedStruc
     updater->checkCurrent(joined);
     if (!alters)
         throw Exception(ErrorCodes::METADATA_MISMATCH,
-            "Columns of the table were changed during the insert, and the mutation that did it is not known any more. Repeat the query");
+            "Columns of the table were changed while the query was running, and the mutation that did it is not known any more. Repeat the query");
 
     /// The commands decide, and not the difference of the structures: after `DROP COLUMN c` and `ADD COLUMN c` they are equal, but readers
     /// apply the mutation of the first one to every part that was written before it. And the mutation itself never reaches this part, because

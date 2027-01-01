@@ -1166,8 +1166,8 @@ public:
         ///
         /// After some refusals the same parts can be sent again, because the numbers are still there:
         /// - `Partition`: a statement has taken rows out of a partition since `view` was read. Read it again.
-        /// - `Metadata`: the table does not have `metadata_version`. Apply the log to its head. Only if no `ALTER` with a mutation is
-        ///   newer than the parts, they still fit to the table, and can be sent with the new version.
+        /// - `Metadata`: the table does not have `metadata_version`. Only if `StorageSharedMergeTree::getChangedStructure` finds nothing that the
+        ///   `ALTER`s have done to the rows, the parts still fit to the table, and can be sent with the new version.
         /// After the reason `Fence` the rows that the `UPDATE` has read are going away. Then it has to begin again.
         CommitResult send(
             const SharedMergeTree::LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version,
