@@ -1,0 +1,146 @@
+compact: a new column with the name of a structure
+  RENAME COLUMN x TO n: (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  RENAME COLUMN IF EXISTS x TO m: (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  ADD COLUMN z UInt8, RENAME COLUMN x TO n: (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  ADD COLUMN `x.y` Array(UInt64): (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  ADD COLUMN IF NOT EXISTS `x.y` String: (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  ADD COLUMN z UInt8, ADD COLUMN `z.y` String: (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  RENAME COLUMN IF EXISTS w TO n: done
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  DROP COLUMN n: done
+    [0, 10, "20"]
+    [1, 11, "21"]
+  RENAME COLUMN x TO n: done
+    [0, 10, "20"]
+    [1, 11, "21"]
+compact: a table that has both already
+  DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  CLEAR COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  CLEAR COLUMN a IN PARTITION tuple(): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  MODIFY COLUMN a UInt64 ALIAS k: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  MODIFY COLUMN `a.b` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  ADD COLUMN `a.c` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  ADD COLUMN `a.c` String DEFAULT 'c': done
+    [0, 10, "[20]", "c"]
+    [1, 11, "[21]", "c"]
+  RENAME COLUMN `a.b` TO `a.d`: done
+    [0, 10, "[20]", "c"]
+    [1, 11, "[21]", "c"]
+  UPDATE a = 7 WHERE k = 1: done
+    [0, 10, "[20]", "c"]
+    [1, 7, "[21]", "c"]
+  the way out
+  RENAME COLUMN a TO y: done
+    [0, 10, "[20]", "c"]
+    [1, 7, "[21]", "c"]
+  DROP COLUMN y: done
+    [0, "[20]", "c"]
+    [1, "[21]", "c"]
+  MODIFY COLUMN `a.d` Array(UInt64): done
+    [0, [20], "c"]
+    [1, [21], "c"]
+compact: independent names
+  RENAME COLUMN x TO n: done
+    [0, 10, [0]]
+    [1, 11, [0,1]]
+  DROP COLUMN n: done
+    [0, [0]]
+    [1, [0,1]]
+wide: a new column with the name of a structure
+  RENAME COLUMN x TO n: (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  RENAME COLUMN IF EXISTS x TO m: (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  ADD COLUMN z UInt8, RENAME COLUMN x TO n: (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  ADD COLUMN `x.y` Array(UInt64): (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  ADD COLUMN IF NOT EXISTS `x.y` String: (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  ADD COLUMN z UInt8, ADD COLUMN `z.y` String: (DUPLICATE_COLUMN)
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  RENAME COLUMN IF EXISTS w TO n: done
+    [0, 10, [0], "20"]
+    [1, 11, [0,1], "21"]
+  DROP COLUMN n: done
+    [0, 10, "20"]
+    [1, 11, "21"]
+  RENAME COLUMN x TO n: done
+    [0, 10, "20"]
+    [1, 11, "21"]
+wide: a table that has both already
+  DROP COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  CLEAR COLUMN a: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  CLEAR COLUMN a IN PARTITION tuple(): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  MODIFY COLUMN a UInt64 ALIAS k: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  MODIFY COLUMN `a.b` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  ADD COLUMN `a.c` Array(UInt64): (ALTER_OF_COLUMN_IS_FORBIDDEN)
+    [0, 10, "[20]"]
+    [1, 11, "[21]"]
+  ADD COLUMN `a.c` String DEFAULT 'c': done
+    [0, 10, "[20]", "c"]
+    [1, 11, "[21]", "c"]
+  RENAME COLUMN `a.b` TO `a.d`: done
+    [0, 10, "[20]", "c"]
+    [1, 11, "[21]", "c"]
+  UPDATE a = 7 WHERE k = 1: done
+    [0, 10, "[20]", "c"]
+    [1, 7, "[21]", "c"]
+  the way out
+  RENAME COLUMN a TO y: done
+    [0, 10, "[20]", "c"]
+    [1, 7, "[21]", "c"]
+  DROP COLUMN y: done
+    [0, "[20]", "c"]
+    [1, "[21]", "c"]
+  MODIFY COLUMN `a.d` Array(UInt64): done
+    [0, [20], "c"]
+    [1, [21], "c"]
+wide: independent names
+  RENAME COLUMN x TO n: done
+    [0, 10, [0]]
+    [1, 11, [0,1]]
+  DROP COLUMN n: done
+    [0, [0]]
+    [1, [0,1]]
