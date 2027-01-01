@@ -20,7 +20,7 @@ function sql()
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
 trap 'sql "SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_requested_round; SYSTEM DISABLE FAILPOINT smt_session_pause_before_joined;
-    SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry"' EXIT
+    SYSTEM DISABLE FAILPOINT smt_cleaner_pause_after_entry; SYSTEM DISABLE FAILPOINT smt_cleaner_one_record_in_batch"' EXIT
 
 function wait_for()
 {
@@ -86,6 +86,8 @@ for k in 7 8; do
 done
 sql "INSERT INTO t VALUES (9)"
 wait_for "SELECT count() > 0 AND countIf(state != 'ready') = 0 FROM $garbage"
+# Otherwise all entries go together.
+sql "SYSTEM ENABLE FAILPOINT smt_cleaner_one_record_in_batch"
 sql "SYSTEM ENABLE FAILPOINT smt_cleaner_pause_after_entry"
 sql "SYSTEM START CLEANUP t"
 timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_cleaner_pause_after_entry PAUSE" || echo "timeout"

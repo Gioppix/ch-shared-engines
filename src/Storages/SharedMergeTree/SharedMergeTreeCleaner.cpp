@@ -13,6 +13,8 @@
 #include <Common/FailPoint.h>
 #include <Common/ThreadGroupSwitcher.h>
 #include <Common/ThreadStatus.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/UnorderedSetWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
@@ -32,13 +34,20 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int S3_ERROR;
 }
 
 namespace FailPoints
 {
+    extern const char smt_cleaner_first_object_is_refused[];
     extern const char smt_cleaner_many_entries_is_ten[];
+    extern const char smt_cleaner_one_record_in_batch[];
     extern const char smt_cleaner_pause_after_entry[];
     extern const char smt_cleaner_pause_after_requested_round[];
+    extern const char smt_cleaner_pause_before_deletion[];
+    extern const char smt_cleaner_pause_before_finish[];
+    extern const char smt_cleaner_pause_before_last_objects[];
+    extern const char smt_cleaner_request_for_many_objects_fails[];
     extern const char smt_finish_cleaning_zk_fail_after_op[];
     extern const char smt_slow_deletion_of_objects[];
 }
@@ -63,6 +72,8 @@ namespace
 constexpr UInt64 max_round_ms = 60 * 1000;
 constexpr size_t tokens_in_one_step = 10 * zkutil::MULTI_BATCH_SIZE;
 constexpr size_t entries_in_one_step = 1000;
+/// Of one multi that announces or finishes the deletion: one for each record, each part, and each reference of a part to another one.
+constexpr size_t max_operations_in_batch = 1000;
 constexpr UInt64 minutes_in_window = 60;
 /// Another replica can have released the last reference of a part and then died before it has deleted the part.
 constexpr UInt64 max_referenced_age_ms = 3600 * 1000;
@@ -103,6 +114,7 @@ SharedMergeTreeCleaner::Pace SharedMergeTreeCleaner::getPace()
         pace.max_lease_ms = 1500;
         pace.pause_ms = 300;
     });
+    fiu_do_on(FailPoints::smt_cleaner_one_record_in_batch, { pace.has_one_record_in_batch = true; });
     return pace;
 }
 
@@ -865,30 +877,36 @@ bool SharedMergeTreeCleaner::removeGarbage(const Joined & current, bool & has_se
         removed_entries += found.empty_entries.size();
 
         bool has_failed = false;
-        for (const auto & garbage : found.garbage)
+        size_t end_of_failed_batch = 0;
+        for (size_t position = 0; position < found.garbage.size();)
         {
             if (watch.elapsedMilliseconds() >= max_round_ms)
                 return false;
-            /// Only between two entries. If the limit stopped the deletion in the middle, a large entry would never be finished.
+            /// Only between two batches. If the limit stopped the deletion in the middle, a large entry would never be finished.
             if (!findObstacle().empty())
                 break;
-            const auto outcome = removeGarbage(current, held, garbage);
+            const auto batch = takeBatch(Batch(found.garbage).subspan(position), /*goes_alone=*/ position < end_of_failed_batch);
+            RemovedRecords removed;
+            const auto outcome = removeBatch(current, held, batch, removed);
             if (outcome == Outcome::Stop)
             {
                 if (const auto reason = findObstacle(); !reason.empty())
                     rememberError(String(reason));
                 return false;
             }
-            if (outcome == Outcome::Failed)
+            forgetEntries(removed.entries);
+            removed_entries += removed.count;
+            removed_parts += removed.parts;
+            if (outcome == Outcome::Failed && !removed.count && batch.size() > 1)
             {
-                has_failed = true;
+                /// An object can spoil the whole request, each time. So that it holds back no others, the same ones go again, one by one.
+                end_of_failed_batch = position + batch.size();
                 continue;
             }
-            if (garbage.sequence)
-                forgetEntries({*garbage.sequence});
-            ++removed_entries;
-            removed_parts += garbage.parts.size();
-            FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_after_entry);
+            has_failed |= outcome == Outcome::Failed;
+            position += batch.size();
+            if (removed.count)
+                FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_after_entry);
         }
         checkStopped();
         if (has_failed || watch.elapsedMilliseconds() >= max_round_ms)
@@ -957,46 +975,92 @@ bool SharedMergeTreeCleaner::keepLease(const Joined & current, HeldLease & held)
     return true;
 }
 
-SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeGarbage(const Joined & current, HeldLease & held, const Garbage & garbage)
+SharedMergeTreeCleaner::Batch SharedMergeTreeCleaner::takeBatch(Batch garbage, bool goes_alone) const
+{
+    const auto pace = getPace();
+    size_t max_objects = pace.objects_in_one_step;
+    /// The caller knows that it is not reached yet.
+    if (const UInt64 limit = (*storage.getSettings())[MergeTreeSetting::shared_merge_tree_max_deleted_objects_per_hour])
+        max_objects = std::min<UInt64>(max_objects, limit - std::min(limit, getObjectsDeletedInLastHour()));
+
+    if (goes_alone || pace.has_one_record_in_batch)
+        return garbage.first(1);
+    size_t size = 0;
+    size_t objects = 0;
+    size_t operations = 0;
+    for (; size < garbage.size(); ++size)
+    {
+        /// At most. A part with a reference keeps its objects, but nobody knows yet which ones have one.
+        operations += 1 + garbage[size].parts.size();
+        for (const auto & part : garbage[size].parts)
+        {
+            objects += part.own_blobs;
+            operations += part.deps.size();
+        }
+        if (objects > max_objects || operations > max_operations_in_batch)
+            break;
+    }
+    return garbage.first(std::max<size_t>(size, 1));
+}
+
+SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::removeBatch(
+    const Joined & current, HeldLease & held, Batch batch, RemovedRecords & removed)
 {
     while (true)
     {
         checkStopped();
         if (!SharedMergeTree::isObjectDeletionEnabled())
             return Outcome::Stop;
-        std::optional<SharedMergeTreeKeeper::CleaningPlan> plan;
+        SharedMergeTreeKeeper::CleaningPlan plan;
         if (!tryWrite(current, [&]
             {
-                plan = current.table->beginCleaning(*current.keeper, current.epoch, garbage);
-                return plan && plan->has_changed_list;
+                plan = current.table->beginCleaning(*current.keeper, current.epoch, batch);
+                return plan.has_changed_list;
             }))
             return Outcome::Stop;
-        /// Another cleaner has finished it.
-        if (!plan)
-            return Outcome::Done;
 
-        if (const auto outcome = deleteObjects(current, held, plan->unreferenced); outcome != Outcome::Done)
-            return outcome;
+        auto outcome = Outcome::Done;
+        bool is_finished = true;
+        if (!plan.records.empty())
+        {
+            FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_before_deletion);
+            outcome = deleteObjects(current, held, plan);
+            if (outcome == Outcome::Stop)
+                return Outcome::Stop;
+        }
+        if (!plan.records.empty())
+        {
+            /// Before the request, because its reply can get lost, and nothing reminds of these owners after that.
+            for (const auto & record : plan.records)
+                for (const auto & part : record.unreferenced)
+                    for (const auto & dep : part.deps)
+                        holding.referenced.erase(dep.uid);
 
-        /// Before the request, because its reply can get lost, and nothing reminds of these owners after that.
-        for (const auto & part : plan->unreferenced)
-            for (const auto & dep : part.deps)
-                holding.referenced.erase(dep.uid);
-
-        bool is_finished = false;
-        if (!tryWrite(current, [&]
-            {
-                is_finished = current.table->finishCleaning(*current.keeper, current.epoch, *plan);
-                fiu_do_on(FailPoints::smt_finish_cleaning_zk_fail_after_op,
+            FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_before_finish);
+            if (!tryWrite(current, [&]
                 {
-                    throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected failure after the cleaning is finished");
-                });
-                return is_finished;
-            }))
-            return Outcome::Stop;
-        if (is_finished)
-            return Outcome::Done;
-        /// Another cleaner has changed the list. The parts are divided again, and to delete an object twice does no harm.
+                    is_finished = current.table->finishCleaning(*current.keeper, current.epoch, plan);
+                    fiu_do_on(FailPoints::smt_finish_cleaning_zk_fail_after_op,
+                    {
+                        throw Coordination::Exception(Coordination::Error::ZCONNECTIONLOSS, "Injected failure after the cleaning is finished");
+                    });
+                    return is_finished;
+                }))
+                return Outcome::Stop;
+        }
+        /// Another cleaner has changed the list or finished a record. The parts are divided again, and to delete an object twice does no harm.
+        if (!is_finished)
+            continue;
+
+        removed.entries = std::move(plan.finished_entries);
+        removed.count = removed.entries.size() + plan.records.size();
+        for (const auto & record : plan.records)
+        {
+            if (record.garbage.sequence)
+                removed.entries.push_back(*record.garbage.sequence);
+            removed.parts += record.garbage.parts.size();
+        }
+        return outcome;
     }
 }
 
@@ -1013,65 +1077,105 @@ SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteStep(const Joined 
         return Outcome::Stop;
     if (pace.pause_ms)
         sleepForMilliseconds(pace.pause_ms);
+    StoredObjects removed;
+    String error;
     try
     {
-        const auto removed = SharedMergeTree::removeObjects(storage.overlay_disk->getObjectStorage(), step);
-        countDeletedObjects(removed.size());
-        if (removed.size() != step.size())
+        fiu_do_on(FailPoints::smt_cleaner_request_for_many_objects_fails,
         {
-            auto message = fmt::format("The object storage has deleted only {} of {} objects, will try again. The first one of them is {}",
-                removed.size(), step.size(), step.front().remote_path);
-            LOG_WARNING(log, "{}", message);
-            rememberError(std::move(message));
-            return Outcome::Failed;
-        }
+            if (step.size() > 2)
+                throw Exception(ErrorCodes::S3_ERROR, "Injected failure of a request for {} objects", step.size());
+        });
+        SharedMergeTree::removeObjects(storage.overlay_disk->getObjectStorage(), step, removed);
     }
     catch (...)
     {
-        tryLogCurrentException(log, fmt::format("Cannot delete {} objects, will try again. The first one of them is {}",
-            step.size(), step.front().remote_path));
-        rememberError(getCurrentExceptionMessage(/*with_stacktrace=*/ false));
-        return Outcome::Failed;
+        error = getCurrentExceptionMessage(/*with_stacktrace=*/ false);
+        tryLogCurrentException(log);
     }
-    step.clear();
-    return Outcome::Done;
+    countDeletedObjects(removed.size());
+
+    /// Compared one by one, because only what is confirmed may be forgotten.
+    UnorderedSetWithMemoryTracking<std::string_view> confirmed;
+    for (const auto & object : removed)
+        confirmed.insert(object.remote_path);
+    fiu_do_on(FailPoints::smt_cleaner_first_object_is_refused,
+    {
+        /// Not in the request for the last objects, otherwise an object of another record is refused there.
+        if (step.front().remote_path.ends_with("/0"))
+            confirmed.erase(step.front().remote_path);
+    });
+    /// Then the answer does not say which object is left.
+    if (!error.empty() && confirmed.size() == step.size())
+        confirmed.clear();
+    const size_t sent = step.size();
+    std::erase_if(step, [&](const auto & object) { return confirmed.contains(object.remote_path); });
+    if (step.empty())
+        return Outcome::Done;
+
+    auto message = fmt::format("The object storage has deleted only {} of {} objects, will try again. The first one that is left is {}",
+        sent - step.size(), sent, step.front().remote_path);
+    LOG_WARNING(log, "{}", message);
+    rememberError(error.empty() ? std::move(message) : std::move(error));
+    return Outcome::Failed;
 }
 
-SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(const Joined & current, HeldLease & held, const RemovedParts & parts)
+SharedMergeTreeCleaner::Outcome SharedMergeTreeCleaner::deleteObjects(
+    const Joined & current, HeldLease & held, SharedMergeTreeKeeper::CleaningPlan & plan)
 {
     const auto pace = getPace();
     const auto & marker = current.table->getMarker();
     storage.recovery->lookBeforeDeletion(current);
-    StoredObjects objects;
+
+    /// If one object of a record is left, the record has to stay, and nothing more of it is deleted now.
+    UnorderedSetWithMemoryTracking<size_t> failed;
+    StoredObjects step;
+    UnorderedMapWithMemoryTracking<String, size_t> records_of_step;
+    auto delete_step = [&]
+    {
+        if (deleteStep(current, held, step) == Outcome::Stop)
+            return false;
+        for (const auto & object : step)
+            failed.insert(records_of_step.at(object.remote_path));
+        step.clear();
+        records_of_step.clear();
+        return true;
+    };
+
     /// The object with the highest number can be the manifest, which names all others of its part. So it goes when they are gone.
-    StoredObjects last_objects;
-
-    auto delete_step = [&](StoredObjects & step) { return deleteStep(current, held, step); };
-
-    for (const auto & part : parts)
+    for (const bool is_last : {false, true})
     {
-        const auto id = SharedMergeTree::AttemptID::parse(part.uid);
-        for (UInt64 number = 0; number < part.own_blobs; ++number)
+        if (is_last)
+            FailPointInjection::pauseFailPoint(FailPoints::smt_cleaner_pause_before_last_objects);
+        for (size_t i = 0; i < plan.records.size(); ++i)
         {
-            auto & target = number + 1 == part.own_blobs ? last_objects : objects;
-            target.emplace_back(storage.getObjectPath(id.blobKey(marker.incarnation, marker.shards, number)));
-            if (objects.size() < pace.objects_in_one_step)
-                continue;
-            if (const auto outcome = delete_step(objects); outcome != Outcome::Done)
-                return outcome;
+            for (const auto & part : plan.records[i].unreferenced)
+            {
+                if (!part.own_blobs)
+                    continue;
+                const auto id = SharedMergeTree::AttemptID::parse(part.uid);
+                const UInt64 last = part.own_blobs - 1;
+                for (UInt64 number = is_last ? last : 0; number < (is_last ? part.own_blobs : last) && !failed.contains(i); ++number)
+                {
+                    step.emplace_back(storage.getObjectPath(id.blobKey(marker.incarnation, marker.shards, number)));
+                    records_of_step.emplace(step.back().remote_path, i);
+                    if (step.size() >= pace.objects_in_one_step && !delete_step())
+                        return Outcome::Stop;
+                }
+            }
         }
+        if (!delete_step())
+            return Outcome::Stop;
     }
-    if (const auto outcome = delete_step(objects); outcome != Outcome::Done)
-        return outcome;
 
-    for (size_t start = 0; start < last_objects.size(); start += pace.objects_in_one_step)
-    {
-        StoredObjects step(
-            last_objects.begin() + start, last_objects.begin() + std::min(start + pace.objects_in_one_step, last_objects.size()));
-        if (const auto outcome = delete_step(step); outcome != Outcome::Done)
-            return outcome;
-    }
-    return Outcome::Done;
+    if (failed.empty())
+        return Outcome::Done;
+    VectorWithMemoryTracking<SharedMergeTreeKeeper::CleaningPlan::Record> finished;
+    for (size_t i = 0; i < plan.records.size(); ++i)
+        if (!failed.contains(i))
+            finished.push_back(std::move(plan.records[i]));
+    plan.records = std::move(finished);
+    return Outcome::Failed;
 }
 
 void SharedMergeTreeCleaner::appendEmptyEntry(const Joined & current, Int64 newest_entry)

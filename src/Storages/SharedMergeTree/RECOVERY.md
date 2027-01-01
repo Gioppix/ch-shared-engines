@@ -389,7 +389,7 @@ The order matters: if the node was read only before the list, a mark that was an
 
 | What | Before it deletes |
 |---|---|
-| The cleaner of a table in use | The proof, for each round. In addition, as before: each new session compares the log with the chain, and `lookBeforeDeletion` |
+| The cleaner of a table in use | The proof, for each round. In addition, as before: each new session compares the log with the chain, and `lookBeforeDeletion` once for each batch, before its first deletion |
 | The sweeps of a table in use | The proof, **and the comparison with the chain in each sweep**. A delta that was sent under the previous Keeper can arrive after the session has compared, and name an insert that this Keeper does not know. An orphan is at least one day old, and no request takes so long. In addition `lookBeforeDeletion` before each batch, and `T/replaced` with the last read of the marker. All places that can name an object are in section 10 of `ARCHITECTURE.md` |
 | Old bases and deltas, old marks | The proof |
 | `DROP TABLE` on the last replica in `members` | The proof and the comparison with the chain, **before** the table is set to dropping. If this Keeper is older, or the generation is closed, only the local table goes: nothing changes in Keeper, there is no `end`, and a table with recovery can be recovered. Without a proof the drop fails with the reason and is repeated |
