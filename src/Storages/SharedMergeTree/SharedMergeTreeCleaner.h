@@ -94,7 +94,6 @@ private:
     using Lease = SharedMergeTreeKeeper::Lease;
     using TokenNodes = SharedMergeTreeKeeper::TokenNodes;
     using Garbage = SharedMergeTreeKeeper::Garbage;
-    using RemovedParts = VectorWithMemoryTracking<SharedMergeTree::RemovedPart>;
 
     struct HeldLease
     {
@@ -152,9 +151,22 @@ private:
         /// The lease was lost, Keeper is short of memory, or the deletion of objects was switched off.
         Stop,
     };
-    Outcome removeGarbage(const Joined & current, HeldLease & held, const Garbage & garbage);
-    Outcome deleteObjects(const Joined & current, HeldLease & held, const RemovedParts & parts);
-    /// Not more objects than one request can delete. The list is empty afterwards if all of them are gone.
+    /// Records that go together, because each request takes long and can be for many of them.
+    using Batch = VectorWithMemoryTracking<Garbage>;
+    /// Takes the next ones from `position` on. At least one, however large it is.
+    Batch takeBatch(Batch & garbage, size_t & position, bool goes_alone) const;
+    struct RemovedRecords
+    {
+        VectorWithMemoryTracking<Int64> entries;
+        /// Also the `retired` ones.
+        size_t count = 0;
+        size_t parts = 0;
+    };
+    /// `removed` is also set after `Failed`: the others are finished.
+    Outcome removeBatch(const Joined & current, HeldLease & held, const Batch & batch, RemovedRecords & removed);
+    /// Afterwards the plan has only the records without any object left.
+    Outcome deleteObjects(const Joined & current, HeldLease & held, SharedMergeTreeKeeper::CleaningPlan & plan);
+    /// Not more objects than one request can delete. Afterwards the list has only the ones that the object storage has not confirmed.
     Outcome deleteStep(const Joined & current, HeldLease & held, StoredObjects & step);
     /// Whether the lease is still the own one. Replaces it when it gets old, so that no other replica takes it away and begins the
     /// same entry again.
@@ -221,6 +233,7 @@ private:
         /// A holder that keeps the same lease for that long hangs.
         UInt64 max_lease_ms = 3 * 60 * 1000;
         UInt64 pause_ms = 0;
+        bool has_one_record_in_batch = false;
     };
     static Pace getPace();
 

@@ -707,29 +707,37 @@ public:
     /// finds stays garbage forever, but only the same session can begin to clean it.
     GarbageList findGarbage(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, size_t max_entries, Holding & holding) const;
 
-    /// The division of the parts of one `Garbage`.
+    /// Several `Garbage` that are cleaned together, so that they share the requests.
     struct CleaningPlan
     {
-        Garbage garbage;
-        /// All of their objects can be deleted, the one with the highest number last.
-        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> unreferenced;
-        VectorWithMemoryTracking<SharedMergeTree::RemovedPart> referenced;
-        /// The content and the version of the node `cleaning` that has the unreferenced parts.
+        /// The division of the parts of one `Garbage`.
+        struct Record
+        {
+            Garbage garbage;
+            /// All of their objects can be deleted, the one with the highest number last.
+            VectorWithMemoryTracking<SharedMergeTree::RemovedPart> unreferenced;
+            VectorWithMemoryTracking<SharedMergeTree::RemovedPart> referenced;
+            /// Nodes for references to the unreferenced parts. They are empty now, and nobody can add a reference any more.
+            Strings empty_references;
+        };
+        /// Without the ones that are finished already, and without the ones for which the list has no room now.
+        VectorWithMemoryTracking<Record> records;
+        /// The entries of the log that somebody else has finished.
+        VectorWithMemoryTracking<Int64> finished_entries;
+        /// The content and the version of the node `cleaning` that has the unreferenced parts of all `records`.
         SharedMergeTree::Cleaning list;
         Int32 list_version = 0;
         /// False if all of the parts were announced before.
         bool has_changed_list = false;
-        /// Nodes for references to the unreferenced parts. They are empty now, and nobody can add a reference any more.
-        Strings empty_references;
     };
 
     /// Announces the deletion of the unreferenced parts, so that an audit does not miss their objects.
-    /// Returns nothing if somebody else has finished this record. Throws `ZSESSIONEXPIRED` if another
-    /// session has found it. A write that grows.
-    std::optional<CleaningPlan> beginCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const;
-    /// Only after each object of the unreferenced parts is gone. Returns false if another cleaner
-    /// has changed the list. Then call `beginCleaning` again: the division can be another one by now.
-    /// A write that grows.
+    /// Throws `ZSESSIONEXPIRED` if another session has found one of the records. A write that grows.
+    CleaningPlan beginCleaning(
+        zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Garbage> & batch) const;
+    /// Only after each object of the unreferenced parts is gone. The caller takes all records out of the plan for which that is not
+    /// proven. They stay in Keeper, and their parts stay in the list. Returns false if another cleaner has changed the list or finished
+    /// one of the records. Then call `beginCleaning` again: the division can be another one by now. A write that grows.
     bool finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const CleaningPlan & plan) const;
     /// Only for `GarbageList::empty_entries`. Needs no lease, and Keeper accepts it also when it is short of memory.
     void removeEntries(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Int64> & entries) const;
@@ -1255,6 +1263,8 @@ private:
     /// Part of every multi that commits, removes a record or prepares that. Not of `DROP TABLE`, and not of a join, although that can append an
     /// `empty` entry.
     void checkNotReplaced(Coordination::Requests & ops) const;
+    /// The node that names the parts of the garbage.
+    String recordPath(const Garbage & garbage) const;
     void checkCreation(const Creation & creation) const;
     /// The beginning of the multi that takes the path, for `CREATE` and for a recovery.
     Coordination::Requests preparePath(zkutil::ZooKeeper & keeper, const Creation & creation) const;

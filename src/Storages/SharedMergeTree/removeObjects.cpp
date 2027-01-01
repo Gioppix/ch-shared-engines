@@ -27,16 +27,24 @@ bool isObjectDeletionEnabled()
 
 StoredObjects removeObjects(ObjectStoragePtr storage, const StoredObjects & objects)
 {
-    if (!isObjectDeletionEnabled())
-        return {};
-
     StoredObjects removed;
-    for (; storage; storage = storage->getUnderlying())
-    {
-        removed.clear();
-        storage->removeObjectsIfExist(objects, &removed);
-    }
+    removeObjects(std::move(storage), objects, removed);
     return removed;
+}
+
+void removeObjects(ObjectStoragePtr storage, const StoredObjects & objects, StoredObjects & removed)
+{
+    removed.clear();
+    if (!isObjectDeletionEnabled())
+        return;
+
+    while (storage)
+    {
+        const auto underlying = storage->getUnderlying();
+        /// What a cache confirms says nothing about the objects.
+        storage->removeObjectsIfExist(objects, underlying ? nullptr : &removed);
+        storage = underlying;
+    }
 }
 
 }

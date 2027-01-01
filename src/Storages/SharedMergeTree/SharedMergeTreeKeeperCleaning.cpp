@@ -38,7 +38,7 @@ namespace
 constexpr size_t entries_in_one_read = 16;
 constexpr size_t records_in_one_read = 100;
 constexpr size_t tokens_in_one_read = 1000;
-/// So many can be left over by failures before nothing new is begun. The parts of one entry are never
+/// So many can be announced before nothing new is begun. The parts of one entry are never
 /// separated, so this keeps the node far below the limit of a request.
 constexpr size_t max_uids_in_list = 1000;
 /// Each change of the list lets a join that runs at the same time begin again, so it is changed rarely.
@@ -511,18 +511,32 @@ SharedMergeTreeKeeper::Orphans SharedMergeTreeKeeper::findOrphans(
     return result;
 }
 
-std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginCleaning(
-    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const Garbage & garbage) const
+String SharedMergeTreeKeeper::recordPath(const Garbage & garbage) const
 {
-    /// Another session can read from a Keeper node that lags. Then a reference that was added before the part was removed could
-    /// be missing.
-    if (garbage.session_id != keeper.getClientID())
-        throw Coordination::Exception(Error::ZSESSIONEXPIRED, "The garbage of the table {} was found in another session", tablePath());
+    return garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid);
+}
 
-    const auto record_path = garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid);
+SharedMergeTreeKeeper::CleaningPlan SharedMergeTreeKeeper::beginCleaning(
+    zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const VectorWithMemoryTracking<Garbage> & batch) const
+{
+    UnorderedSetWithMemoryTracking<std::string_view> uids;
+    for (const auto & garbage : batch)
+    {
+        /// Another session can read from a Keeper node that lags. Then a reference that was added before the part was removed could
+        /// be missing.
+        if (garbage.session_id != keeper.getClientID())
+            throw Coordination::Exception(
+                Error::ZSESSIONEXPIRED, "The garbage of the table {} was found in another session", tablePath());
+        for (const auto & part : garbage.parts)
+            if (!uids.insert(part.uid).second)
+                throw Exception(ErrorCodes::CORRUPTED_DATA,
+                    "Two records of removed parts of the table {} name the part {}, one of them is {}",
+                    tablePath(), part.uid, recordPath(garbage));
+    }
+
     while (true)
     {
-        CleaningPlan result{.garbage = garbage, .unreferenced = {}, .referenced = {}, .list = {}, .list_version = 0, .has_changed_list = false, .empty_references = {}};
+        CleaningPlan result;
         /// All of this is one moment. Nobody can add a reference to a part that is in no table, so what has none now never gets one. The marker
         /// is read together with them: after a drop, missing references would prove nothing.
         Requests requests{
@@ -530,13 +544,16 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
             /// If all parts are in the list already, no multi checks this.
             zkutil::makeExistsRequest(replacedPath()),
             zkutil::makeGetRequest(cleaningPath())};
-        const size_t first_reference = requests.size();
-        for (const auto & part : garbage.parts)
-            requests.push_back(zkutil::makeListRequest(referencesPath(part.uid)));
-        const size_t first_own_reference = requests.size();
-        for (const auto & part : garbage.parts)
-            for (const auto & dep : part.deps)
-                requests.push_back(zkutil::makeExistsRequest(referencePath(dep.uid, part.uid)));
+        const size_t first_record = requests.size();
+        for (const auto & garbage : batch)
+        {
+            requests.push_back(zkutil::makeExistsRequest(recordPath(garbage)));
+            for (const auto & part : garbage.parts)
+                requests.push_back(zkutil::makeListRequest(referencesPath(part.uid)));
+            for (const auto & part : garbage.parts)
+                for (const auto & dep : part.deps)
+                    requests.push_back(zkutil::makeExistsRequest(referencePath(dep.uid, part.uid)));
+        }
         /// The returned code only repeats the first error of a single read. These are checked below.
         Responses reads;
         keeper.tryMulti(requests, reads);
@@ -552,48 +569,71 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
         result.list_version = list.stat.version;
         const auto being_deleted = toSet(result.list.uids);
 
-        /// They go together with the record of their part. Without one of them, somebody could have deleted objects that were in use.
-        for (size_t i = first_own_reference; i < requests.size(); ++i)
+        size_t index = first_record;
+        for (const auto & garbage : batch)
         {
-            if (reads.at(i)->error != Error::ZNONODE)
-            {
-                checkRead(*reads[i], requests[i]->getPath());
-                continue;
-            }
-            if (!keeper.exists(record_path))
-                return {};
-            throw Exception(ErrorCodes::CORRUPTED_DATA,
-                "Missing reference {} of a part that {} removes", requests[i]->getPath(), record_path);
-        }
+            const size_t record_index = index;
+            const size_t first_reference = record_index + 1;
+            const size_t first_own_reference = first_reference + garbage.parts.size();
+            index = first_own_reference;
+            for (const auto & part : garbage.parts)
+                index += part.deps.size();
 
-        const size_t listed = result.list.uids.size();
-        for (size_t i = 0; i < garbage.parts.size(); ++i)
-        {
-            const auto & part = garbage.parts[i];
-            const size_t index = first_reference + i;
-            const bool has_node = reads.at(index)->error != Error::ZNONODE;
-            const bool is_listed = being_deleted.contains(part.uid);
-            if (!has_node || getRead<Coordination::ListResponse>(requests, reads, index).names.empty())
+            if (reads.at(record_index)->error == Error::ZNONODE)
             {
-                result.unreferenced.push_back(part);
-                if (has_node)
-                    result.empty_references.push_back(requests[index]->getPath());
-                if (!is_listed)
-                    result.list.uids.push_back(part.uid);
+                if (garbage.sequence)
+                    result.finished_entries.push_back(*garbage.sequence);
                 continue;
             }
-            if (is_listed || !garbage.sequence)
-                throw Exception(ErrorCodes::CORRUPTED_DATA,
-                    "The part {} at {} has got a reference after it was found to have none", part.uid, record_path);
-            result.referenced.push_back(part);
+            checkRead(*reads[record_index], requests[record_index]->getPath());
+
+            /// They go together with the record of their part. Without one of them, somebody could have deleted objects that were in use.
+            for (size_t i = first_own_reference; i < index; ++i)
+            {
+                if (reads.at(i)->error == Error::ZNONODE)
+                    throw Exception(ErrorCodes::CORRUPTED_DATA,
+                        "Missing reference {} of a part that {} removes", requests[i]->getPath(), recordPath(garbage));
+                checkRead(*reads[i], requests[i]->getPath());
+            }
+
+            CleaningPlan::Record record{.garbage = garbage, .unreferenced = {}, .referenced = {}, .empty_references = {}};
+            Strings new_uids;
+            for (size_t i = 0; i < garbage.parts.size(); ++i)
+            {
+                const auto & part = garbage.parts[i];
+                const size_t reference = first_reference + i;
+                const bool has_node = reads.at(reference)->error != Error::ZNONODE;
+                const bool is_listed = being_deleted.contains(part.uid);
+                if (!has_node || getRead<Coordination::ListResponse>(requests, reads, reference).names.empty())
+                {
+                    record.unreferenced.push_back(part);
+                    if (has_node)
+                        record.empty_references.push_back(requests[reference]->getPath());
+                    if (!is_listed)
+                        new_uids.push_back(part.uid);
+                    continue;
+                }
+                if (is_listed || !garbage.sequence)
+                    throw Exception(ErrorCodes::CORRUPTED_DATA,
+                        "The part {} at {} has got a reference after it was found to have none", part.uid, recordPath(garbage));
+                record.referenced.push_back(part);
+            }
+
+            /// The first one can be larger than the list should be. It is never split, so it would not go otherwise.
+            const size_t listed = result.list.uids.size();
+            const size_t room = max_uids_in_list - std::min(listed, max_uids_in_list);
+            if (new_uids.size() > room && (!result.records.empty() || listed > max_uids_in_list))
+                continue;
+            result.list.uids.insert(result.list.uids.end(), new_uids.begin(), new_uids.end());
+            result.records.push_back(std::move(record));
         }
-        if (result.list.uids.size() == listed)
+        if (result.list.uids.size() == being_deleted.size())
             return result;
 
         /// Without the check of the record, a slow cleaner could add a part that nobody ever removes from the list.
-        Requests ops{
-            checkMarker(joined),
-            zkutil::makeCheckRequest(record_path, -1)};
+        Requests ops{checkMarker(joined)};
+        for (const auto & record : result.records)
+            ops.emplace_back(zkutil::makeCheckRequest(recordPath(record.garbage), -1));
         checkNotReplaced(ops);
         ops.emplace_back(zkutil::makeSetRequest(cleaningPath(), serializeRecord(result.list), result.list_version));
         Responses responses;
@@ -609,38 +649,44 @@ std::optional<SharedMergeTreeKeeper::CleaningPlan> SharedMergeTreeKeeper::beginC
         const auto failed = zkutil::getFailedOpIndex(code, responses);
         if (failed == 0)
             throwDropped(tablePath());
-        if (failed == 1)
-            return {};
-        if (code != Error::ZBADVERSION)
+        const bool is_finished_elsewhere = code == Error::ZNONODE && failed <= result.records.size();
+        if (!is_finished_elsewhere && code != Error::ZBADVERSION)
             zkutil::KeeperMultiException::check(code, ops, responses);
-        /// Another cleaner has changed the list. A reference can be gone by now, so the division is made again.
+        /// Another cleaner has changed the list or finished a record. A reference can be gone by now, so the division is made again.
     }
 }
 
 bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined, const CleaningPlan & plan) const
 {
-    const auto & garbage = plan.garbage;
-    Requests ops{
-        checkMarker(joined),
-        zkutil::makeRemoveRequest(garbage.sequence ? logPath(*garbage.sequence) : retiredPath(garbage.parts.at(0).uid), -1)};
-    for (const auto & part : plan.referenced)
-        ops.emplace_back(zkutil::makeCreateRequest(retiredPath(part.uid), serializeRecord(Retired{part, {}}), zkutil::CreateMode::Persistent));
-    const size_t list_index = ops.size();
-    if (!plan.unreferenced.empty())
+    /// All records come first. If one of them is gone, nothing that belongs to it is there any more.
+    Requests ops{checkMarker(joined)};
+    for (const auto & record : plan.records)
+        ops.emplace_back(zkutil::makeRemoveRequest(recordPath(record.garbage), -1));
+
+    UnorderedSetWithMemoryTracking<std::string_view> deleted;
+    for (const auto & record : plan.records)
     {
-        UnorderedSetWithMemoryTracking<String> deleted;
-        for (const auto & part : plan.unreferenced)
+        for (const auto & part : record.referenced)
+            ops.emplace_back(zkutil::makeCreateRequest(retiredPath(part.uid), serializeRecord(Retired{part, {}}), zkutil::CreateMode::Persistent));
+        for (const auto & part : record.unreferenced)
             deleted.insert(part.uid);
+    }
+    const size_t list_index = ops.size();
+    if (!deleted.empty())
+    {
         auto list = plan.list;
         std::erase_if(list.uids, [&](const auto & uid) { return deleted.contains(uid); });
         ops.emplace_back(zkutil::makeSetRequest(cleaningPath(), serializeRecord(list), plan.list_version));
     }
-    /// The objects of these parts are gone, so they do not use the ones of others any more. Afterwards the owners can go, too.
-    for (const auto & part : plan.unreferenced)
-        for (const auto & dep : part.deps)
-            ops.emplace_back(zkutil::makeRemoveRequest(referencePath(dep.uid, part.uid), -1));
-    for (const auto & path : plan.empty_references)
-        ops.emplace_back(zkutil::makeRemoveRequest(path, -1));
+    for (const auto & record : plan.records)
+    {
+        /// The objects of these parts are gone, so they do not use the ones of others any more. Afterwards the owners can go, too.
+        for (const auto & part : record.unreferenced)
+            for (const auto & dep : part.deps)
+                ops.emplace_back(zkutil::makeRemoveRequest(referencePath(dep.uid, part.uid), -1));
+        for (const auto & path : record.empty_references)
+            ops.emplace_back(zkutil::makeRemoveRequest(path, -1));
+    }
     checkNotReplaced(ops);
 
     Responses responses;
@@ -652,9 +698,9 @@ bool SharedMergeTreeKeeper::finishCleaning(zkutil::ZooKeeper & keeper, const Joi
     const auto failed = zkutil::getFailedOpIndex(code, responses);
     if (failed == 0)
         throwDropped(tablePath());
-    /// Somebody else has finished the record.
-    if (failed == 1 && code == Error::ZNONODE)
-        return true;
+    /// Somebody else has finished this record.
+    if (code == Error::ZNONODE && failed <= plan.records.size())
+        return false;
     if (failed != list_index || code != Error::ZBADVERSION)
         zkutil::KeeperMultiException::check(code, ops, responses);
     return false;
