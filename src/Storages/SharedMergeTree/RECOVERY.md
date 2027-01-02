@@ -305,7 +305,8 @@ Both are permanent, so it does not matter how long ago they were read. A holder 
 2. Follow `end` from successor to successor, until an incarnation has no successor. If `end` says `dropped`, `after-drop` can name a successor, too.
 3. The side that has the right is the **root** of that last incarnation. It is the `root id` in the `end` that names it. If nothing names it, it is the `root id` in its own `end`, or in its `table` object, which exists as long as there is no `end`.
 4. The worker may go on if this is its own root, **and** the last incarnation says `dropped` or its newest generation is not `closed`.
-5. **Its Keeper has to know the last incarnation**, in `<root>/tables` or `<root>/dropped_tables`, unless `after-drop` says `deleted`. If Keeper starts with an older copy of its data, it has the same `root id`, but it can lack this incarnation and its references. Then all objects of the dropped table look unused, although the last one needs some (found by judge-opus). Its references are older than its registration, so a session that sees the registration sees them, too. No such rule is needed for the references of others that were given up: parts are copied between tables, so only incarnations of the same chain hold references to these objects.
+5. **If `after-drop` of the last incarnation says `deleted`, every root may go on.** The steps 3 and 4 protect a table that still uses these objects under another root, and here there is none, see "Tables that were dropped before the loss".
+6. **Its Keeper has to know the last incarnation**, in `<root>/tables` or `<root>/dropped_tables`, unless `after-drop` says `deleted`. If Keeper starts with an older copy of its data, it has the same `root id`, but it can lack this incarnation and its references. Then all objects of the dropped table look unused, although the last one needs some (found by judge-opus). Its references are older than its registration, so a session that sees the registration sees them, too. No such rule is needed for the references of others that were given up: parts are copied between tables, so only incarnations of the same chain hold references to these objects.
 
 If a look fails, or anything does not match, it does nothing.
 
@@ -323,6 +324,7 @@ Examples: A was recovered as B in a second Keeper, and B as C in a third one. X 
 | in the first Keeper, for its table A | A, B, C | no, C belongs to another root |
 | in the second Keeper, after releasing A | A, B, C | no, for the same reason, although it once had the right |
 | in the third Keeper, after releasing B and A | A, B, C | yes, also after C was dropped and everything else of B and C is gone |
+| in the first Keeper, after C was dropped and its `after-drop` says `deleted` | A, B, C | yes, like everybody |
 | in the fourth Keeper, for its attempt X | A, B, C | no, neither blobs of A nor its own copies. It only removes its tree and the references in it |
 | in the third Keeper, for the copies of X | A, B, C | yes |
 | in the first Keeper, for a table D that was dropped there | D | yes, if D has no references in that Keeper |
@@ -330,6 +332,34 @@ Examples: A was recovered as B in a second Keeper, and B as C in a third one. X 
 **Lost attempts** need no statement. Whoever cleans an incarnation from `<root>/dropped_tables`, after an ordinary `DROP TABLE` too, lists its `attempt-<...>` objects, and registers each incarnation there that its `end` does not name in `<root>/dropped_tables`, with the key `foreign`. A worker may have died directly after it wrote `attempt-<...>`, so that `predecessors`, `table` or both are missing. That is no error, and nobody has to wait for them: a worker copies only after it has looked for `end`, and by now `end` names somebody else. If there are no blobs under the incarnation either, there is nothing to register. So it does not matter whether a recovery won or the drop, or whether the Keeper of the attempt still exists: the side that has the right finds the attempt. An attempt writes `attempt-<...>` and then looks for `end`, and the cleaner sees `end` and then lists the attempts. So either the attempt stops before it copies, or the cleaner finds it.
 
 The node of an incarnation stays in `<root>/dropped_tables` until its lost attempts have no objects any more. Each of them has a node and a quiet period of its own. If a worker that was paused for even longer copies something after that, the audit finds it, because `attempt-<...>` is permanent. The release statement can be repeated for every incarnation that the own root has the right to clean.
+
+### Tables that were dropped before the loss
+
+The objects of a dropped table go a day after the `DROP`, and the registration in `<root>/dropped_tables` stays for a week more. If Keeper is lost meanwhile, nobody knows about them, and only the lost root would have the right. **`SYSTEM RELEASE DROPPED TABLES disk`** finds them in the index by path and shows them. With `EXECUTE` it registers them in this Keeper, with `foreign`, and the cleaner of dropped tables does the rest. The statement itself decides nothing and deletes nothing but its own `scratch-<id>`, which it needs for the time of the object storage, also without `EXECUTE`.
+
+**Why this is safe without any look at the other Keeper.** Who can still need an object of such a table A?
+
+| Who | Why not |
+|---|---|
+| A itself | its `end` says `dropped`, and that never changes. Where Keeper has started with an older copy, A is readonly for that reason |
+| a table that goes on with A | only `after-drop` can name one. It is written once, and says `deleted` |
+| an attempt to recover A | it was not published, and never can be, because `end` does not name it |
+| another table | references lead only to earlier incarnations of the same chain. Copies between tables and backups have objects of their own |
+
+The same is true for all incarnations before A. So `deleted` is the one step that decides, and **before it, nothing happens but the registration:** no reference is removed, no attempt and no predecessor is registered, and no object is deleted. After it, several roots may delete at the same time, because no key is ever written again. The model `Leftovers` checks this.
+
+- **Who writes `deleted`:** the cleaner, directly after a look at the newest sign of the other root, `alive` or a mark. It has to be at least **seven days** old, by the clock of the object storage. This time is fixed, and nothing depends on it. If the other Keeper comes back, its operator has lost nothing but the chance to stop the deletion. Without any sign the objects stay. The object has the `root id` of `end`, because every version takes another one for damage, and the key `x-written by` with the root that has written it, for whoever looks for lost data later.
+- **Only the last incarnation of a chain is registered,** as long as nothing is decided. The cleaner comes to the others afterwards. If `deleted` is there already, each one that is left is registered itself.
+- **Tables that were dropped under the present root are left out.** They need no statement, and rule 6 takes a registration as the proof that this Keeper knows the references, too.
+- **This is no part of a sweep.** A sweep belongs to a table and its own incarnation, and nobody here knows whether the other side has switched off the deletion. And it is needed only after a loss of Keeper, when an operator is at work anyway.
+
+**Where the proof ends, and the objects stay:**
+
+- *Tables without recovery* have no `end`. Whether such a table was dropped or lost, or is in use under another Keeper, looks the same, and its root need not leave any sign.
+- *A table without `end`* was not dropped completely, also if the `DROP TABLE` without `SYNC` was confirmed: the server does the work some minutes later. It can be recovered, and then dropped.
+- A table with a damaged object, or with one that this version does not know.
+
+**A rule for later:** if tables share objects one day, or a frozen copy refers to them, there has to be an object below `recovery/<owner>/` before the first reference. This version does not know its name and leaves the table alone. A feature in `T/format` is not enough, because that node goes with the `DROP`.
 
 **When cleanup makes progress:** a Keeper of the side that has the right is available, one of its workers repeats conditional requests until they are answered, and no further Keeper is lost meanwhile. Without that, nothing is deleted, and nothing is lost.
 
@@ -397,7 +427,7 @@ The order matters: if the node was read only before the list, a mark that was an
 | `DROP TABLE` on the last replica in `members` | The proof and the comparison with the chain, **before** the table is set to dropping. If this Keeper is older, or the generation is closed, only the local table goes: nothing changes in Keeper, there is no `end`, and a table with recovery can be recovered. Without a proof the drop fails with the reason and is repeated |
 | The end of a `DROP TABLE` that was cut off, also by `CREATE` | The proof, before `end`. A delta that does not match stops it too |
 | The cleaner of dropped tables | The proof before each batch, before `after-drop`, and before it removes references of others. "Who may delete" stays as it is |
-| `SYSTEM RELEASE LOST TABLE` | The proof before anything is registered. Otherwise the statement fails |
+| `SYSTEM RELEASE LOST TABLE`, `SYSTEM RELEASE DROPPED TABLES` | The proof before anything is registered. Otherwise the statement fails |
 | An insert, a merge or a mutation that has failed: its own objects | **Only if the commit was never sent, or if Keeper has refused each request with it in the session that has sent that request.** An insert can send its commit several times. If one reply was lost, that counts until the end, also if Keeper refuses a later request. The next session can tell the client that the insert has failed, but the objects stay for the sweep. This holds for tables without recovery too: if Keeper gets its data back, the table still needs them. No proof helps here: this Keeper can be older by just this insert, and a delta that names it can still be on its way (found by judge-opus). The objects of a merged part without rows can always go. Many lost sessions leave more orphans than before, and a sweep deletes nothing if it finds more than `shared_merge_tree_max_orphaned_parts_in_sweep` (1,000): the description of this setting has to say so |
 | The object `table` of a `CREATE` that has failed | Only in the session in which Keeper has refused the table. Otherwise it stays and does no harm |
 | Scratch objects | Nothing, no decision depends on them |
@@ -453,7 +483,7 @@ Two kinds of information are lost with the disks of all servers, and they have d
 | I26 | `CREATE` with a path that can be recovered fails instead of creating an empty table. |
 | I27 | Completeness: each acknowledged insert that is not in the state, and whose rows no acknowledged statement removed, is offered, whether its epoch is open, closed or unknown in the state. |
 | I28 | After recovery, a move between two tables with recovery has happened in both or in neither. An acknowledged move has happened in both. |
-| I31 | A worker deletes a blob or releases a reference only if the chain of `end` leads to its own root. The only exception are references that an unpublished attempt has prepared, removed together with their record while the attempt is given up. At any time at most one root has this right for a blob, and it can always be proven from permanent objects. |
+| I31 | A worker deletes a blob or releases a reference only if the chain of `end` leads to its own root, or ends with `deleted`. The only exception are references that an unpublished attempt has prepared, removed together with their record while the attempt is given up. Before `deleted`, at most one root has this right for a blob. After it, nobody can need the blob, and several may delete at the same time. The right can always be proven from permanent objects. |
 | I33 | At any time there is exactly one chain for a generation that is on. It has at most one continuation at each position, and every state in it equals the fold of everything before it. If Keeper does not have the history that this chain describes, no process writes a delta or a base, or deletes anything. |
 | I34 | After `T/replaced` exists, nothing commits in this incarnation but `DROP TABLE` and the join of a replica, which can close its own earlier epoch. No delta contains such an entry. |
 | I35 | Where there are marks, objects are deleted, and `end` with `dropped` and `after-drop` with `deleted` are written, only after a proof in the same Keeper session that this Keeper is not older than the newest mark in the object storage. Whatever such a decision depends on, and what the object storage does not show in another way, is there before its statement answers. |
@@ -513,7 +543,7 @@ A later version could still recover such a table if the operator asks for it exp
 |---|---|
 | `recovery/<incarnation>/<name>` | names as above, generations with 10 and positions with 20 digits |
 | `recovery/<incarnation>/end` | `decision` (`dropped` or `successor`), `root id` of the side that decided. For `successor` also `successor` (incarnation) |
-| `recovery/<incarnation>/after-drop` | `decision` (`deleted` or `successor`), `root id` of the side that decided. For `successor` also `successor` (incarnation) |
+| `recovery/<incarnation>/after-drop` | `decision` (`deleted` or `successor`) and `root id`. For `successor` also `successor` (incarnation), and the `root id` is the one of the side that decided. For `deleted` it is the one in `end`, also if another root has decided that in its place. Then `x-written by` has the id of that one |
 | `recovery/<incarnation>/generation-<generation>` | `decision` (`closed` or `disabled`) |
 | `recovery/<incarnation>/attempt-<incarnation>` | `root id` of the attempt |
 | `recovery/<incarnation>/start-<generation>` | `first`: the name of the candidate |
