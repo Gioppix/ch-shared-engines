@@ -180,7 +180,7 @@ ALTER TABLE events ADD COLUMN message LowCardinality(String);
 
 ### Columns with a point in the name {#columns-with-a-point-in-the-name}
 
-The columns `user.id` and `user.name` belong to the `Nested` structure `user`, unless the table was created with `share_nested_offsets = 0`. So an `ALTER` cannot add a column `user` beside them or give this name to another column. It ends with `DUPLICATE_COLUMN`. Use another name.
+The columns `user.id` and `user.name` belong to the `Nested` structure `user`, unless the table was created with `share_nested_offsets = 0`. So an `ALTER` cannot add a column `user` beside them or give this name to another column. It ends with `DUPLICATE_COLUMN`. Use another name. `ADD COLUMN` also refuses `user.id` beside `user.id.hash`. A `RENAME COLUMN` of another column of `user` to `user.id` is possible, but then the next paragraph holds for it.
 
 The other way round, a table with a column `user` can get a column `user.id`, but not if it is an array. As long as the table has both, `user` cannot be dropped, cleared or renamed (`ALTER_OF_COLUMN_IS_FORBIDDEN`), because the values of `user.id` could be lost too. The same holds for `user.id` beside `user.id.hash`. Stop the inserts, copy the values into a column with another name, and drop the old one first:
 

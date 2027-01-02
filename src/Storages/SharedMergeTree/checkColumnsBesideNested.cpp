@@ -69,9 +69,10 @@ void checkColumnsBesideNested(
     const auto & old_columns = old_metadata.getColumns();
     const auto & new_columns = new_metadata.getColumns();
 
-    /// `AlterCommands::validate` refuses the same for `ADD COLUMN`.
+    /// `AlterCommands::validate` refuses the same for `ADD COLUMN`. The name of a structure ends before the first point: `n.x.y` belongs to `n`, so
+    /// another column of `n` may become `n.x`. `AlterConversions::isColumnDropped` and `Nested::extractTableName` cut there, too.
     for (const auto & column : new_columns)
-        if (!old_columns.has(column.name) && old_columns.hasNested(column.name))
+        if (!old_columns.has(column.name) && !column.name.contains('.') && old_columns.hasNested(column.name))
             throw Exception(ErrorCodes::DUPLICATE_COLUMN,
                 "No column can get the name {}, because the column {} belongs to the Nested structure with this name "
                 "(setting `share_nested_offsets`). Use another name",
