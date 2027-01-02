@@ -72,6 +72,9 @@ place="$bucket$CLICKHOUSE_TEST_UNIQUE_NAME/"
 for table in last released gone; do create $table 1 1; done
 create last_without_recovery 1 0
 for table in last released gone last_without_recovery; do sql "INSERT INTO $table VALUES (1)"; done
+# The log of the recovery is written once per second. A release build removes the table from Keeper before that, and the row would only be offered as a detached part.
+wait_for "SELECT toUInt64(extract(value, 'position: ([0-9]+)')) = (SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$path/released/log')
+    FROM system.zookeeper WHERE path = '$path/released' AND name = 'recovery'"
 last=$(get_incarnation last)
 last_without_recovery=$(get_incarnation last_without_recovery)
 gone=$(get_incarnation gone)

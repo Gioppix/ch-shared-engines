@@ -96,7 +96,8 @@ function check()
     sql "SELECT count() FROM $t"
     sql "INSERT INTO $t VALUES (3)"
     sql "SELECT count() FROM $t"
-    sql "SELECT recovery_delay >= 3 FROM system.shared_merge_tree_epochs WHERE database = currentDatabase() AND table = '$t' AND is_local AND state = 'active'"
+    # A release build comes here in less than three seconds.
+    wait_for "SELECT recovery_delay >= 3 FROM system.shared_merge_tree_epochs WHERE database = currentDatabase() AND table = '$t' AND is_local AND state = 'active'"
     wait_for "SELECT NOT is_readonly AND position(zookeeper_exception, '$lost is missing') > 0 FROM system.replicas WHERE database = currentDatabase() AND table = '$t'"
     wait_for "SYSTEM RELOAD ASYNCHRONOUS METRICS; SELECT value >= 3 FROM system.asynchronous_metrics WHERE metric = 'SharedMergeTreeMaxRecoveryDelay'"
 
