@@ -5,7 +5,6 @@ This document extends `ARCHITECTURE.md` in the same directory. "Section" followe
 **Status on 2026-12-31:** built for tables that are created with it, R1 to R6b and R9 in "Order of the work". New tables have it by default, and its format is frozen. This document also describes what does not exist:
 
 - turning recovery on or off for a table that exists, and a move of parts between two tables if one of them has recovery. Both are refused and not planned, see "Interaction with garbage collection"
-- lightweight updates, which the first table below names. They are refused
 - joining from `segment` objects, see "Joining with many parts"
 - `SYSTEM RESTORE REPLICA ... FROM DROPPED`, the way back after a `DROP TABLE` by mistake
 

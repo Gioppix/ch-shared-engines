@@ -2,7 +2,7 @@
 
 This document is the design of the `SharedMergeTree` engine family. Implementers, reviewers, the TLA+ model, the reconciler and the tests all work from it. A change of protocol changes this file in the same pull request.
 
-**Status on 2027-01-02:** the engine is built, but not every part of this design. The largest one that is missing is the lightweight `UPDATE`. Section 17 has the milestones, and the user page (`sharedmergetree.mdx`) lists what is not supported. No performance figure here is measured unless it says so. Sizes marked *estimate* are arithmetic.
+**Status on 2027-01-02:** the engine is built, but not every part of this design. Section 17 has the milestones, and the user page (`sharedmergetree.mdx`) lists what is not supported. No performance figure here is measured unless it says so. Sizes marked *estimate* are arithmetic.
 
 Contents: [1 Goals](#1-goals-and-non-goals) · [2 Overview](#2-overview) · [3 Class structure](#3-class-structure) · [4 Parts in object storage](#4-parts-in-object-storage) · [5 Keeper layout](#5-keeper-layout) · [6 Commit protocol](#6-commit-protocol) · [7 Operations](#7-operations) · [8 Discovery and consistency](#8-discovery-and-consistency) · [9 Merge and mutation assignment](#9-merge-and-mutation-assignment) · [10 Garbage collection](#10-garbage-collection) · [11 Read path](#11-read-path) · [12 Costs](#12-costs) · [13 SQL surface](#13-sql-surface) · [14 Operations and compatibility](#14-settings-observability-and-compatibility) · [15 Invariants](#15-invariants) · [16 Rejected alternatives](#16-rejected-alternatives) · [17 Milestones](#17-milestones) · [18 Open questions](#18-open-questions) · [19 Constraints from recovery](#19-constraints-from-recovery) · [20 Formats](#20-formats)
 
