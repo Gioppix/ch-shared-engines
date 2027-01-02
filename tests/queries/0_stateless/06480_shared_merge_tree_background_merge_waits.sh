@@ -115,9 +115,11 @@ function merge_without_session()
     insert "$partition"
     sql "SYSTEM ENABLE FAILPOINT smt_merge_resolve_fail"
     sql "SYSTEM ENABLE FAILPOINT smt_commit_merge_mutate_zk_fail_${lost}_op"
-    sql "SYSTEM ENABLE FAILPOINT smt_join_out_of_memory"
     sql "SYSTEM START MERGES r1"
     wait_for_lost_commit "$lost"
+    # Not before the merge has its job. Tables of earlier tests can still be joining since the last session has ended, and after each refusal
+    # all tables of the server wait before they write to Keeper again.
+    sql "SYSTEM ENABLE FAILPOINT smt_join_out_of_memory"
     sql "SYSTEM RECONNECT ZOOKEEPER"
     wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
     sql "SYSTEM DISABLE FAILPOINT smt_merge_resolve_fail"
