@@ -18,7 +18,8 @@ function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
-trap 'sql "SYSTEM DISABLE FAILPOINT smt_sweep_pause_after_list; SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime"' EXIT
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_sweep_pause_after_list; SYSTEM DISABLE FAILPOINT smt_orphans_have_no_lifetime;
+    SYSTEM DISABLE FAILPOINT smt_cleaner_request_for_many_objects_fails"' EXIT
 
 function wait_for()
 {
@@ -30,10 +31,13 @@ function wait_for()
     echo "timeout: $1"
 }
 
-function write_late_object()
+# The objects of one part that is gone already. Where an earlier case has failed, they can still be there.
+function write_late_objects()
 {
-    sql "INSERT INTO FUNCTION s3('$url$key', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SELECT 'late'"
-    sql "SELECT count() $object"
+    for ((i = 0; i < $1; ++i)); do
+        sql "INSERT INTO FUNCTION s3('$url$part/$i', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') SETTINGS s3_truncate_on_insert = 1 SELECT 'late'"
+    done
+    sql "SELECT count() $objects"
 }
 
 sql "CREATE TABLE t (k UInt64) ENGINE = SharedMergeTree('$path', '1') ORDER BY k
@@ -48,15 +52,16 @@ for k in 1 2; do sql "INSERT INTO t VALUES ($k)"; done
 sql "SYSTEM FLUSH LOGS blob_storage_log"
 key=$(sql "SELECT min(remote_path) FROM system.blob_storage_log WHERE event_date >= yesterday() AND event_type = 'Upload'
     AND position(remote_path, '/$incarnation/') > 0 AND match(remote_path, '/i[0-9]+/0$')")
-object="FROM s3('$url${key%/0}/*', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
-sql "SELECT count() $object"
+part=${key%/0}
+objects="FROM s3('$url$part/*', 'clickhouse', 'clickhouse', 'One', 'x UInt8')"
+sql "SELECT count() $objects"
 # A sweep takes only what belongs to a closed epoch, or has a number below the last position that the replica has written.
 sql "DETACH TABLE t SYNC"
 sql "ATTACH TABLE t"
-# The cleaner deletes two objects, which also count for the limit below.
+# Then the cleaner deletes both parts.
 sql "OPTIMIZE TABLE t FINAL SETTINGS optimize_throw_if_noop = 1"
 wait_for "SELECT countIf(value LIKE '%type: merge%') = 0 FROM system.zookeeper WHERE path = '$path/log'"
-sql "SELECT count() $object"
+sql "SELECT count() $objects"
 # The first sweep of a table is due at once, and the next one after a day.
 wait_for "SELECT value LIKE '%swept: %' FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
 # Also where another table has a recovery. Then the age of an object counts from the newest mark.
@@ -65,24 +70,23 @@ sql "SYSTEM ENABLE FAILPOINT smt_orphans_have_no_lifetime"
 echo "-- the session ends during the sweep"
 # The next try does not wait for the period of the cleaner.
 sql "ALTER TABLE t MODIFY SETTING cleanup_delay_period = 1000000, max_cleanup_delay_period = 1000000"
-write_late_object
+write_late_objects 1
 sql "SYSTEM ENABLE FAILPOINT smt_sweep_pause_after_list"
 sql "SYSTEM START CLEANUP t"
 timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_sweep_pause_after_list PAUSE" || echo "timeout"
 sql "SYSTEM RECONNECT ZOOKEEPER"
 sql "SYSTEM DISABLE FAILPOINT smt_sweep_pause_after_list"
-wait_for "SELECT count() = 0 $object"
+wait_for "SELECT count() = 0 $objects"
 
-echo "-- the replica has deleted too many objects in the last hour"
-sql "ALTER TABLE t MODIFY SETTING shared_merge_tree_max_deleted_objects_per_hour = 1"
-write_late_object
+echo "-- the object storage refuses to delete the objects"
+# Not with a limit that is changed afterwards: each `ALTER` of a setting asks for a sweep, too.
+write_late_objects 3
+sql "SYSTEM ENABLE FAILPOINT smt_cleaner_request_for_many_objects_fails"
 sql "SYSTEM START CLEANUP t"
-# Until the cleaner has seen the limit.
-wait_for "SELECT count() = 1 FROM system.background_schedule_pool WHERE database = currentDatabase() AND table = 't'
-    AND log_name LIKE '%SharedMergeTreeCleaner)' AND delayed AND NOT scheduled AND NOT executing"
-sql "SELECT count() $object"
+wait_for "SELECT value LIKE '%Injected failure of a request for 3 objects%' FROM system.zookeeper WHERE path = '$path' AND name = 'last_cleaning'"
+sql "SYSTEM DISABLE FAILPOINT smt_cleaner_request_for_many_objects_fails"
+sql "SELECT count() $objects"
 # The next try does not wait for the period because of a new entry either.
 sql "INSERT INTO t VALUES (3)"
-sql "ALTER TABLE t MODIFY SETTING shared_merge_tree_max_deleted_objects_per_hour = 0"
-wait_for "SELECT count() = 0 $object"
+wait_for "SELECT count() = 0 $objects"
 sql "SELECT count(), sum(k) FROM t SETTINGS enable_filesystem_cache = 0"
