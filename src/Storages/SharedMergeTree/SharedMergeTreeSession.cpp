@@ -15,6 +15,7 @@
 #include <Storages/SharedMergeTree/RecoveryIndex.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeKeeperRequests.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Common/CurrentMetrics.h>
@@ -1582,7 +1583,11 @@ void SharedMergeTreeSession::run()
         }
 
         std::optional<Obstacle> obstacle;
-        if (held && is_held_loaded)
+        /// In each new session, because it depends on the Keeper node, and the nodes can have different versions during an update. Not as an error of
+        /// the join, which would wait for up to 15 minutes after Keeper was updated.
+        if (auto missing = findMissingFeature(*keeper))
+            obstacle = Obstacle{.reason = std::move(*missing), .retry_ms = max_retry_ms};
+        else if (held && is_held_loaded)
             obstacle = reconnect(keeper, is_active);
         else if (held)
             closeUnloadedEpoch(keeper);
