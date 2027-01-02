@@ -12,8 +12,11 @@ class ZooKeeperWithFaultInjection;
 namespace SharedMergeTree
 {
 
-/// Throws if this Keeper cannot do what every table needs.
-void checkFeatures(zkutil::ZooKeeper & keeper);
+/// What this Keeper node lacks of what every table needs, for a message. Sends no request.
+std::optional<String> findMissingFeature(const zkutil::ZooKeeper & keeper);
+
+/// Throws if something is missing.
+void checkFeatures(const zkutil::ZooKeeper & keeper);
 
 /// Below some names, nothing can be looked for or created, because their parent would look like a table.
 void checkPathComponents(std::string_view path);

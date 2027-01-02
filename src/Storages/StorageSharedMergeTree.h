@@ -592,6 +592,8 @@ private:
         Strings to_merge;
         /// They have a part without rows, which can be removed.
         Strings with_empty_parts;
+        /// Nobody says when they are open, and until then nothing can be done with them.
+        bool has_unopened_parts = false;
     };
 
     /// The partitions in which this replica should look for a merge now, according to what it knows without asking Keeper.

@@ -1,0 +1,5 @@
+-- one slot is free, and the merge has a job for it
+-- the other engine takes the slot
+parts	10
+-- all slots are free again
+10	55

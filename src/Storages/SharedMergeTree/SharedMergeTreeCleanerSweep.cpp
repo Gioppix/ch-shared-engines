@@ -51,6 +51,8 @@ constexpr size_t objects_between_checks = 1000;
 constexpr size_t orphans_in_one_step = 100;
 /// After an error, a refused deletion, or while the deletion is held back.
 constexpr Int64 retry_seconds = 3600;
+/// The same for a sweep that somebody has asked for. Each further try waits twice as long, because it lists the whole table again.
+constexpr Int64 min_retry_seconds = 30;
 /// The servers write the next mark after so much time.
 constexpr Int64 wait_for_mark_seconds = 30;
 /// The quiet period: an upload that was given up can arrive so many periods after the last write. A later one has to wait for a write.
@@ -96,9 +98,6 @@ std::optional<UInt64> SharedMergeTreeCleaner::getSweepDelayMs() const
 {
     if (!getSweepPeriod())
         return {};
-    /// Also if a sweep was running already when somebody has asked for one.
-    if (is_sweep_requested_now)
-        return 0;
     const UInt64 elapsed_ms = sweep_watch.elapsedMilliseconds();
     return sweep_wait_ms - std::min(sweep_wait_ms, elapsed_ms);
 }
@@ -107,6 +106,39 @@ void SharedMergeTreeCleaner::delaySweep(Int64 seconds)
 {
     sweep_wait_ms = 1000 * std::max<Int64>(1, seconds);
     sweep_watch.restart();
+}
+
+void SharedMergeTreeCleaner::delaySweepAfterError()
+{
+    Int64 seconds = std::min(retry_seconds, getSweepPeriod());
+    if (is_sweep_requested_now)
+    {
+        seconds = std::min(seconds, next_retry_seconds);
+        next_retry_seconds = std::min(2 * next_retry_seconds, retry_seconds);
+        /// The request can have been for all tables of the server, and then an error of the object storage was for all of them, too.
+        seconds += std::uniform_int_distribution<Int64>(0, seconds / 2)(thread_local_rng);
+    }
+    delaySweep(seconds);
+}
+
+void SharedMergeTreeCleaner::acceptSweepRequest()
+{
+    is_sweep_requested_now = true;
+    /// What `current_sweep` has listed can be older than the reason for the request.
+    must_sweep_again = current_sweep != nullptr;
+    sweep_wait_ms = 0;
+    next_retry_seconds = min_retry_seconds;
+}
+
+bool SharedMergeTreeCleaner::scheduleRequestedSweep()
+{
+    const auto delay_ms = getSweepDelayMs();
+    /// Without a wait, the sweep only goes on in the next round.
+    if (!is_sweep_requested_now || !sweep_wait_ms || !delay_ms || *delay_ms >= getPeriodMs())
+        return false;
+    /// A new entry of the log can have scheduled a run already, after the whole period, which can be long.
+    scheduleRequestedRun(*delay_ms);
+    return true;
 }
 
 bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
@@ -121,11 +153,12 @@ bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
         return true;
 
     /// If something throws, the next try begins from the start, and not in the next round already.
-    delaySweep(std::min(retry_seconds, getSweepPeriod()));
+    const Int64 present_retry_seconds = next_retry_seconds;
+    delaySweepAfterError();
     auto sweep = std::exchange(current_sweep, {});
-    /// If the sweep was requested, it still is then.
     auto wait_for_mark = [&]
     {
+        next_retry_seconds = present_retry_seconds;
         delaySweep(wait_for_mark_seconds);
         current_sweep = std::move(sweep);
         return false;
@@ -133,20 +166,23 @@ bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
     if (isWaitingForMark())
         return wait_for_mark();
     if (!findObstacle().empty())
-    {
-        is_sweep_requested_now = false;
         return true;
-    }
     if (!sweep)
     {
         sweep = beginSweep(joined);
         if (isWaitingForMark())
             return wait_for_mark();
         if (!sweep)
-            return getSweepDelayMs() != UInt64{0};
+        {
+            if (getSweepDelayMs() != UInt64{0})
+                return true;
+            next_retry_seconds = present_retry_seconds;
+            return false;
+        }
     }
     auto go_on_later = [&]
     {
+        next_retry_seconds = present_retry_seconds;
         sweep_wait_ms = 0;
         current_sweep = std::move(sweep);
         return false;
@@ -254,7 +290,6 @@ std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSwee
     const auto times = joined->table->readSweepTimes(*joined->keeper, joined->epoch);
     if (times.feature_without_sweep)
     {
-        is_sweep_requested_now = false;
         finishSweep(now, fmt::format(
             "Nobody looks for objects that belong to nobody, because the table has the feature `{}`", *times.feature_without_sweep));
         return {};
@@ -282,7 +317,6 @@ std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSwee
     if (!checkMarks(*joined))
     {
         rememberError(marks_obstacle->reason);
-        is_sweep_requested_now &= isWaitingForMark();
         return {};
     }
     /// Both times are by the clock of the object storage then. The one of Keeper can be wrong by days if it has started from a copy of its data on
@@ -298,7 +332,8 @@ std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSwee
     sweep->started = now;
     sweep->max_modification_time = max_modification_time;
     storage.updater->getSnapshot().forEachPart([&](const auto & part) { sweep->live.insert(part.record->uid); });
-    is_sweep_requested_now = false;
+    /// This one begins after all requests so far.
+    must_sweep_again = false;
     return sweep;
 }
 
@@ -480,6 +515,9 @@ void SharedMergeTreeCleaner::finishSweep(Int64 started, String error)
     has_sweep_failed = !error.empty();
     round_sweep = SharedMergeTreeKeeper::Sweep{started, std::move(error)};
     delaySweep(getSweepPeriod());
+    is_sweep_requested_now = std::exchange(must_sweep_again, false);
+    if (is_sweep_requested_now)
+        sweep_wait_ms = 0;
 }
 
 }

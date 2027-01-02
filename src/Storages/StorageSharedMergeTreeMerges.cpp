@@ -10,6 +10,7 @@
 #include <Storages/MergeTree/FutureMergedMutatedPart.h>
 #include <Storages/MergeTree/MergeTreeSettings.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeperBackoff.h>
+#include <Common/CurrentMemoryTracker.h>
 #include <Common/CurrentMetrics.h>
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
@@ -28,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <ranges>
 
 #include <boost/noncopyable.hpp>
@@ -89,6 +91,9 @@ namespace FailPoints
     extern const char smt_assign_job_conflict[];
     extern const char smt_assignment_pause_before_slot[];
     extern const char smt_merge_predicate_pause_before_log[];
+    extern const char smt_merges_long_idle[];
+    extern const char smt_merges_no_memory[];
+    extern const char smt_merge_selecting_task_reach_memory_limit[];
 }
 
 namespace Setting
@@ -105,8 +110,13 @@ namespace
 /// Each one costs requests to Keeper, although memory says that there is something to merge.
 constexpr size_t max_partitions_in_round = 3;
 
-/// How long a table waits at most until it looks for a free slot again. Such a look reads only a counter of this server.
-constexpr double max_wait_for_slot_seconds = 10;
+/// How long a table with work waits at most until it looks again whether there are free slots, or memory for a merge, or whether Keeper takes
+/// requests. Such a look reads only the memory of this server.
+constexpr double max_wait_seconds = 10;
+
+/// The same after every other round that has neither started its work nor found that there is none, for example because of an open insert, the
+/// job of another replica, or an error. Nobody says when that is over. The next look can ask Keeper again, so it comes less often.
+constexpr double max_wait_after_refusal_seconds = 30;
 
 /// A merge takes its slot of the pool only when its job exists in Keeper. Until then the assignment holds a place here, for all tables of the
 /// server. Otherwise many tables would see the same free slot, and all but one would give up the jobs that they have just created.
@@ -192,23 +202,30 @@ public:
     {
         if (left.info.getPartitionId() != right.info.getPartitionId())
             return std::unexpected(PreformattedMessage::create("Parts {} and {} belong to different partitions", left.name, right.name));
+        /// That does not go away by itself, so the table would ask Keeper again and again.
+        if (left.projection_names != right.projection_names)
+            return std::unexpected(PreformattedMessage::create("Parts {} and {} have different projections", left.name, right.name));
         return {};
     }
     PartsRange getPatchesToApplyOnMerge(const PartsRange &) const override { return {}; }
 };
 
 /// With the limits for the size and the memory of a merge. Returns nothing if no merge is allowed at all: for the selector, 0 bytes
-/// would mean that there is no limit.
-std::optional<MergeSelectorApplier> tryMakeMergeSelector(const MergeTreeData & storage, bool aggressive)
+/// would mean that there is no limit. With `as_with_free_pool`, the merges that run now do not count.
+std::optional<MergeSelectorApplier> tryMakeMergeSelector(const MergeTreeData & storage, bool aggressive, bool as_with_free_pool = false)
 {
     /// With few free slots in the pool, only small merges are allowed.
-    const auto max_bytes = CompactionStatistics::getMaxSourcePartsBytesForMerge(storage);
+    const auto max_bytes = as_with_free_pool
+        ? CompactionStatistics::getMaxSourcePartsBytesForMerge(
+            storage, storage.getContext()->getMergeMutateExecutor()->getMaxTasksCount(), /*scheduled_tasks_count=*/ 0)
+        : CompactionStatistics::getMaxSourcePartsBytesForMerge(storage);
     if (!max_bytes)
         return {};
     return std::make_optional<MergeSelectorApplier>(
         std::vector<MergeConstraint>{
             {max_bytes, CompactionStatistics::getMaxResultPartRowsCount(storage), CompactionStatistics::getMaxPartsToMergeAtOnceForMemory(storage)}},
-        /*merge_with_ttl_allowed_=*/ storage.getTotalMergesWithTTLInMergeList() < (*storage.getSettings())[MergeTreeSetting::max_number_of_merges_with_ttl_in_pool],
+        /*merge_with_ttl_allowed_=*/ (as_with_free_pool ? 0 : storage.getTotalMergesWithTTLInMergeList())
+            < (*storage.getSettings())[MergeTreeSetting::max_number_of_merges_with_ttl_in_pool],
         aggressive,
         /*range_filter_=*/ nullptr,
         storage.getStorageID());
@@ -972,6 +989,7 @@ StorageSharedMergeTree::PartitionsToMerge StorageSharedMergeTree::getPartitionsT
             && !merge_hints.isPartitionPostponed(part.info.getPartitionId(), now, Work::RemovalOfEmptyPart))
             with_empty_parts.insert(part.info.getPartitionId());
     res.with_empty_parts.assign(with_empty_parts.begin(), with_empty_parts.end());
+    res.has_unopened_parts = std::ranges::any_of(snapshot->parts, [](const auto & part) { return !part.part; });
 
     /// Each commit wakes all replicas, and they should not all begin with the same partition.
     std::ranges::shuffle(res.to_merge, thread_local_rng);
@@ -1000,45 +1018,86 @@ std::expected<MergeSelectorChoices, SelectMergeFailure> StorageSharedMergeTree::
 
 bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & assignee)
 {
+    /// As if the table had found no work for days.
+    fiu_do_on(FailPoints::smt_merges_long_idle,
+    {
+        for (size_t i = 0; i < 1000; ++i)
+            assignee.postpone();
+    });
     if (shutdown_called || merger_mutator.merges_blocker.isCancelled() || areMergesDelayedAfterStartup()
         || (*getSettings())[MergeTreeSetting::shared_merge_tree_disable_merges_and_mutations_assignment])
         return false;
-    /// The merge would be refused by the memory limit, and then its parts would have to wait.
-    if (!canEnqueueBackgroundTask())
-        return false;
-    /// After `return false`, a table waits longer each time, up to 10 minutes, as if it had no work. After a long load it would let the free
-    /// slots wait for about a tenth of the time that the load took.
-    auto wait_for_slot = [&]
-    {
-        assignee.postpone(/*refused_by_executor=*/ false, max_wait_for_slot_seconds);
-        return true;
-    };
-    /// Without a free slot the merge could not be started, and until its job is given up, no other replica could take the parts.
-    if (CurrentMetrics::get(CurrentMetrics::BackgroundMergesAndMutationsPoolTask)
-        >= static_cast<CurrentMetrics::Value>(getContext()->getMergeMutateExecutor()->getMaxTasksCount()))
-        return wait_for_slot();
     const auto joined = session->tryGetJoined();
     if (!joined)
         return false;
 
+    /// After `return false`, a table waits longer each time, up to 10 minutes, as if it had no work. After a long load it would let the free
+    /// slots wait for about a tenth of the time that the load took. So every other end of the round limits the pause, also an exception.
+    std::optional<double> max_wait = max_wait_after_refusal_seconds;
+    SCOPE_EXIT_SAFE({
+        if (max_wait)
+            assignee.postpone(/*refused_by_executor=*/ false, max_wait);
+    });
+    auto look_again_soon = [&]
+    {
+        max_wait = max_wait_seconds;
+        return true;
+    };
+
+    /// The merge would be refused by the memory limit, and then its parts would have to wait.
+    bool has_memory = canEnqueueBackgroundTask();
+    fiu_do_on(FailPoints::smt_merges_no_memory, { has_memory = false; });
+    if (!has_memory)
+        return look_again_soon();
+    /// Without a free slot the merge could not be started, and until its job is given up, no other replica could take the parts.
+    if (CurrentMetrics::get(CurrentMetrics::BackgroundMergesAndMutationsPoolTask)
+        >= static_cast<CurrentMetrics::Value>(getContext()->getMergeMutateExecutor()->getMaxTasksCount()))
+        return look_again_soon();
+
     auto component_guard = Coordination::setCurrentComponent("StorageSharedMergeTree::scheduleDataProcessingJob");
+    fiu_do_on(FailPoints::smt_merge_selecting_task_reach_memory_limit, { CurrentMemoryTracker::injectFault(); });
     const auto selector = tryMakeMergeSelector(*this, /*aggressive=*/ false);
     const auto partitions = selector ? getPartitionsToMerge(*selector) : PartitionsToMerge{};
     /// A merge comes first: it makes fewer parts to mutate.
     const auto max_bytes_to_mutate = CompactionStatistics::getMaxSourcePartBytesForMutation(*this);
     const auto partitions_with_mutations = getPartitionsWithMutations(max_bytes_to_mutate);
+    /// If other tables use many slots, only small merges are allowed, and no mutation. Nothing wakes this table when they have ended.
+    auto waits_for_slots = [&]
+    {
+        if (!max_bytes_to_mutate && !getPartitionsWithMutations(std::numeric_limits<UInt64>::max()).empty())
+            return true;
+        const auto free_selector = tryMakeMergeSelector(*this, /*aggressive=*/ false, /*as_with_free_pool=*/ true);
+        if (!free_selector)
+            return false;
+        /// Usually the limits are the same. Each log entry with a new part leads to a round, so it must not look at all parts twice then.
+        if (selector && selector->merge_with_ttl_allowed == free_selector->merge_with_ttl_allowed
+            && selector->merge_constraints.front().max_size_bytes == free_selector->merge_constraints.front().max_size_bytes)
+            return false;
+        return std::ranges::any_of(getPartitionsToMerge(*free_selector).to_merge, [&](const auto & partition_id)
+        {
+            return !std::ranges::contains(partitions.to_merge, partition_id);
+        });
+    };
     if (partitions.to_merge.empty() && partitions.with_empty_parts.empty() && partitions_with_mutations.empty())
+    {
+        if (waits_for_slots())
+            return look_again_soon();
+        /// Some work can be left out only because its parts are not open yet, or because it was refused a moment ago.
+        if (partitions.has_unopened_parts || merge_hints.hasPostponed(SharedMergeTreeMergeHints::getTime()))
+            return true;
+        max_wait.reset();
         return false;
+    }
 
     /// Only now, or tables without work would take the places. It is given back when the merge has its slot, or if there is none.
     const PlaceForAssignment place(getContext()->getMergeMutateExecutor()->getMaxTasksCount());
     if (!place)
-        return wait_for_slot();
+        return look_again_soon();
 
     /// If Keeper is short of memory, inserts and signs of life are more important than jobs.
     auto permit = SharedMergeTreeKeeperBackoff::get(*joined->keeper)->tryStart();
     if (permit.remainingPauseMs())
-        return false;
+        return look_again_soon();
 
     auto check_cancelled = [this]
     {
@@ -1119,7 +1178,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
         return false;
     });
     if (!is_assigned)
-        return false;
+        return true;
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentSuccessful);
     FailPointInjection::pauseFailPoint(FailPoints::smt_assignment_pause_before_slot);
 
@@ -1132,8 +1191,13 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
 
     /// Its thread is free now. The commit itself triggers the next round too, but usually before that.
     auto on_completed = [this](bool) { background_operations_assignee.trigger(); };
-    return assignee.scheduleMergeMutateTask(std::make_shared<SharedMergeTreeMergeTask>(
-        *this, std::move(*selected), on_completed, /*query_thread_group=*/ nullptr, /*query_status_=*/ nullptr));
+    /// Another engine can have taken the slot in the meantime. Then the job is given up.
+    if (!getContext()->getMergeMutateExecutor()->trySchedule(std::make_shared<SharedMergeTreeMergeTask>(
+            *this, std::move(*selected), on_completed, /*query_thread_group=*/ nullptr, /*query_status_=*/ nullptr)))
+        return look_again_soon();
+    max_wait.reset();
+    assignee.trigger();
+    return true;
 }
 
 }

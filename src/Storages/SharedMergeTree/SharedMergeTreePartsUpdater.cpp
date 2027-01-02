@@ -309,7 +309,7 @@ SharedMergeTreeMutations::EntryPtr SharedMergeTreePartsUpdater::parseMutation(co
 }
 
 std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater::readLog(
-    const Joined & current, Int64 last, size_t max_entries, std::optional<UInt64> max_lag)
+    const Joined & current, Int64 last, size_t max_entries, std::optional<UInt64> max_lag, const Coordination::WatchCallbackPtr & watch)
 {
     Strings paths{current.table->epochPath(current.epoch.epoch), current.table->logPath()};
     if (current.table->hasRecovery())
@@ -325,7 +325,20 @@ std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater:
 
     /// One request. Entries are trimmed only if every open epoch has applied them, so a missing entry means that this is the
     /// head, but only as long as the own epoch is open.
-    auto responses = current.keeper->tryGet(paths);
+    Coordination::ResponsePtr watched;
+    auto responses = [&]
+    {
+        if (!watch)
+            return current.keeper->tryGet(paths);
+        Coordination::Requests requests;
+        for (const auto & path : paths)
+            requests.push_back(zkutil::makeGetRequest(path));
+        requests.push_back(zkutil::makeExistsRequest(current.table->logPath(last + 2), watch));
+        Coordination::Responses found;
+        current.keeper->tryMulti(requests, found);
+        watched = found.back();
+        return zkutil::ZooKeeper::MultiTryGetResponse{std::move(found)};
+    }();
     if (responses[0].error == Error::ZNONODE)
         return {};
     if (responses[0].error != Error::ZOK)
@@ -338,7 +351,10 @@ std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater:
         if (responses[2].error != Error::ZOK)
             throw Coordination::Exception::fromPath(responses[2].error, paths[2]);
         std::lock_guard lock(seen_recovery_mutex);
-        seen_recovery = SeenRecovery{current.epoch.epoch, responses[2].stat.version, std::move(responses[2].data)};
+        const auto version = responses[2].stat.version;
+        const bool is_same = seen_recovery && seen_recovery->epoch == current.epoch.epoch && seen_recovery->version == version;
+        const UInt64 since_ns = is_same ? seen_recovery->since_ns : clock_gettime_ns();
+        seen_recovery = SeenRecovery{current.epoch.epoch, version, std::move(responses[2].data), since_ns};
     }
     /// Before the entry is parsed, because it can be one that this server cannot read.
     if (responses[first_entry].error == Error::ZOK)
@@ -373,6 +389,8 @@ std::optional<SharedMergeTreePartsUpdater::LogRead> SharedMergeTreePartsUpdater:
         result.entries.push_back({number, std::move(entry), stat.czxid, stat.ctime});
         result.bytes += responses[i].data.size();
     }
+    /// If the entry is there, the watch waits for its removal, which says nothing.
+    result.is_second_watched = watched && watched->error == Error::ZNONODE;
     return result;
 }
 
@@ -655,6 +673,8 @@ void SharedMergeTreePartsUpdater::activate(const JoinedPtr & joined_)
         storage.cleaner->onNewEpoch();
         /// The last watch belongs to the last session, and until the first run nobody knows whether there are newer entries.
         setNextEntryWatch(makeFiredWatch());
+        second_entry_watch = {};
+        entries_in_last_read = 0;
         oldest_unapplied_time = 0;
         has_reached_head = false;
         /// The session has written this at the end of the join.
@@ -715,6 +735,8 @@ std::optional<String> SharedMergeTreePartsUpdater::resume(const JoinedPtr & join
     /// As in `activate`. If the watch has fired already, the replica has been behind since then, and not only since this session.
     if (!next_entry_watch.fired_at || !*next_entry_watch.fired_at)
         setNextEntryWatch(makeFiredWatch());
+    second_entry_watch = {};
+    entries_in_last_read = 0;
     state_changed.notify_all();
     task->schedule();
     resolving_task->schedule();
@@ -837,25 +859,30 @@ SharedMergeTreePartsUpdater::EntryWatch SharedMergeTreePartsUpdater::makeFiredWa
     return {position + 1, std::make_shared<std::atomic<Int64>>(getLocalTime())};
 }
 
-bool SharedMergeTreePartsUpdater::watchNextEntry(const Joined & current)
+Coordination::WatchCallbackPtr SharedMergeTreePartsUpdater::makeWatchCallback(EntryWatch & watch, Int64 entry)
 {
     auto fired_at = std::make_shared<std::atomic<Int64>>(0);
-    auto callback = std::make_shared<Coordination::WatchCallback>(
+    watch = {entry, fired_at};
+    return std::make_shared<Coordination::WatchCallback>(
         [fired_at, schedule = task->getWatchCallback()](const Coordination::WatchResponse & response)
         {
             /// First of all, so that the run which this starts reads the log. This also happens if the task never gets a thread.
             *fired_at = getLocalTime();
             (*schedule)(response);
         });
+}
 
-    const Int64 entry = position + 1;
-    if (current.keeper->existsWatch(current.table->logPath(entry), nullptr, callback))
+bool SharedMergeTreePartsUpdater::watchNextEntry(const Joined & current)
+{
+    EntryWatch watch;
+    const auto callback = makeWatchCallback(watch, position + 1);
+    if (current.keeper->existsWatch(current.table->logPath(watch.entry), nullptr, callback))
     {
         /// Under steady inserts this is the usual case. All earlier entries are applied, so the time begins again.
         setNextEntryWatch(makeFiredWatch());
         return true;
     }
-    setNextEntryWatch({entry, std::move(fired_at)});
+    setNextEntryWatch(std::move(watch));
     return false;
 }
 
@@ -909,7 +936,23 @@ void SharedMergeTreePartsUpdater::applyLog()
         for (size_t max_entries = min_entries_in_one_read; has_news;)
         {
             const Int64 committed = acknowledged;
-            auto read = readLog(*current, position, max_entries, max_lag);
+            /// One watch for each entry is enough, also if many statements ask for the head of a table without news. And not if several entries come
+            /// at once: then the watch would be on one that exists, and stay until that is removed.
+            EntryWatch second;
+            Coordination::WatchCallbackPtr callback;
+            const bool is_second_watched
+                = second_entry_watch.fired_at && !*second_entry_watch.fired_at && second_entry_watch.entry == position + 2;
+            if (!is_second_watched && entries_in_last_read <= 1 && current->keeper->isFeatureEnabled(KeeperFeatureFlag::MULTI_WATCHES))
+                callback = makeWatchCallback(second, position + 2);
+            /// If this throws, the next attempt goes without the watch. Otherwise each one would leave a callback for the same entry in the client.
+            entries_in_last_read = max_entries;
+            auto read = readLog(*current, position, max_entries, max_lag, callback);
+            if (read)
+            {
+                entries_in_last_read = read->entries.size();
+                if (read->is_second_watched)
+                    second_entry_watch = std::move(second);
+            }
             if (read && read->is_too_far_behind)
             {
                 LOG_WARNING(log, "The replica has applied the log of the table only to the entry {} and is more than {} entries behind "
@@ -959,8 +1002,14 @@ void SharedMergeTreePartsUpdater::applyLog()
                     storage.session->onLogApplied();
                 /// Under steady inserts there is always a newer entry by now. The next run applies it. Otherwise a run would never end, and
                 /// until then nobody else gets the lock, nobody who waits for the head gets an answer, and no position is written.
-                if (!isWatchingNextEntry() && watchNextEntry(*current))
-                    task->schedule();
+                if (!isWatchingNextEntry())
+                {
+                    /// The last read has not found this entry, and the watch is at least as old. If it has fired since, it has scheduled the task.
+                    if (second_entry_watch.fired_at && second_entry_watch.entry == position + 1)
+                        setNextEntryWatch(std::exchange(second_entry_watch, {}));
+                    else if (watchNextEntry(*current))
+                        task->schedule();
+                }
                 /// Only now, because until then the watch still has the time from before this run.
                 oldest_unapplied_time = 0;
                 break;

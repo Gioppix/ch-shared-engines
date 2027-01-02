@@ -66,6 +66,26 @@ TEST(SharedMergeTreeMergeHints, PartitionWithNothingToSelectIsAskedLater)
     EXPECT_FALSE(hints.isPartitionPostponed("other", start, Work::Merge));
 }
 
+TEST(SharedMergeTreeMergeHints, KnowsWhetherAnythingIsPostponed)
+{
+    SharedMergeTreeMergeHints hints;
+    EXPECT_FALSE(hints.hasPostponed(start));
+
+    hints.onNothingSelected("all", start, Work::Mutation);
+    EXPECT_TRUE(hints.hasPostponed(start + 999));
+    EXPECT_FALSE(hints.hasPostponed(start + 1'000));
+
+    const auto own = makeJob("all_2_3_1", {"all_2_2_0", "all_3_3_0"});
+    hints.onStarted(own);
+    EXPECT_TRUE(hints.hasPostponed(start + 10'000'000));
+    hints.onStopped(own);
+    EXPECT_FALSE(hints.hasPostponed(start + 1'000));
+
+    hints.onListedJob(makeJob("all_0_1_1", {"all_0_0_0", "all_1_1_0"}), start + 1'000);
+    EXPECT_TRUE(hints.hasPostponed(start + 10'999));
+    EXPECT_FALSE(hints.hasPostponed(start + 11'000));
+}
+
 TEST(SharedMergeTreeMergeHints, FailedMergesPauseLongerEachTime)
 {
     SharedMergeTreeMergeHints hints;

@@ -328,7 +328,7 @@ void SharedMergeTreeCleaner::scheduleRun(UInt64 next_ms, NextRun kind)
 void SharedMergeTreeCleaner::scheduleRequestedRun(UInt64 next_ms)
 {
     std::lock_guard lock(schedule_mutex);
-    if (task->scheduleAfter(std::min(next_ms, max_wait_of_request_ms), /*overwrite=*/ true))
+    if (task->scheduleAfter(next_ms, /*overwrite=*/ true))
         next_run = NextRun::Soon;
 }
 
@@ -538,7 +538,7 @@ void SharedMergeTreeCleaner::run()
             return is_full_round_requested || is_sweep_requested || is_sweep_requested_now;
         }();
         if (is_requested)
-            scheduleRequestedRun(look_delay_ms);
+            scheduleRequestedRun(std::min(look_delay_ms, max_wait_of_request_ms));
         else
             scheduleRun(look_delay_ms, NextRun::Soon);
         return;
@@ -556,7 +556,8 @@ void SharedMergeTreeCleaner::run()
     {
         std::lock_guard lock(mutex);
         seen_events = due_events;
-        is_sweep_requested_now |= std::exchange(is_sweep_requested, false);
+        if (std::exchange(is_sweep_requested, false))
+            acceptSweepRequest();
     }
     if (current->epoch.epoch != last_epoch)
     {
@@ -572,7 +573,10 @@ void SharedMergeTreeCleaner::run()
         look_delay_ms = 0;
     }
     if (!isRoundNeeded(*current))
+    {
+        scheduleRequestedSweep();
         return;
+    }
     round_watch.restart();
     wait_periods = getRandomWaitPeriods();
     must_repeat_round = false;
@@ -648,17 +652,16 @@ void SharedMergeTreeCleaner::run()
         look_delay_ms = period_ms;
     else
         look_delay_ms = std::min(2 * std::max(look_delay_ms, period_ms), max_look_delay_periods * period_ms);
-    if (is_done)
+    if (!is_done && can_go_on_soon && (was_requested || is_sweep_requested_now))
     {
-        scheduleDistantRun();
+        scheduleRequestedRun(std::min(look_delay_ms, max_wait_of_request_ms));
     }
-    else if (can_go_on_soon && (was_requested || is_sweep_requested_now))
+    else if (!scheduleRequestedSweep())
     {
-        scheduleRequestedRun(look_delay_ms);
-    }
-    else
-    {
-        scheduleRun(look_delay_ms, NextRun::AfterLookInVain);
+        if (is_done)
+            scheduleDistantRun();
+        else
+            scheduleRun(look_delay_ms, NextRun::AfterLookInVain);
     }
     std::lock_guard lock(mutex);
     if (!is_done && (!had_lease || can_go_on_soon))

@@ -50,6 +50,14 @@ bool SharedMergeTreeMergeHints::isPartitionPostponed(const String & partition_id
     return it != partitions.end() && now < it->second;
 }
 
+bool SharedMergeTreeMergeHints::hasPostponed(UInt64 now) const
+{
+    std::lock_guard lock(mutex);
+    auto ends_later = [&](const auto & entry) { return now < entry.second; };
+    return std::ranges::any_of(postponed_parts, ends_later)
+        || std::ranges::any_of(postponed_partitions, [&](const auto & partitions) { return std::ranges::any_of(partitions, ends_later); });
+}
+
 void SharedMergeTreeMergeHints::postpone(const Job & job, UInt64 until)
 {
     for (const auto & input : job.inputs)
