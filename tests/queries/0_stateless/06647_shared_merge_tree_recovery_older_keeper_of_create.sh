@@ -9,8 +9,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# Keeper starts with a copy of its data from the moment when the table was just created, and its recovery was not on yet. The object storage has
-# more. A new replica must not take the table for an empty one.
+# Keeper starts with a copy of its data from the moment when the table was just created by an older version, and its recovery was not on yet. The object
+# storage has more. A new replica must not take the table for an empty one. With a table of this version: 06656.
 
 parent="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 path="$parent/t"
@@ -20,7 +20,7 @@ function sql()
 {
     $CLICKHOUSE_CLIENT --insert_keeper_fault_injection_probability 0 --async_insert 0 -q "$1" 2>&1
 }
-trap 'sql "SYSTEM DISABLE FAILPOINT $failpoint"' EXIT
+trap 'sql "SYSTEM DISABLE FAILPOINT smt_create_table_leaves_recovery_starting; SYSTEM DISABLE FAILPOINT $failpoint"' EXIT
 
 function create()
 {
@@ -33,6 +33,7 @@ function show_recovery()
     sql "SELECT extract(value, 'state: ([a-z]+)'), extract(value, 'position: ([0-9]+)') FROM system.zookeeper WHERE path = '$path' AND name = 'recovery'"
 }
 
+sql "SYSTEM ENABLE FAILPOINT smt_create_table_leaves_recovery_starting"
 sql "SYSTEM ENABLE FAILPOINT $failpoint"
 create 1 | grep -o -m1 "Injected failure before recovery is turned on"
 show_recovery

@@ -520,6 +520,16 @@ check DeleteAbsent 12 'Invariant Discoverable is violated'
 check DeleteRevoked 12 'Invariant Discoverable is violated'
 check RegistryOnly 12 'Invariant Reserved is violated'
 
+model=JoinCreated
+check None 0 'Model checking completed. No error has been found.'
+check SessionId 12 'Invariant Complete is violated'
+check LostReply 12 'Invariant Complete is violated'
+check IndexFirst 12 'Invariant Real is violated'
+check NoWait 12 'Invariant Found is violated'
+check ShortProbe 12 'Invariant NoShort is violated'
+check ComparedProbe 12 'Invariant NoCompared is violated'
+check StoppedProbe 12 'Invariant NoStopped is violated'
+
 model=TokenSwap
 check None 0 'Model checking completed. No error has been found.'
 check Set 12 'Invariant I14 is violated'

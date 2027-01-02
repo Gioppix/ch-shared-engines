@@ -2,6 +2,7 @@
 
 #include <Storages/SharedMergeTree/SharedMergeTreeAttempts.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeKeeper.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 
 #include <Core/BackgroundSchedulePoolTaskHolder.h>
 #include <Interpreters/Context_fwd.h>
@@ -9,6 +10,7 @@
 #include <Common/Logger.h>
 #include <Common/Stopwatch.h>
 #include <Common/UnorderedSetWithMemoryTracking.h>
+#include <Common/threadPoolCallbackRunner.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -25,9 +27,13 @@ using ZooKeeperPtr = std::shared_ptr<ZooKeeper>;
 namespace DB
 {
 
-class SharedMergeTreeRecoveryObjects;
 struct StorageID;
 struct ZooKeeperRetriesInfo;
+
+namespace SharedMergeTree
+{
+struct RecoveryIndex;
+}
 
 /// The membership of one replica in its table: the Keeper session, the epoch and the readonly state.
 ///
@@ -75,10 +81,12 @@ public:
         std::optional<ReplicatedDatabaseEntry> database_entry;
         /// The statement also fills the table, for example `CREATE TABLE ... AS SELECT`. So it must not join the table of somebody else.
         bool must_be_new = false;
+        /// Only for a table with recovery, before anything is written. Throws if the settings or the object storage do not allow that.
+        std::function<void(const String & incarnation)> check_recovery_is_possible;
         /// Object storage has no transaction with Keeper, so this is called before the table is created there.
         std::function<void(const SharedMergeTree::TableObject &)> write_table_object;
-        /// Called only if Keeper has never created a table with this object, so nothing can refer to it.
-        std::function<void(const SharedMergeTree::TableObject &)> remove_table_object;
+        /// Called only if Keeper has never created a table with these objects, so nothing can refer to them. Does not throw.
+        std::function<void(const String & incarnation, const Strings & names)> remove_objects;
     };
 
     struct Joined
@@ -100,6 +108,19 @@ public:
         /// The object storage has entries of the log that Keeper does not have.
         bool is_keeper_behind = false;
         bool ends_by_itself = false;
+    };
+
+    /// What `CREATE` knows already when it compares a table with the object storage for the first time.
+    struct ComparisonStart
+    {
+        /// From Keeper, before anything of the table was read from the object storage.
+        SharedMergeTree::Recovery recovery;
+        Int32 recovery_version = 0;
+        /// After that, and before the requests to the object storage.
+        UInt64 look_ns = 0;
+        /// Has read ahead what the comparison needs first. Empty if the statement has just created the table itself: then it has written the
+        /// objects, and nobody can have added anything.
+        std::optional<SharedMergeTreeRecoveryObjects> objects;
     };
 
     /// The epoch under which this server has its parts: as long as it is open, other replicas keep their objects. It can be closed
@@ -124,16 +145,21 @@ public:
     /// How the storage takes part in joining.
     struct Callbacks
     {
-        /// Throws if the disk of this server does not fit the table, or its definition.
-        std::function<void(const SharedMergeTreeKeeper::OpenResult &, StructureCheck)> check_table;
+        /// Throws if the disk of this server does not fit the table, or its definition. `start` can be `nullptr`.
+        std::function<void(const SharedMergeTreeKeeper::OpenResult &, StructureCheck, const ComparisonStart * start)> check_table;
         /// Only the part of it about the disk.
         std::function<void(const SharedMergeTreeKeeper &)> check_object_storage;
         /// For a table with the feature `Format::recovery`.
         std::function<SharedMergeTreeRecoveryObjects(const String & incarnation)> get_recovery_objects;
         /// Even a CREATE with recovery off must look for a previous table that can be recovered.
         std::function<SharedMergeTreeRecoveryObjects(const String & table_path)> get_recovery_index;
-        /// In each new session, before anything is committed in it.
-        std::function<std::optional<RecoveryProblem>(zkutil::ZooKeeper &, const SharedMergeTreeKeeper &, Int64 marker_czxid)> check_recovery;
+        /// In each new session, before anything is committed in it. With `start`, the caller also has to call `write_index_entry`. Otherwise it is
+        /// `nullptr`.
+        std::function<std::optional<RecoveryProblem>(
+            zkutil::ZooKeeper &, const SharedMergeTreeKeeper &, Int64 marker_czxid, const ComparisonStart * start)> check_recovery;
+        /// Has to return before this replica commits anything. Only for a table that Keeper has: an entry of one that never existed would block
+        /// the path for ever.
+        std::function<void(const String & incarnation)> write_index_entry;
         /// Before the last replica drops a table, also one without recovery. Returns a problem unless Keeper has not started with an older copy of
         /// its data for certain.
         std::function<std::optional<RecoveryProblem>(
@@ -299,7 +325,8 @@ private:
     using OpenResult = SharedMergeTreeKeeper::OpenResult;
     using JoinMode = SharedMergeTreeKeeper::JoinMode;
 
-    /// Writes the first state of a new table to the object storage, and turns recovery on. `is_own`: this statement has created the table.
+    /// For a table that an older version has created, and has not finished: writes the first state to the object storage, and turns recovery on.
+    /// `is_own`: this statement has created the table.
     void startRecovery(zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened, bool is_own) const;
 
     OpenResult open(zkutil::ZooKeeper & keeper) const;
@@ -309,8 +336,16 @@ private:
     {
         SharedMergeTreeKeeper::Creation creation;
         std::unique_ptr<SharedMergeTreeKeeper> table = {};
-        /// Set before it is written to object storage.
-        std::optional<SharedMergeTree::TableObject> object = {};
+        /// The objects of the incarnation. Set before they are written.
+        Strings objects = {};
+    };
+
+    /// The request that has created the table, if its reply has arrived.
+    struct ConfirmedCreation
+    {
+        zkutil::ZooKeeperPtr keeper;
+        /// Before the request was sent, by the monotonic clock.
+        UInt64 begin_ns = 0;
     };
 
     /// What a `CREATE` has done so far. It lasts longer than a session, because the statement goes on in the next one.
@@ -319,13 +354,19 @@ private:
         std::optional<UnfinishedCreation> unfinished;
         /// The incarnation of the table that the statement has created itself, or empty.
         String created;
+        std::optional<ConfirmedCreation> confirmed;
+        /// The objects of attempts that Keeper has refused. Nobody has to wait for that before the end of the statement.
+        ThreadPoolCallbackRunnerLocal<void> removals;
     };
 
     /// `can_be_stopped`: there is a query that waits for the result, so `check_cancelled` can end it.
     void createOrJoin(
         const Definition & definition, CreationProgress & progress, const std::function<void()> & check_cancelled, bool can_be_stopped);
-    /// Returns also if another replica was faster.
-    void createTable(zkutil::ZooKeeper & keeper, const Definition & definition, CreationProgress & progress) const;
+    /// Writes the objects of a new table and looks for a lost one at the same path, all at once, and then creates the table in Keeper. Returns also
+    /// if another replica was faster. If the index has a table that Keeper does not know, nothing is created.
+    SharedMergeTree::RecoveryIndex createTable(
+        const zkutil::ZooKeeperPtr & keeper, const Definition & definition, CreationProgress & progress,
+        const std::function<SharedMergeTree::RecoveryIndex()> & read_index) const;
     /// After this the attempt cannot take effect any more, or it already has.
     void resolve(zkutil::ZooKeeper & keeper, const Definition & definition, CreationProgress & progress) const;
     /// Who uses the epoch that the name of this replica has. See "Is anybody alive under an epoch?" in `ARCHITECTURE.md`.

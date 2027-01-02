@@ -4,16 +4,21 @@
 #include <Core/UUID.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/IObjectStorage.h>
 #include <Disks/DiskObjectStorage/ObjectStorages/ObjectStorageIterator.h>
+#include <IO/SharedThreadPools.h>
 #include <IO/WriteBufferFromFileBase.h>
 #include <IO/WriteHelpers.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/Exception.h>
 #include <Common/Hex.h>
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/logger_useful.h>
+#include <Common/setThreadName.h>
+#include <Common/threadPoolCallbackRunner.h>
 
 #include <base/EnumReflection.h>
 
+#include <future>
 #include <mutex>
 
 #include "config.h"
@@ -168,7 +173,71 @@ VectorWithMemoryTracking<SharedMergeTreeRecoveryObjects::ListedObject> SharedMer
     return objects;
 }
 
+/// The jobs have copies of everything that they use, so nobody has to wait for them. But no request shall go on after its statement.
+class SharedMergeTreeRecoveryObjects::ReadAhead
+{
+public:
+    using Content = std::optional<String>;
+    using Names = VectorWithMemoryTracking<String>;
+
+    ReadAhead(const SharedMergeTreeRecoveryObjects & objects, const VectorWithMemoryTracking<ExpectedRead> & reads)
+    {
+        auto & pool = getIOThreadPool().get();
+        for (const auto & read : reads)
+            contents.emplace(read.name, scheduleFromThreadPoolUnsafe<Content>(
+                [objects, read] { return objects.requestContent(read.name, read.is_expected); }, pool, ThreadName::REMOTE_FS_READ_THREAD_POOL));
+        names = scheduleFromThreadPoolUnsafe<Names>([objects] { return objects.requestList(); }, pool, ThreadName::REMOTE_FS_READ_THREAD_POOL);
+    }
+
+    ~ReadAhead()
+    {
+        for (const auto & [_, content] : contents)
+            content.wait();
+        if (names.valid())
+            names.wait();
+    }
+
+    /// Nothing that can be waited for if it was not requested, or was taken already.
+    std::future<Content> takeContent(const String & name)
+    {
+        std::lock_guard lock(mutex);
+        const auto it = contents.find(name);
+        if (it == contents.end())
+            return {};
+        auto content = std::move(it->second);
+        contents.erase(it);
+        return content;
+    }
+
+    std::future<Names> takeNames()
+    {
+        std::lock_guard lock(mutex);
+        return std::exchange(names, {});
+    }
+
+private:
+    std::mutex mutex;
+    MapWithMemoryTracking<String, std::future<Content>> contents TSA_GUARDED_BY(mutex);
+    std::future<Names> names TSA_GUARDED_BY(mutex);
+};
+
+SharedMergeTreeRecoveryObjects SharedMergeTreeRecoveryObjects::readAhead(const VectorWithMemoryTracking<ExpectedRead> & reads) const
+{
+    chassert(!read_ahead);
+    auto result = *this;
+    result.read_ahead = std::make_shared<ReadAhead>(*this, reads);
+    return result;
+}
+
 VectorWithMemoryTracking<String> SharedMergeTreeRecoveryObjects::list() const
+{
+    if (read_ahead)
+        if (auto names = read_ahead->takeNames(); names.valid())
+            return names.get();
+    return requestList();
+}
+
+VectorWithMemoryTracking<String> SharedMergeTreeRecoveryObjects::requestList() const
 {
     VectorWithMemoryTracking<String> names;
     for (auto & object : listWithTimes())
@@ -208,6 +277,14 @@ bool SharedMergeTreeRecoveryObjects::remove(const VectorWithMemoryTracking<Strin
 
 std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const String & name, bool is_expected) const
 {
+    if (read_ahead)
+        if (auto content = read_ahead->takeContent(name); content.valid())
+            return content.get();
+    return requestContent(name, is_expected);
+}
+
+std::optional<String> SharedMergeTreeRecoveryObjects::requestContent(const String & name, bool is_expected) const
+{
     auto settings = read_settings;
     settings.enable_filesystem_cache = false;
 
@@ -230,7 +307,7 @@ std::optional<String> SharedMergeTreeRecoveryObjects::tryReadContent(const Strin
         /// It can be missing. But it can also have been written since this request, for example by another server that creates the same table,
         /// and then the error says nothing about the object that is there now.
         if (is_expected)
-            return tryReadContent(name, /*is_expected=*/ false);
+            return requestContent(name, /*is_expected=*/ false);
         /// States and deltas are deleted when a newer state has replaced them, also between these two requests.
         if (!storage->tryGetObjectMetadata(path, /*with_tags=*/ false))
             return {};

@@ -12,6 +12,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 function disable_failpoints()
 {
     $CLICKHOUSE_CLIENT -q "
+        SYSTEM DISABLE FAILPOINT smt_create_table_leaves_recovery_starting;
         SYSTEM DISABLE FAILPOINT smt_create_table_throw_before_recovery_is_on;
         SYSTEM DISABLE FAILPOINT smt_create_table_throw_before_recovery_starts;
     "
@@ -90,6 +91,8 @@ sql "DETACH TABLE t1; ATTACH TABLE t1; SYSTEM RESTART REPLICA t2; SELECT count()
 
 echo "-- CREATE fails before the first state counts, and before the table knows of it: nobody has joined, and the next one goes on"
 for step in starts is_on; do
+    # Only an older version creates the table before its first state is there.
+    sql "SYSTEM ENABLE FAILPOINT smt_create_table_leaves_recovery_starting"
     sql "SYSTEM ENABLE FAILPOINT smt_create_table_throw_before_recovery_$step"
     expect FAULT_INJECTED create "broken_$step" "broken_$step" 1 "$recovery"
     show_state "broken_$step"
@@ -102,6 +105,7 @@ for step in starts is_on; do
 done
 
 echo "-- such a table can also be dropped"
+sql "SYSTEM ENABLE FAILPOINT smt_create_table_leaves_recovery_starting"
 sql "SYSTEM ENABLE FAILPOINT smt_create_table_throw_before_recovery_starts"
 expect FAULT_INJECTED create short_lived short_lived 1 "$recovery"
 create short_lived short_lived 1 "$recovery"

@@ -124,7 +124,7 @@ void checkKnownFeatures(const VectorWithMemoryTracking<String> & features);
 struct Recovery
 {
     UInt64 generation = 0;
-    /// `off`, `starting` or `on`. While it is `starting`, nobody joins the table.
+    /// `off`, `starting` or `on`. While it is `starting`, nobody joins the table. Only older versions create a table like this.
     String state = "off";
     /// The object storage has the state of the table after this entry of the log.
     Int64 position = 0;

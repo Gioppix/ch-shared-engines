@@ -605,9 +605,23 @@ bool SharedMergeTreeKeeper::resolveCreate(zkutil::ZooKeeper & keeper, Creation &
     return created;
 }
 
-void SharedMergeTreeKeeper::createTable(zkutil::ZooKeeper & keeper, const LogEntry & create, Creation & creation) const
+void SharedMergeTreeKeeper::createTable(
+    zkutil::ZooKeeper & keeper, const LogEntry & create, Creation & creation, bool has_first_state) const
 {
-    sendCreation(keeper, prepareCreate(keeper, create, creation), creation);
+    sendCreation(keeper, prepareCreate(keeper, create, creation, has_first_state), creation);
+}
+
+Format SharedMergeTreeKeeper::makeFirstFormat(bool has_recovery)
+{
+    Format format;
+    if (has_recovery)
+        format.features.emplace_back(Format::recovery);
+    return format;
+}
+
+Recovery SharedMergeTreeKeeper::makeFirstRecovery(const LogEntry & create, bool has_first_state)
+{
+    return {.generation = 1, .state = has_first_state ? "on" : "starting", .position = 0, .id = create.id, .extensions = {}};
 }
 
 void SharedMergeTreeKeeper::sendCreation(zkutil::ZooKeeper & keeper, const Requests & ops, Creation & creation)
@@ -642,21 +656,15 @@ Requests SharedMergeTreeKeeper::preparePath(zkutil::ZooKeeper & keeper, const Cr
     return ops;
 }
 
-Requests SharedMergeTreeKeeper::prepareCreate(zkutil::ZooKeeper & keeper, const LogEntry & create, Creation & creation) const
+Requests SharedMergeTreeKeeper::prepareCreate(
+    zkutil::ZooKeeper & keeper, const LogEntry & create, Creation & creation, bool has_first_state) const
 {
     if (create.type != "create" || create.metadata_version != 0)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Expected a create entry at metadata version zero");
     auto data = serializeRecord(create);
     auto ops = preparePath(keeper, creation);
     persistent(ops, markerPath(), serializeRecord(marker));
-    Format format;
-    Recovery recovery;
-    if (has_recovery)
-    {
-        format.features.emplace_back(Format::recovery);
-        recovery = {.generation = 1, .state = "starting", .position = 0, .id = create.id, .extensions = {}};
-    }
-    persistent(ops, tablePath() + "/format", serializeRecord(format));
+    persistent(ops, tablePath() + "/format", serializeRecord(makeFirstFormat(has_recovery)));
     persistent(ops, metadataPath(), *create.metadata);
     persistent(ops, columnsPath(), *create.columns);
     for (const auto * dir : {"parts", "log", "block_numbers", "jobs", "attempts", "deduplication_hashes", "members", "epochs", "detached", "retired"})
@@ -665,7 +673,7 @@ Requests SharedMergeTreeKeeper::prepareCreate(zkutil::ZooKeeper & keeper, const 
     persistent(ops, tablePath() + "/cleaning", serializeRecord(Cleaning{}));
     persistent(ops, tablePath() + "/closed_epochs", serializeRecord(ClosedEpochs{}));
     closeFreshAuthor(ops, tablePath(), create);
-    persistent(ops, recoveryPath(), serializeRecord(recovery));
+    persistent(ops, recoveryPath(), serializeRecord(has_recovery ? makeFirstRecovery(create, has_first_state) : Recovery{}));
     persistent(ops, joinZooKeeperPath(marker.root, "tables", marker.incarnation), serializeRecord(registry));
     appendLog(ops, tablePath(), data);
     creation.state = Creation::State::Sent;

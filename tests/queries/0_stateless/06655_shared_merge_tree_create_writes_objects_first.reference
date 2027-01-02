@@ -1,0 +1,16 @@
+-- the recovery is on from the beginning
+on	0
+-- another statement is faster: this one deletes its objects, and joins the table with the rows of the other replica
+0
+[1,2]
+[1,2]
+Delete	3	0
+Upload	3	0
+-- the answer of Keeper is lost: the statement finds its table, and compares it like any other
+on	0
+S3PutObject	4
+S3GetObject	3
+S3HeadObject	1
+S3ListObjects	3
+S3DeleteObjects	0
+3

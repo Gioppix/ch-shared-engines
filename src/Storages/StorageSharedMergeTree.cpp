@@ -249,14 +249,15 @@ StorageSharedMergeTree::StorageSharedMergeTree(
         getContext(), table_id_, getIdentity(zookeeper_info, table_id_, getContext()),
         SharedMergeTreeSession::Callbacks
         {
-            .check_table = [this](const auto & table, auto check) { checkTable(table, check); },
+            .check_table = [this](const auto & table, auto check, const auto * start) { checkTable(table, check, start); },
             .check_object_storage = [this](const auto & table) { checkObjectStorage(table); },
             .get_recovery_objects = [this](const auto & incarnation) { return getRecoveryObjects(incarnation); },
             .get_recovery_index = [this](const auto & path) { return getRecoveryIndex(path); },
-            .check_recovery = [this](auto & keeper, const auto & table, Int64 marker_czxid)
+            .check_recovery = [this](auto & keeper, const auto & table, Int64 marker_czxid, const auto * start)
             {
-                return recovery->check(keeper, table, marker_czxid);
+                return recovery->check(keeper, table, marker_czxid, start);
             },
+            .write_index_entry = [this](const auto & incarnation) { recovery->writeIndexEntry(zookeeper_info.path, incarnation); },
             .prove_keeper = [this](const auto & keeper, const auto & table, const auto & check_cancelled)
             {
                 return proveKeeper(keeper, table, check_cancelled);
@@ -459,47 +460,49 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     definition.token_window = (*getSettings())[MergeTreeSetting::replicated_deduplication_window];
     definition.create_query = create_query_without_secrets;
     definition.has_recovery = (*getSettings())[MergeTreeSetting::shared_merge_tree_recovery_period_seconds] != 0;
-    definition.write_table_object = [this, storage, has_recovery = definition.has_recovery](const TableObject & object)
+    definition.check_recovery_is_possible = [this](const String & incarnation)
     {
-        if (has_recovery)
+        /// Not before: the table can exist already, without recovery.
+        checkLifetimeWithRecovery(*getSettings());
+        try
         {
-            /// Not before: the table can exist already, without recovery.
-            checkLifetimeWithRecovery(*getSettings());
-            try
-            {
-                getRecoveryObjects(object.incarnation).checkConditionalWritesOnce();
-            }
-            catch (Exception & e)
-            {
-                e.addMessage("while checking whether the table can be recovered from the object storage. "
-                    "With `shared_merge_tree_recovery_period_seconds = 0` it is created without this");
-                throw;
-            }
+            getRecoveryObjects(incarnation).checkConditionalWritesOnce();
         }
-
+        catch (Exception & e)
+        {
+            e.addMessage("while checking whether the table can be recovered from the object storage. "
+                "With `shared_merge_tree_recovery_period_seconds = 0` it is created without this");
+            throw;
+        }
+    };
+    definition.write_table_object = [this, storage](const TableObject & object)
+    {
         auto out = storage->writeObject(
             StoredObject(getObjectPath(fmt::format("recovery/{}/table", object.incarnation))),
             WriteMode::Rewrite, /*attributes=*/ {}, DBMS_DEFAULT_BUFFER_SIZE, getContext()->getWriteSettings());
         writeString(serializeRecord(object), *out);
         out->finalize();
     };
-    definition.remove_table_object = [this, storage](const TableObject & object)
+    definition.remove_objects = [this, storage](const String & incarnation, const Strings & names)
     {
-        const auto path = getObjectPath(fmt::format("recovery/{}/table", object.incarnation));
+        StoredObjects objects;
+        for (const auto & name : names)
+            objects.emplace_back(getObjectPath(fmt::format("recovery/{}/{}", incarnation, name)));
         try
         {
-            SharedMergeTree::removeObjects(storage, {StoredObject(path)});
+            SharedMergeTree::removeObjects(storage, objects);
         }
         catch (...)
         {
-            /// It does no harm: nothing refers to this incarnation.
-            tryLogCurrentException(log, fmt::format("Cannot remove the object {} of a table that was not created", path));
+            /// They do no harm: nothing refers to this incarnation.
+            tryLogCurrentException(log, fmt::format("Cannot remove the objects of the table {} that was not created", incarnation));
         }
     };
     return definition;
 }
 
-void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & table) const
+void StorageSharedMergeTree::checkObjectStorage(
+    const SharedMergeTreeKeeper & table, const SharedMergeTreeSession::ComparisonStart * start) const
 {
     const auto & marker = table.getMarker();
     const auto & registry = table.getRegistry();
@@ -517,9 +520,14 @@ void StorageSharedMergeTree::checkObjectStorage(const SharedMergeTreeKeeper & ta
         LOG_WARNING(log, "The table at {} was created with the object storage at {}, but the disk {} uses {}. Both must be the same service",
             zookeeper_info.path, registry.endpoint, overlay_disk->getName(), storage->getDescription());
 
+    /// The statement has just written the object itself.
+    if (start && !start->objects)
+        return;
+
     /// The names can be equal in two different services, so compare what is stored there.
     const auto path = getObjectPath(fmt::format("recovery/{}/table", marker.incarnation));
-    const auto object = getRecoveryObjects(marker.incarnation).tryRead<TableObject>("table", /*is_expected=*/ true);
+    const auto objects = start ? *start->objects : getRecoveryObjects(marker.incarnation);
+    const auto object = objects.tryRead<TableObject>("table", /*is_expected=*/ true);
     if (!object)
     {
         /// Of a table that was dropped and cleaned, this is what is left.
@@ -549,9 +557,11 @@ void StorageSharedMergeTree::checkLifetimeWithRecovery(const MergeTreeSettings &
             seconds, min_seconds);
 }
 
-void StorageSharedMergeTree::checkTable(const SharedMergeTreeKeeper::OpenResult & table, SharedMergeTreeSession::StructureCheck check) const
+void StorageSharedMergeTree::checkTable(
+    const SharedMergeTreeKeeper::OpenResult & table, SharedMergeTreeSession::StructureCheck check,
+    const SharedMergeTreeSession::ComparisonStart * start) const
 {
-    checkObjectStorage(*table.table);
+    checkObjectStorage(*table.table, start);
 
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
 

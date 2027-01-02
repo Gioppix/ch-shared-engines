@@ -9,9 +9,10 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_create_table_pause_before_recovery_starts"' EXIT
+trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_create_table_leaves_recovery_starting;
+    SYSTEM DISABLE FAILPOINT smt_create_table_pause_before_recovery_starts"' EXIT
 
-# CREATE of a table with recovery sends its requests to the object storage one after the other, so each of them makes it slower.
+# The requests that CREATE of a table with recovery sends to the object storage.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX"
 
@@ -26,16 +27,26 @@ function create()
         SETTINGS storage_policy = 's3_cache', shared_merge_tree_recovery_period_seconds = ${3:-30}" "${@:4}"
 }
 
-echo "-- requests of a CREATE, if it is not the first one of the server"
+function show_requests()
+{
+    sql "SYSTEM FLUSH LOGS query_log"
+    sql "SELECT arrayJoin(['S3PutObject', 'S3GetObject', 'S3HeadObject', 'S3ListObjects', 'S3DeleteObjects']) AS event, ProfileEvents[event]
+        FROM system.query_log
+        WHERE current_database = currentDatabase() AND event_date >= yesterday() AND query_id = '$1' AND type = 'QueryFinish'"
+}
+
+echo "-- requests of a CREATE, if it is not the first one of the server: nothing that it has written itself is read"
 create first 1
 id="$CLICKHOUSE_TEST_UNIQUE_NAME-$RANDOM$RANDOM"
 create next 1 30 --query_id "$id"
-sql "SYSTEM FLUSH LOGS query_log"
-sql "SELECT arrayJoin(['S3PutObject', 'S3GetObject', 'S3HeadObject', 'S3ListObjects', 'S3DeleteObjects']) AS event, ProfileEvents[event]
-    FROM system.query_log
-    WHERE current_database = currentDatabase() AND event_date >= yesterday() AND query_id = '$id' AND type = 'QueryFinish'"
+show_requests "$id"
 
-echo "-- three replicas are created at once: each statement looks for the first state, which another one is about to write"
+echo "-- of a further replica"
+id="$CLICKHOUSE_TEST_UNIQUE_NAME-$RANDOM$RANDOM"
+create next 2 30 --query_id "$id"
+show_requests "$id"
+
+echo "-- three replicas are created at once: two of the statements find that another one was faster"
 for i in {1..8}; do
     for replica in 1 2 3; do
         create "at_once_$i" "$replica" &
@@ -44,7 +55,8 @@ for i in {1..8}; do
 done
 sql "SELECT count(), sum(is_readonly), min(total_replicas) FROM system.replicas WHERE database = currentDatabase() AND table LIKE 'at\\_once\\_%'"
 
-echo "-- another replica is faster with the first state, and has rows already"
+echo "-- a table that an older version has left without its first state: another replica is faster with it, and has rows already"
+sql "SYSTEM ENABLE FAILPOINT smt_create_table_leaves_recovery_starting"
 sql "SYSTEM ENABLE FAILPOINT smt_create_table_pause_before_recovery_starts"
 create t 1 1 &
 sql "SYSTEM WAIT FAILPOINT smt_create_table_pause_before_recovery_starts PAUSE"
