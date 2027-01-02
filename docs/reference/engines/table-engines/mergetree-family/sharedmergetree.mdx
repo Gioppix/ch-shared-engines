@@ -110,7 +110,7 @@ The mutations of a partition run one after the other. If one fails, it is tried 
 
 **If existing values cannot be converted to the new type, the mutation of this `MODIFY COLUMN` never ends.** The column cannot be read in these parts, and later statements wait or are refused. Examples are a text that is no number, `NULL` inside an `Array` or a `Tuple`, and a column that is not `Nullable` any more and whose `DEFAULT` reads another column, even if no value is `NULL`. `MergeTree` has the same limits. Nothing is lost: run `KILL MUTATION` for this `ALTER`, and then `MODIFY COLUMN` back to the old type. For the last example, first run `UPDATE n = k + 100 WHERE n IS NULL`, then change the type with a constant `DEFAULT`, and then set the one that you want.
 
-**If you stop a `CLEAR COLUMN` with `KILL MUTATION`, a `MATERIALIZED` column that is calculated from the cleared one can keep its old values.** That happens if a merge was faster than the mutation: the merge has cleared the column already, but only the mutation calculates the other one again. Neither a later merge nor `OPTIMIZE TABLE ... FINAL` corrects it. Run `ALTER TABLE ... MATERIALIZE COLUMN` for each such column, and let it finish. It calculates the column again in all rows, or with `IN PARTITION` in those of one partition, and leaves the cleared one as it is. Do not repeat the `CLEAR COLUMN` for this, because it also clears the values that are still there and those that were inserted since. The values that the merge has cleared do not come back.
+**If you stop a `CLEAR COLUMN` with `KILL MUTATION`, a `MATERIALIZED` column that is calculated from the cleared one can keep its old values.** That happens if a merge was faster than the mutation: the merge has cleared the column already, but only the mutation calculates the other one again. Neither a later merge nor `OPTIMIZE TABLE ... FINAL` corrects it. Run `ALTER TABLE ... MATERIALIZE COLUMN` for each such column, and let it finish. If another `MATERIALIZED` column is calculated from such a column, it needs a statement of its own after that, because the first one does not calculate it again. So begin with the column that reads the cleared one. It calculates the column again in all rows, or with `IN PARTITION` in those of one partition, and leaves the cleared one as it is. Do not repeat the `CLEAR COLUMN` for this, because it also clears the values that are still there and those that were inserted since. The values that the merge has cleared do not come back.
 
 ### What an ALTER waits for {#what-an-alter-waits-for}
 
@@ -372,7 +372,7 @@ The settings `max_table_size_rows`, `max_table_size_bytes_compressed` and `max_t
 
 ## Recover tables after ClickHouse Keeper has lost its data {#recover-tables}
 
-Only ClickHouse Keeper knows which objects belong to a table. If it loses its data, because all of its disks are gone or because it was restored from an older snapshot, the objects alone are of no use. So a table also writes this list to the object storage, every 30 seconds if something has changed. The setting `shared_merge_tree_recovery_period_seconds` changes this time:
+Only ClickHouse Keeper knows which objects belong to a table. If it loses its data, because all of its disks are gone or because it was restored from an older snapshot, the objects alone are of no use. So a table also writes this list to the object storage, about every 30 seconds if something has changed. The setting `shared_merge_tree_recovery_period_seconds` changes this time:
 
 ```sql
 CREATE TABLE events (time DateTime, user_id UInt64, message String)
@@ -400,8 +400,8 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10;
 
 | Before the loss | After the recovery |
 |---|---|
-| Rows that were inserted earlier than about the last period | They are in the table |
-| Inserts of about the last period, also if the client got no error | They are [detached parts](#unconfirmed-inserts), and come back only when you attach them |
+| Rows that were inserted earlier than about the last minute | They are in the table |
+| Inserts of up to about the last minute, also if the client got no error | They are [detached parts](#unconfirmed-inserts), and come back only when you attach them |
 | Other statements that have returned without an error | They stay done |
 | A statement that was still running | It is done or not. A lost `ALTER` has to be repeated |
 | Mutations that were not done | They go on |
