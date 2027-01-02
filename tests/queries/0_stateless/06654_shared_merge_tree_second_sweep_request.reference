@@ -1,0 +1,7 @@
+1
+1
+0
+-- the sweep of the first request cannot delete the objects, and waits
+-- an object that is not in its list, and the second request
+0
+3	6
