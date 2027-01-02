@@ -103,3 +103,22 @@ show_parts 3
 sql "SYSTEM STOP MERGES r2"
 sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
 wait_for_merge 3
+
+echo "-- an OPTIMIZE of this server has the parts, and is cancelled"
+prepare 5
+# Until the OPTIMIZE has its job, the merges in the background cannot take the parts.
+sql "SYSTEM ENABLE FAILPOINT smt_merge_selecting_task_reach_memory_limit"
+sql "SYSTEM START MERGES r1"
+wait_for_look
+sql "SYSTEM ENABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
+query_id="$CLICKHOUSE_DATABASE-optimize"
+$CLICKHOUSE_CLIENT --query_id "$query_id" -q "OPTIMIZE TABLE r1 PARTITION 5" > /dev/null 2>&1 &
+wait_for "SELECT count() FROM system.merges WHERE database = currentDatabase() AND table = 'r1'"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_selecting_task_reach_memory_limit"
+sql "INSERT INTO r1 SELECT 4, 2"
+wait_for_look
+show_parts 5
+sql "KILL QUERY WHERE query_id = '$query_id' FORMAT Null"
+sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
+wait
+wait_for_merge 5

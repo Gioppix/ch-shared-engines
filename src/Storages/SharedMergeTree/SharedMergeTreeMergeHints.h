@@ -35,7 +35,8 @@ public:
     bool isPostponed(const String & part_name, UInt64 now) const;
     /// Whether Keeper has said a moment ago that nothing of this kind can be done there.
     bool isPartitionPostponed(const String & partition_id, UInt64 now, Work work) const;
-    /// Whether anything is held back only for some time. What a merge of this server holds back does not count, because its end wakes the table.
+    /// Whether anything is held back now. That includes the parts of own merges: nobody wakes the table when an `OPTIMIZE` was cancelled, and a
+    /// merge in the background wakes it a moment before its parts are free again.
     bool hasPostponed(UInt64 now) const;
     void removeExpired(UInt64 now);
 
