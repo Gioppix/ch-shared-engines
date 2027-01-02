@@ -1,0 +1,31 @@
+-- CoalescingMergeTree: the joined row has the block number of the first one
+(NOT_IMPLEMENTED)
+1	1	2
+2	2	2
+1	1	3
+2
+-- TTL ... GROUP BY
+(NOT_IMPLEMENTED)
+1	2020-01-01 00:00:00	11
+-- such a TTL comes while an update is not applied yet, one runs, and one waits for its lock
+(METADATA_MISMATCH)
+(NOT_IMPLEMENTED)
+13
+1	13
+-- DEDUPLICATE compares the updated values, whatever the setting says
+1	1	0
+1	2	0
+2	2	0
+-- and waits for an update with a lower block number
+(CANNOT_ASSIGN_OPTIMIZE)
+1	1	0
+1	2	0
+1	3	0
+2	2	5
+-- but not for a mutation that comes before an update
+(CANNOT_ASSIGN_OPTIMIZE)
+1	2	0
+1	2	0
+-- CLEANUP leaves a row that is not deleted any more
+1	1	0
+3	1	0

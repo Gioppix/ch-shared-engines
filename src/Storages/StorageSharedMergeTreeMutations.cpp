@@ -270,6 +270,25 @@ void StorageSharedMergeTree::checkTTLsReadNoUpdatedColumn(const StorageInMemoryM
             fmt::join(updated_columns, ", "));
 }
 
+std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightweightUpdate() const
+{
+    if (auto supports = MergeTreeData::supportsLightweightUpdate(); !supports)
+        return supports;
+    return checkMergesJoinNoRows(*getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ false));
+}
+
+/// A patch finds its rows by `_block_number` and `_block_offset`. If a merge makes one row of several, it has the numbers of one of them. A patch
+/// that is committed while such a merge runs would change the joined row, or find no row at all.
+std::expected<void, PreformattedMessage> StorageSharedMergeTree::checkMergesJoinNoRows(const StorageInMemoryMetadata & metadata) const
+{
+    const bool is_coalescing = merging_params.mode == MergingParams::Coalescing;
+    if (!is_coalescing && !metadata.hasAnyGroupByTTL())
+        return {};
+    return std::unexpected(PreformattedMessage::create(
+        "Lightweight updates are not supported for tables with {}, because its merges make one row of several",
+        is_coalescing ? "the CoalescingMergeTree engine" : "TTL ... GROUP BY"));
+}
+
 /// A new update of such a column is refused, but the TTL can be younger than the update. If a merge that did not apply the patch has calculated
 /// its bounds, they are from the old values, and all rows would be deleted by them.
 bool StorageSharedMergeTree::haveInputsOfTTL(const DataPartsVector & patches, const StorageInMemoryMetadata & metadata) const

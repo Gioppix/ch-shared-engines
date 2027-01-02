@@ -128,6 +128,7 @@ public:
     bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata, DataTTLKind kind) const override;
     bool haveInputsOfTTL(const DataPartsVector & patches, const StorageInMemoryMetadata & metadata) const override;
     bool isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const override;
+    std::expected<void, PreformattedMessage> supportsLightweightUpdate() const override;
     UInt64 getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const override;
     bool keepsDerivedDataExact() const override { return true; }
 
@@ -389,6 +390,7 @@ private:
         const SharedMergeTreeSession::JoinedPtr & joined, const MutationCommands & commands, const ContextPtr & query_context, size_t failed_tries,
         const CheckCancelled & check_cancelled);
     static void checkTTLsReadNoUpdatedColumn(const StorageInMemoryMetadata & metadata, const NameSet & updated_columns);
+    std::expected<void, PreformattedMessage> checkMergesJoinNoRows(const StorageInMemoryMetadata & metadata) const;
     /// Waits for the mutations that this replica knows, or throws because of them. Returns false if there was nothing to wait for.
     using WaitForMutations = std::function<bool()>;
     /// Commits the mutation and returns the number of its log entry. With `schema`, it is the mutation of an `ALTER`, and the same entry
@@ -550,9 +552,10 @@ private:
     MergeCandidates readMergeCandidates(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
         bool in_schedule_pool, bool for_mutations = false) const;
-    /// The patch parts that a merge of these parts applies. Not all that are there, but all up to the version that its result gets. Without a
-    /// value if one of them is not open yet.
-    std::expected<DataPartsVector, PreformattedMessage> choosePatchesForMerge(const MergeCandidates & candidates, const PartsRange & range) const;
+    /// The patch parts that a merge of these parts applies. Not all that are there, but all up to the version that its result gets, and all up
+    /// to `required_version`. Without a value if one of them cannot be applied yet.
+    std::expected<DataPartsVector, PreformattedMessage> choosePatchesForMerge(
+        const MergeCandidates & candidates, const PartsRange & range, Int64 required_version) const;
     /// The structure can be newer than the mutations of the predicate.
     MergeCandidates tryReadMergeCandidates(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
@@ -562,11 +565,15 @@ private:
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
 
     using ChooseParts = std::function<std::expected<MergeSelectorChoices, SelectMergeFailure>(const MergeCandidates & candidates)>;
+    /// For a merge with `DEDUPLICATE` or `CLEANUP`: the newest version of the patch parts that it cannot leave out. It removes rows because of
+    /// their values, so with old values a row would go that is not a duplicate, or not deleted, any more. `is_final`: it merges the whole
+    /// partition.
+    using GetRequiredPatchVersion = std::function<Int64(const MergeCandidates & candidates, bool is_final)>;
     /// Assigns a merge of the chosen parts to this replica. The result has no assignment if another job was assigned in the
     /// partition at the same moment. Then the parts have to be selected again.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectMerge(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
-        const CheckCancelled & check_cancelled, bool in_schedule_pool);
+        const CheckCancelled & check_cancelled, bool in_schedule_pool, const GetRequiredPatchVersion & get_required_patch_version = {});
     /// What `OPTIMIZE` asks for.
     struct OptimizeOptions
     {

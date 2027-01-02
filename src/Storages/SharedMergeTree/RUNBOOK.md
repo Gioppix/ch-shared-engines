@@ -132,7 +132,7 @@ No server removes an entry that a replica or the object storage still needs, so 
 
 | The message says | What to do |
 |---|---|
-| "nevertheless" | the `ALTER` or the mutation is committed. Do not repeat it |
+| "nevertheless" | the `ALTER`, the mutation or the lightweight `UPDATE` is committed. Do not repeat it |
 | "Run the statement again for the rest", "were removed before the error" or "were detached before the error" | look first whether old rows are still there. If they are, repeat it. **It also takes out what was inserted since.** `TRUNCATE`, `DROP PARTITION ALL` and `DETACH PARTITION ALL` go from one partition to the next, and have stopped on the way |
 | "were attached before the error, do not attach them again" | attach only the other partitions |
 | "parts were attached before", or any error of `ATTACH PARTITION` without `FROM` | repeat it. Each detached part has a commit of its own, and only the ones that are still detached are attached |

@@ -30,6 +30,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int ABORTED;
+    extern const int NOT_IMPLEMENTED;
     extern const int SUPPORT_IS_DISABLED;
     extern const int TABLE_IS_READ_ONLY;
 }
@@ -210,13 +211,20 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     if (!beginStatement(joined, query_context, check_cancelled))
         return QueryPipeline{};
     const auto & table = *joined->table;
+    /// An `ALTER` can have changed the TTL since the last look.
+    auto check_metadata = [&](const StorageInMemoryMetadata & metadata)
+    {
+        if (auto result = checkMergesJoinNoRows(metadata); !result)
+            throw Exception(std::move(result.error()), ErrorCodes::NOT_IMPLEMENTED);
+        checkTTLsReadNoUpdatedColumn(metadata, commands.getAllUpdatedColumns());
+    };
     /// The feature cannot be taken away again and shuts out servers of an older version. So a statement that is refused or has nothing to
     /// change must not add it. The same is checked again below, under the lock.
     if (!table.hasLightweightUpdates(*joined->keeper))
     {
         updater->waitForHead(joined, check_cancelled);
         const auto metadata = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
-        checkTTLsReadNoUpdatedColumn(*metadata, commands.getAllUpdatedColumns());
+        check_metadata(*metadata);
         if (getPartitionsToMutate(table.readMutations(*joined->keeper), commands, query_context, /*commands_run_in_background=*/ false).empty())
         {
             SharedMergeTreeDatabaseEntry::markWithoutCommit(query_context->getOnClusterEntry(), *session);
@@ -233,7 +241,7 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     updater->waitForHead(joined, check_cancelled);
     const auto metadata_handle = getInMemoryMetadataPtr(query_context, /*bypass_metadata_cache=*/ true);
     holder.metadata_snapshot = metadata_handle;
-    checkTTLsReadNoUpdatedColumn(*holder.metadata_snapshot, commands.getAllUpdatedColumns());
+    check_metadata(*holder.metadata_snapshot);
     FailPointInjection::pauseFailPoint(FailPoints::smt_update_pause_before_block_number);
     /// Before the block numbers, see below.
     const auto view = table.readMutations(*joined->keeper);
