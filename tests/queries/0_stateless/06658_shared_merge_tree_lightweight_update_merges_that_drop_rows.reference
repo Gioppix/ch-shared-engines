@@ -7,6 +7,11 @@
 -- TTL ... GROUP BY
 (NOT_IMPLEMENTED)
 1	2020-01-01 00:00:00	11
+-- ReplacingMergeTree: a merge chooses the row by its version
+(CANNOT_UPDATE_COLUMN)
+1	2	b
+1	2	b
+1	2	c
 -- such a TTL comes while an update is not applied yet, one runs, and one waits for its lock
 (METADATA_MISMATCH)
 (NOT_IMPLEMENTED)
@@ -30,5 +35,6 @@
 1	2	0
 1	2	0
 -- CLEANUP leaves a row that is not deleted any more
+(CANNOT_UPDATE_COLUMN)
 1	1	0
 3	1	0

@@ -391,6 +391,7 @@ private:
         const CheckCancelled & check_cancelled);
     static void checkTTLsReadNoUpdatedColumn(const StorageInMemoryMetadata & metadata, const NameSet & updated_columns);
     std::expected<void, PreformattedMessage> checkMergesJoinNoRows(const StorageInMemoryMetadata & metadata) const;
+    void checkMergesReadNoUpdatedColumn(const StorageInMemoryMetadata & metadata, const NameSet & updated_columns) const;
     /// Waits for the mutations that this replica knows, or throws because of them. Returns false if there was nothing to wait for.
     using WaitForMutations = std::function<bool()>;
     /// Commits the mutation and returns the number of its log entry. With `schema`, it is the mutation of an `ALTER`, and the same entry

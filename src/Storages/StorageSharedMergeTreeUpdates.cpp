@@ -216,6 +216,7 @@ std::optional<QueryPipeline> StorageSharedMergeTree::tryStartLightweightUpdate(
     {
         if (auto result = checkMergesJoinNoRows(metadata); !result)
             throw Exception(std::move(result.error()), ErrorCodes::NOT_IMPLEMENTED);
+        checkMergesReadNoUpdatedColumn(metadata, commands.getAllUpdatedColumns());
         checkTTLsReadNoUpdatedColumn(metadata, commands.getAllUpdatedColumns());
     };
     /// The feature cannot be taken away again and shuts out servers of an older version. So a statement that is refused or has nothing to

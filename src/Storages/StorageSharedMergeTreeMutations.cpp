@@ -25,6 +25,7 @@
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/ZooKeeper/ZooKeeperWithFaultInjection.h>
 #include <Common/logger_useful.h>
+#include <Common/quoteString.h>
 
 #include <fmt/ranges.h>
 
@@ -55,6 +56,7 @@ namespace FailPoints
 
 namespace MergeTreeSetting
 {
+    extern const MergeTreeSettingsBool allow_experimental_replacing_merge_with_cleanup;
     extern const MergeTreeSettingsBool count_affected_rows_in_mutations;
     extern const MergeTreeSettingsUInt64 finished_mutations_to_keep;
     extern const MergeTreeSettingsSeconds lock_acquire_timeout_for_background_operations;
@@ -288,6 +290,26 @@ std::expected<void, PreformattedMessage> StorageSharedMergeTree::checkMergesJoin
     return std::unexpected(PreformattedMessage::create(
         "Lightweight updates are not supported for tables with {}, because its merges make one row of several",
         is_coalescing ? "the CoalescingMergeTree engine" : "TTL ... GROUP BY"));
+}
+
+/// A merge of a `Replacing` table chooses one row of several by the version. One that runs already compares the version from before the update, so it
+/// can remove the row that is the newest one for readers since. With `CLEANUP` the same holds for the mark of deleted rows.
+void StorageSharedMergeTree::checkMergesReadNoUpdatedColumn(const StorageInMemoryMetadata & metadata, const NameSet & updated_columns) const
+{
+    if (merging_params.mode != MergingParams::Replacing)
+        return;
+    const ChangedColumns changed{metadata.getColumns(), updated_columns};
+    auto check = [&](const String & name)
+    {
+        const auto column = metadata.getColumns().tryGetColumnOrSubcolumn(GetColumnsOptions::All, name);
+        if (column && changed.contains(column->getNameInStorage()))
+            throw Exception(ErrorCodes::CANNOT_UPDATE_COLUMN,
+                "Cannot execute a lightweight update of columns {}, because merges choose rows by the column {}. "
+                "Use ALTER TABLE ... UPDATE with alter_update_mode = 'heavy' instead", fmt::join(updated_columns, ", "), backQuote(name));
+    };
+    check(merging_params.version_column);
+    if ((*getSettings())[MergeTreeSetting::allow_experimental_replacing_merge_with_cleanup])
+        check(merging_params.is_deleted_column);
 }
 
 /// A new update of such a column is refused, but the TTL can be younger than the update. If a merge that did not apply the patch has calculated

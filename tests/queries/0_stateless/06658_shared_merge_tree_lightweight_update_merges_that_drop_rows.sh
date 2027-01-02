@@ -70,6 +70,21 @@ sql "INSERT INTO ttl VALUES (1, '2020-01-01 00:00:00', 1)"
 sql "INSERT INTO ttl VALUES (1, '2020-01-01 00:00:00', 10)"
 update_during_merge ttl "UPDATE ttl SET a = a + 1 WHERE k = 1"
 
+echo "-- ReplacingMergeTree: a merge chooses the row by its version"
+sql "CREATE TABLE replaced (k UInt64, version UInt64, s String) ENGINE = SharedReplacingMergeTree('$path/replaced', '1', version) ORDER BY k SETTINGS $settings"
+sql "INSERT INTO replaced VALUES (1, 1, 'a')"
+sql "INSERT INTO replaced VALUES (1, 2, 'b')"
+sql "SYSTEM ENABLE FAILPOINT smt_merge_pause_before_commit"
+sql "OPTIMIZE TABLE replaced FINAL" &
+wait_failpoint smt_merge_pause_before_commit
+try "UPDATE replaced SET version = 10 WHERE s = 'a'"
+sql "SELECT * FROM replaced FINAL"
+sql "SYSTEM DISABLE FAILPOINT smt_merge_pause_before_commit"
+wait
+sql "SELECT * FROM replaced FINAL"
+sql "UPDATE replaced SET s = 'c' WHERE k = 1"
+sql "SELECT * FROM replaced FINAL"
+
 echo "-- such a TTL comes while an update is not applied yet, one runs, and one waits for its lock"
 sql "CREATE TABLE later (k UInt64, d DateTime, a UInt64) ENGINE = SharedMergeTree('$path/later', '1') ORDER BY k
     SETTINGS $settings, apply_patches_on_merge = 0"
@@ -128,11 +143,13 @@ sql "SELECT * FROM mutated SETTINGS apply_mutations_on_fly = 1"
 
 echo "-- CLEANUP leaves a row that is not deleted any more"
 sql "CREATE TABLE cleaned (k UInt64, version UInt64, is_deleted UInt8) ENGINE = SharedReplacingMergeTree('$path/cleaned', '1', version, is_deleted) ORDER BY k
-    SETTINGS $settings, apply_patches_on_merge = 0, allow_experimental_replacing_merge_with_cleanup = 1"
+    SETTINGS $settings, apply_patches_on_merge = 0"
 sql "INSERT INTO cleaned VALUES (1, 1, 1), (2, 1, 1)"
 sql "UPDATE cleaned SET is_deleted = 0 WHERE k = 1"
+sql "ALTER TABLE cleaned MODIFY SETTING allow_experimental_replacing_merge_with_cleanup = 1"
+try "UPDATE cleaned SET is_deleted = 0 WHERE k = 2"
 sql "INSERT INTO cleaned VALUES (3, 1, 0)"
 sql "OPTIMIZE TABLE cleaned FINAL CLEANUP"
 sql "SELECT * FROM cleaned ORDER BY ALL"
 
-for table in coalescing ttl later duplicates cleaned; do sql "SYSTEM STOP MERGES $table"; done
+for table in coalescing ttl replaced later duplicates cleaned; do sql "SYSTEM STOP MERGES $table"; done
