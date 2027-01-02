@@ -809,9 +809,9 @@ def test_keeper_is_too_old():
         cluster.start_zookeeper_nodes(keepers)
         cluster.wait_zookeeper_nodes_to_start(keepers)
 
-    def create(table):
+    def create(table, shard):
         return (
-            f"CREATE TABLE {table} (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/5e0c7a14-2d8b-4f36-9b1e-c83f6a7d2e95/{table}', '{{replica}}') "
+            f"CREATE TABLE {table} (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/5e0c7a14-2d8b-4f36-9b1e-c83f6a7d2e95/{shard}', '{{replica}}') "
             "ORDER BY k SETTINGS storage_policy = 's3', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
         )
 
@@ -821,7 +821,7 @@ def test_keeper_is_too_old():
         assert node.query(query) == "1\n"
 
     for node in (node1, node2):
-        node.query(create("refused"))
+        node.query(create("refused", "s1"))
     node1.query("INSERT INTO refused VALUES (1)")
     node2.query("SYSTEM SYNC REPLICA refused")
 
@@ -833,7 +833,7 @@ def test_keeper_is_too_old():
         for statement in ("SELECT * FROM refused", "INSERT INTO refused VALUES (2)"):
             error = node.query_and_get_error(statement)
             assert "TABLE_IS_READ_ONLY" in error and reason in error
-        error = node.query_and_get_error(create("another"))
+        error = node.query_and_get_error(create("another", "s2"))
         assert "SUPPORT_IS_DISABLED" in error and reason in error
 
     turn_flag(True)
