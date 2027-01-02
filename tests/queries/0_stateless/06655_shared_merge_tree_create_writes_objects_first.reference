@@ -14,3 +14,7 @@ S3HeadObject	1
 S3ListObjects	3
 S3DeleteObjects	0
 3
+-- before the join, somebody has marked the table as recovered in another Keeper: the join is refused, and the next look compares and says why
+(TABLE_IS_READ_ONLY)
+Cannot create a replica of the table
+4

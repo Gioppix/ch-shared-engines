@@ -354,6 +354,7 @@ private:
         std::optional<UnfinishedCreation> unfinished;
         /// The incarnation of the table that the statement has created itself, or empty.
         String created;
+        /// Empty again after the first try to join the table.
         std::optional<ConfirmedCreation> confirmed;
         /// The objects of attempts that Keeper has refused. Nobody has to wait for that before the end of the statement.
         ThreadPoolCallbackRunnerLocal<void> removals;

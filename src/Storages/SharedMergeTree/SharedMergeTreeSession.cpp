@@ -605,13 +605,15 @@ void SharedMergeTreeSession::createOrJoin(
 
         /// In this session, Keeper cannot start with an older copy of its data. And nobody has known the table before the request was sent, so nobody
         /// can have begun to recover it before that. If somebody has moved the position since, it is compared like any other table.
+        /// Only once: if the join is refused, for example because the table was replaced in another Keeper, the comparison has to find out why.
         const auto incarnation = opened.table->getMarker().incarnation;
-        const bool is_new = progress.confirmed && progress.confirmed->keeper == keeper && progress.created == incarnation
+        const auto confirmed = std::exchange(progress.confirmed, std::nullopt);
+        const bool is_new = confirmed && confirmed->keeper == keeper && progress.created == incarnation
             && opened.recovery_version == 0 && opened.recovery.state != "starting";
         std::optional<ComparisonStart> start;
         if (is_new)
             start.emplace(ComparisonStart{
-                .recovery = opened.recovery, .recovery_version = opened.recovery_version, .look_ns = progress.confirmed->begin_ns, .objects = {}});
+                .recovery = opened.recovery, .recovery_version = opened.recovery_version, .look_ns = confirmed->begin_ns, .objects = {}});
         else if (opened.recovery.state == "on")
         {
             const UInt64 now_ns = clock_gettime_ns();
@@ -771,9 +773,11 @@ RecoveryIndex SharedMergeTreeSession::createTable(
 
     if (definition.has_recovery)
         definition.check_recovery_is_possible(marker.incarnation);
-    unfinished->objects = {"table"};
+    /// In this order they are deleted if the storage does not delete them at once. `start-1` must not be left alone: a table that was cleaned
+    /// without a decision about its end leaves the same.
     if (has_first_state)
-        unfinished->objects.insert(unfinished->objects.end(), {first_name, start_name});
+        unfinished->objects = {start_name, first_name};
+    unfinished->objects.emplace_back("table");
 
     /// Nobody else knows the incarnation yet, so the order of these requests does not matter. But all of them have to be confirmed before the table
     /// exists: whoever finds it relies on the objects. `start-1` of a table that has existed is never deleted. Whoever cleans up dropped tables relies

@@ -2445,8 +2445,9 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
         with patch.dict(self.objects, {TABLE: self.objects[TABLE].replace(EPOCH.encode(), b"c" * 32)}):
             self.assertIn("unexpected waiting", self.audit()[1])
-        with patch.dict(self.objects, {f"recovery/{INC}/generation-0000000001": b"x"}):
-            self.assertIn("unexpected waiting", self.audit(gc_seconds=60)[1])
+        for name in ("generation-0000000001", "start-0000000001"):
+            with self.subTest(name=name), patch.dict(self.objects, {f"recovery/{INC}/{name}": b"x"}):
+                self.assertIn("unexpected waiting", self.audit(gc_seconds=60)[1])
         self.objects[BLOB] = b"data"
         self.assertIn("unexpected waiting", self.audit()[1])
         self.assertEqual(self.audit(allow_waiting=True), (0, ""))

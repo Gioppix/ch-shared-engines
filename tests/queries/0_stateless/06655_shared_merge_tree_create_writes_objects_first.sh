@@ -9,7 +9,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_create_table_pause_before_request; SYSTEM DISABLE FAILPOINT smt_create_table_lose_reply"' EXIT
+trap '$CLICKHOUSE_CLIENT -q "SYSTEM DISABLE FAILPOINT smt_create_table_pause_before_request; SYSTEM DISABLE FAILPOINT smt_create_table_lose_reply;
+    SYSTEM DISABLE FAILPOINT smt_create_table_pause_before_recovery_check"' EXIT
 
 # CREATE writes all objects of a table with recovery at once, and only then creates the table in Keeper, with the recovery on. If the table exists and the
 # statement knows that it has created it, it reads nothing again. In every other case it compares Keeper with the object storage.
@@ -76,3 +77,15 @@ sql "SELECT arrayJoin(['S3PutObject', 'S3GetObject', 'S3HeadObject', 'S3ListObje
     WHERE current_database = currentDatabase() AND event_date >= yesterday() AND query_id = '$id' AND type = 'QueryFinish'"
 sql "INSERT INTO lost_1 VALUES (3)"
 sql "SELECT k FROM lost_1"
+
+echo "-- before the join, somebody has marked the table as recovered in another Keeper: the join is refused, and the next look compares and says why"
+sql "SYSTEM ENABLE FAILPOINT smt_create_table_pause_before_recovery_check"
+create replaced 1 --max_execution_time 60 2>&1 | grep -oE "Cannot create a replica of the table|\([A-Z_]{4,}\)" | sort -u &
+sql "SYSTEM WAIT FAILPOINT smt_create_table_pause_before_recovery_check PAUSE"
+sql "INSERT INTO system.zookeeper (path, name, value) VALUES ('$path/replaced', 'replaced', '')"
+sql "SYSTEM NOTIFY FAILPOINT smt_create_table_pause_before_recovery_check"
+wait
+$CLICKHOUSE_KEEPER_CLIENT -q "rm '$path/replaced/replaced'"
+create replaced 1
+sql "INSERT INTO replaced_1 VALUES (4)"
+sql "SELECT k FROM replaced_1"
