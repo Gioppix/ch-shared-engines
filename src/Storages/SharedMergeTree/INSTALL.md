@@ -41,7 +41,7 @@ Server, Keeper and client are one file, `clickhouse`. This command in a checkout
 JOBS=6 utils/shared-merge-tree/install/build.sh     # the result is build_release/programs/clickhouse
 ```
 
-With 8 ARM cores and 24 GiB of memory it takes about 2 hours. It needs about 40 GB of disk. The script as a whole has not been run yet, only its options were used for our builds. **Write down the commit** (`git rev-parse HEAD`): all servers and Keeper nodes should run the same one.
+With 8 ARM cores and 24 GiB of memory it takes about 2 hours. It needs about 40 GB of disk. The script as a whole has not been run yet, only its options were used for our builds. **Write down the commit** (`git rev-parse HEAD`): all servers and Keeper nodes should run the same one. The servers refuse to create or open tables of this engine with a Keeper before version 26.10, because it does not tell the other replicas about new data.
 
 **As a container image,** with the Dockerfile of the official image:
 

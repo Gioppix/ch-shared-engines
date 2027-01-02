@@ -1,3 +1,4 @@
+import os
 import time
 
 import pytest
@@ -69,5 +70,57 @@ def test_wait_for_the_timeout_granted_by_keeper():
 
     node2.start_clickhouse()
     assert node2.query("SELECT is_readonly FROM system.replicas WHERE table = 't'") == "1\n"
+    for node in (node2, node1):
+        node.query("DROP TABLE t SYNC")
+
+
+def turn_flag(is_on):
+    """A Keeper before version 26.10 does not have the feature flag `list_with_options`. Since then, it is on by default."""
+    keepers = ["zoo1", "zoo2", "zoo3"]
+    for i in range(1, 4):
+        directory = os.path.join(f"{cluster.keeper_instance_dir_prefix}{i}", "config", f"keeper_config{i}.d")
+        with open(os.path.join(directory, "list_with_options.yaml"), "w") as config:
+            config.write(f"keeper_server:\n    feature_flags:\n        list_with_options: {int(is_on)}\n")
+    cluster.kill_zookeeper_nodes(keepers)
+    cluster.start_zookeeper_nodes(keepers)
+    cluster.wait_zookeeper_nodes_to_start(keepers)
+
+
+def test_keeper_is_too_old():
+    """With an older Keeper, the other replicas would not see new rows, and no error would say so. So a table does not work with it at all."""
+
+    def create(table):
+        return (
+            f"CREATE TABLE {table} (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/old_keeper/{table}', '{{replica}}') "
+            "ORDER BY k SETTINGS storage_policy = 's3'"
+        )
+
+    def wait_for(node, condition):
+        query = f"SELECT {condition} FROM system.replicas WHERE table = 't'"
+        assert node.query_with_retry(query, retry_count=240, sleep_time=0.5, check_callback=lambda result: result == "1\n") == "1\n"
+
+    for node in (node1, node2):
+        node.query(create("t"))
+    node1.query("INSERT INTO t VALUES (1)")
+    node2.query("SYSTEM SYNC REPLICA t")
+
+    turn_flag(False)
+    # One server gets a new session, and the other one starts with such a Keeper.
+    node2.restart_clickhouse()
+    reason = "requires ClickHouse Keeper 26.10 or newer"
+    for node in (node1, node2):
+        wait_for(node, f"is_readonly AND position(zookeeper_exception, '{reason}') > 0")
+        for statement in ("SELECT * FROM t", "INSERT INTO t VALUES (2)"):
+            error = node.query_and_get_error(statement)
+            assert "TABLE_IS_READ_ONLY" in error and reason in error
+        error = node.query_and_get_error(create("another"))
+        assert "SUPPORT_IS_DISABLED" in error and reason in error
+
+    turn_flag(True)
+    for node in (node1, node2):
+        wait_for(node, "NOT is_readonly")
+    node1.query("INSERT INTO t VALUES (2)")
+    node2.query_with_retry("SELECT sum(k) FROM t", retry_count=240, sleep_time=0.5, check_callback=lambda result: result == "3\n")
+    assert node2.query("SELECT sum(k) FROM t") == "3\n"
     for node in (node2, node1):
         node.query("DROP TABLE t SYNC")

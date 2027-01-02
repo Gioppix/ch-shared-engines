@@ -31,12 +31,26 @@ using zkutil::joinZooKeeperPath;
 using zkutil::makeCheckRequest;
 using zkutil::makeCreateRequest;
 
-void checkFeatures(zkutil::ZooKeeper & keeper)
+std::optional<String> findMissingFeature(const zkutil::ZooKeeper & keeper)
 {
+    /// Nobody here sends this request. It is the sign for a Keeper of version 26.10 or newer: an older one does not have the flag, and it is on by
+    /// default since then. The replicas wait for the next entry of the log with a watch on a sequential node that does not exist yet. Only since
+    /// 26.10, such a watch fires when the node is created. With an older Keeper, they would stay behind without an error.
+    if (!keeper.isFeatureEnabled(KeeperFeatureFlag::LIST_WITH_OPTIONS))
+        return "SharedMergeTree requires ClickHouse Keeper 26.10 or newer, best the one of the same build as the servers. An older one does not tell "
+            "the other replicas about new data. This one does not have the feature flag `list_with_options`. Update Keeper, or turn the flag on, if "
+            "it was turned off in the configuration of Keeper";
     for (auto feature : {KeeperFeatureFlag::MULTI_READ, KeeperFeatureFlag::CHECK_NOT_EXISTS,
                          KeeperFeatureFlag::CREATE_IF_NOT_EXISTS, KeeperFeatureFlag::CHECK_STAT})
         if (!keeper.isFeatureEnabled(feature))
-            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "SharedMergeTree requires Keeper feature {}", magic_enum::enum_name(feature));
+            return fmt::format("SharedMergeTree requires Keeper feature {}", magic_enum::enum_name(feature));
+    return {};
+}
+
+void checkFeatures(const zkutil::ZooKeeper & keeper)
+{
+    if (const auto missing = findMissingFeature(keeper))
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{}", *missing);
 }
 
 void checkPathComponents(std::string_view path)
