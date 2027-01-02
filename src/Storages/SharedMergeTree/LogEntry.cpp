@@ -10,6 +10,11 @@
 #include <functional>
 
 
+namespace DB::ErrorCodes
+{
+    extern const int UNKNOWN_FORMAT_VERSION;
+}
+
 namespace DB::SharedMergeTree
 {
 
