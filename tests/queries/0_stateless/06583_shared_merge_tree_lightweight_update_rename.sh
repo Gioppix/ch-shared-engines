@@ -117,3 +117,37 @@ for window in before_block_number after_block_number; do
     wait "$update" || echo "the update has failed"
     echo "$window, another column: $(sql "SYSTEM SYNC REPLICA t${number}_2; SELECT sum(a) FROM t${number}_2")"
 done
+
+# The `ALTER` adds a TTL over the column that the UPDATE writes. The statement would have been refused with this TTL. All rows but the last one have
+# expired when nothing is updated.
+for only_drop_parts in 0 1; do
+    number=$((number + 1))
+    create=""
+    for replica in 1 2; do
+        create+="CREATE TABLE t${number}_$replica (k UInt64, d DateTime('UTC'))
+            ENGINE = SharedMergeTree('/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t$number', '$replica') ORDER BY k PARTITION BY k = 10
+            SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1, merge_with_ttl_timeout = 0,
+                shared_merge_tree_disable_merges_and_mutations_assignment = 1, ttl_only_drop_parts = $only_drop_parts;"
+    done
+    sql "$create
+        INSERT INTO t${number}_1 SELECT number, if(number = 10, '2100-01-01 00:00:00', '2000-01-01 00:00:00') FROM numbers(11);
+        SYSTEM ENABLE FAILPOINT smt_update_pause_before_commit"
+    result=$(mktemp "$CLICKHOUSE_TMP/06583.XXXXXX")
+    sql "UPDATE t${number}_1 SET d = '2100-01-01 00:00:00' WHERE k < 5" > "$result" 2>&1 &
+    update=$!
+    timeout 60 $CLICKHOUSE_CLIENT -q "SYSTEM WAIT FAILPOINT smt_update_pause_before_commit PAUSE" || echo "timeout: update"
+    sql "ALTER TABLE t${number}_2 MODIFY TTL d + INTERVAL 1 DAY SETTINGS alter_sync = 0, mutations_sync = 0;
+        SYSTEM DISABLE FAILPOINT smt_update_pause_before_commit"
+    if wait "$update"; then
+        outcome="updated"
+    else
+        outcome=$(grep -o -m1 'METADATA_MISMATCH' "$result" || cat "$result")
+    fi
+    rm "$result"
+    sql "ALTER TABLE t${number}_1 MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0;
+        ALTER TABLE t${number}_2 MODIFY SETTING shared_merge_tree_disable_merges_and_mutations_assignment = 0"
+    wait_for_no_mutations "t${number}_2" "NOT is_done"
+    sql "OPTIMIZE TABLE t${number}_2 FINAL"
+    echo "before_commit, a TTL, ttl_only_drop_parts = $only_drop_parts: $outcome, rows left:" \
+        "$(sql "SELECT groupArray(k) FROM (SELECT k FROM t${number}_2 ORDER BY k); SYSTEM STOP MERGES t${number}_1; SYSTEM STOP MERGES t${number}_2")"
+done
