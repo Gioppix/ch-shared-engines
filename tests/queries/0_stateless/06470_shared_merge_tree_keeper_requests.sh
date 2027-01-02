@@ -6,8 +6,8 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
 . "$CUR_DIR"/../shell_config.sh
 
-# How many requests to Keeper an insert costs with two replicas: one for the block number and one for the commit, and each replica
-# reads the new entry of the log once and sets a watch on the next one.
+# How many requests to Keeper an insert costs with two replicas: one looks for its deduplication hash, one is for the block number, and one
+# for the commit. Each replica reads the new entry of the log once, and the same request sets a watch on the entry after it.
 
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
 inserts=10
@@ -48,4 +48,4 @@ after=$(count_requests)
 
 sql "SELECT count() FROM t2"
 requests=$((after - before))
-((requests >= 7 * (inserts - 1) && requests < 8 * inserts)) && echo "7 requests" || echo "$requests requests for $inserts inserts"
+((requests >= 5 * (inserts - 1) && requests < 6 * inserts)) && echo "5 requests" || echo "$requests requests for $inserts inserts"

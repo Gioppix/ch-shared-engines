@@ -226,7 +226,7 @@ With other names both statements fail and change nothing. A check in new code wo
 | replicas and epochs | 400 | below 0.1 MB |
 | `deduplication_hashes` | up to 10,000 (default window) | about 1.5 MB |
 | `log` | commit rate times the slowest replica's lag, at most 100,000 entries (section 10) | for an insert 0.5 KB without small files. With them 2 KB for 2 columns and 13 KB for 41 columns in wide parts (measured on 2026-12-26). At most about 200 MB for the table with 41 columns with the default limit of 16 KiB for each part, because a long log gets no more small files (section 8) |
-| watches | 1 for each replica and table on the next log entry | |
+| watches | 1 for each replica and table on the next log entry, and usually 1 on the one after it | |
 
 The overhead of Keeper for each znode is not included and has to be measured.
 
@@ -782,7 +782,7 @@ Every multi in steps 2 and 3 checks `dropping-<incarnation>`, with its `czxid`, 
 
 ### Applying the log
 
-A replica reads entries after its position in batches with multi-read until `ZNONODE`, and applies them **in order**. Each multi-read also reads its own `epochs/<e>`. Then it calls `exists` with a watch on the next entry. Keeper sets the watch and answers in one step. If the entry exists by now, the replica goes on reading at once instead of waiting, so no commit can be missed between the read and the watch.
+A replica reads entries after its position in batches with multi-read until `ZNONODE`, and applies them **in order**. Each multi-read also reads its own `epochs/<e>`. Then it needs a watch on the next entry. **Usually there is one new entry, so the multi-read also asks `exists` with a watch for the one after it.** Keeper reads and sets the watch in one step. If this answer, or an earlier one of the session, has shown that the entry was missing when the watch was set, and the last answer shows that it is the next one now, nothing else is needed. In all other cases the replica calls `exists` with a watch on the next entry. Keeper sets the watch and answers in one step, too. If the entry exists by now, the replica goes on reading at once instead of waiting, so no commit can be missed between the read and the watch. The watch must never be taken for one on another entry: the replica would stay behind without an error until something else wakes it up. There is at most one on the second entry, and it is only asked for if the last read had at most one entry, because a watch on an entry that exists stays until the entry is removed. It needs the feature flag `MULTI_WATCHES` of Keeper. Without it, there is always the second request.
 
 **The task that applies the log waits for nobody but Keeper, and no other task of the background schedule pool waits for it**, because it needs a thread of the same pool. So the selection of merges and mutations applies the log in its own thread, and so does the task that finds the mutations that are done. If another thread has been doing that for more than 5 s, they give up and are scheduled again. A query always waits for the task: its memory limit or its end must not stop it in the middle of an entry. The directories of old parts are deleted by a task of its own. The position is written after that, or after 10 s, and then it names the parts that are left as used.
 
@@ -1291,7 +1291,7 @@ Counts from the design, for one partition and a packed part. To be verified by c
 |---|---|---|
 | Insert | 1 `PUT` (multipart when large) | 1 read of the tokens, 2 writes, of which 1 after the upload |
 | Insert that is a duplicate | 0 | 1 read, 1 `sync`, 1 multi-read, and the entries the replica had not read yet |
-| New part on another replica, until it is visible | 0, or 1 `GET` without small files in the entry, and for a part with full storage 1 more for itself and for each projection (also for all while one replica is more than 10,000 entries behind, section 8) | 1 notification, 1 read, 1 `exists` with a new watch |
+| New part on another replica, until it is visible | 0, or 1 `GET` without small files in the entry, and for a part with full storage 1 more for itself and for each projection (also for all while one replica is more than 10,000 entries behind, section 8) | 1 notification, 1 read, and 1 `exists` with a new watch if not exactly one entry was new |
 | Index and marks of a new part, in the background | 1 `GET` for each replica, together with the open if that needs one | 0 |
 | Merge | reads of the sources, 1 `PUT` | 1 assignment, 1 commit, and about 2 requests more for each other replica that wanted the same merge (section 9). Measured in all: 6 for each merge with 2 replicas, 14 to 20 with 12 |
 | Position of a replica | 0 | at most 1 write for each period, only if entries wait for cleaning or a discard is pending |
