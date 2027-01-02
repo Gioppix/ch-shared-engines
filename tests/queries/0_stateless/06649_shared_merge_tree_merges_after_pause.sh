@@ -132,9 +132,9 @@ show 4
 
 echo "-- a merge is too large until more slots are free"
 prepare 5 6
-bytes=$(sql "SELECT sum(bytes_on_disk) FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active AND partition = '5'")
+bytes=$(sql "SELECT sum(bytes_on_disk) + 1 FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active AND partition = '5'")
 sql "ALTER TABLE t MODIFY SETTING number_of_free_entries_in_pool_to_lower_max_size_of_merge = $slots, max_bytes_to_merge_at_min_space_in_pool = 1,
-    max_bytes_to_merge_at_max_space_in_pool = $bytes + 1"
+    max_bytes_to_merge_at_max_space_in_pool = $bytes"
 take_two_slots 3
 sql "SYSTEM START MERGES t"
 wait_for_look
