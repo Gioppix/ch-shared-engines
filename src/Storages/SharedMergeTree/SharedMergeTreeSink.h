@@ -132,6 +132,8 @@ private:
     /// If the table was altered since `target_metadata`: the newest version for which parts with this structure were found good.
     std::optional<Int32> checked_metadata_version;
     std::vector<NewPart> delayed_parts;
+    /// The log entry of the last part that this insert has added.
+    std::optional<Int64> last_entry;
 };
 
 }

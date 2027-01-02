@@ -24,8 +24,9 @@ RETAINED = {
     "test_another_server_executes_the_statement_meanwhile": (22, 80),
     "test_replicas_in_two_shards_of_a_cluster": (23, 85),
     "test_another_server_wants_the_name_of_a_table_without_a_session": (24, 86),
-    "test_keeper_is_too_old": (25, 89),
-    "test_objects_of_dropped_tables_are_deleted": (27, 28),
+    "test_alter_of_a_table_with_its_own_disk": (25, 87),
+    "test_keeper_is_too_old": (26, 90),
+    "test_objects_of_dropped_tables_are_deleted": (28, 29),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -793,6 +794,39 @@ def test_another_server_wants_the_name_of_a_table_without_a_session():
     node1.query("DROP TABLE owner SYNC")
 
 
+def test_alter_of_a_table_with_its_own_disk():
+    """The configuration of the server names a storage policy for all tables, and this table names a disk. The policy of the server was taken for
+    a change of the storage, so every ALTER was refused."""
+    config = "/etc/clickhouse-server/config.d/default_policy.xml"
+    # The other tables of the server keep their disk.
+    policy = "<other><volumes><main><disk>default</disk></main></volumes></other>"
+    node1.exec_in_container(
+        [
+            "bash",
+            "-c",
+            f"echo '<clickhouse><storage_configuration><policies>{policy}</policies></storage_configuration>"
+            f"<merge_tree><storage_policy>other</storage_policy></merge_tree></clickhouse>' > {config}",
+        ]
+    )
+    try:
+        node1.restart_clickhouse()
+        node1.query(
+            "CREATE TABLE a (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/8c2e4f60-1d7b-4a93-b5c8-0e6f9a3d7b21/s1', '1') ORDER BY k "
+            "SETTINGS disk = 's3'"
+        )
+        for _ in range(2):
+            node1.query("ALTER TABLE a MODIFY SETTING old_parts_lifetime = 100")
+            node1.query("ALTER TABLE a ADD COLUMN IF NOT EXISTS v UInt64")
+            node1.query("SYSTEM RESTART REPLICA a")
+        assert "BAD_ARGUMENTS" in node1.query_and_get_error("ALTER TABLE a MODIFY SETTING disk = 'default'")
+        assert "BAD_ARGUMENTS" in node1.query_and_get_error("ALTER TABLE a RESET SETTING disk")
+        assert node1.query("SELECT name FROM system.columns WHERE database = 'default' AND table = 'a' ORDER BY name") == "k\nv\n"
+        node1.query("DROP TABLE a SYNC")
+    finally:
+        node1.exec_in_container(["rm", "-f", config])
+        node1.restart_clickhouse()
+
+
 def test_keeper_is_too_old():
     """With an older Keeper, the other replicas would not see new rows, and no error would say so. So no table works with it, also not `t`, which
     the audit after the test needs again."""
@@ -876,7 +910,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 26
+        assert len(incarnations) == 27
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)

@@ -121,7 +121,10 @@ bool canForgetBeforeItIsDone(const MutationCommands & commands)
 
 /// The file of an automatic index has the name of its column. It would stay in the part and answer for the next column with this name. An index
 /// over the changed column is calculated again by a merge or by `MATERIALIZE INDEX`.
-void addDropsOfAutomaticIndexes(const MutationCommand & command, const NamesAndTypesList & columns, MutationCommands & commands)
+/// Without such a file no command is added, because `MutateTask` clones a part only if no command has anything to do in it. That is so for a
+/// change of a type to `Nullable`, or of a `Variant` that gets more types.
+void addDropsOfAutomaticIndexes(
+    const MutationCommand & command, const IMergeTreeDataPart & part, const StorageMetadataPtr & metadata, MutationCommands & commands)
 {
     if (command.type != MutationCommand::DROP_COLUMN && command.type != MutationCommand::RENAME_COLUMN && command.type != MutationCommand::READ_COLUMN)
         return;
@@ -129,11 +132,12 @@ void addDropsOfAutomaticIndexes(const MutationCommand & command, const NamesAndT
     auto add_drop = [&](const String & column)
     {
         const String index = IMPLICITLY_ADDED_MINMAX_INDEX_PREFIX + column;
-        commands.push_back({.type = MutationCommand::DROP_INDEX, .index_name = index, .column_name = index});
+        if (part.hasSecondaryIndex(index, metadata))
+            commands.push_back({.type = MutationCommand::DROP_INDEX, .index_name = index, .column_name = index});
     };
     add_drop(command.column_name);
     /// The members of a `Nested`.
-    for (const auto & column : columns)
+    for (const auto & column : part.getColumns())
         if (column.name.starts_with(command.column_name + "."))
             add_drop(column.name);
 }
@@ -794,7 +798,7 @@ std::optional<SharedMergeTreeMergeTask::Selected> StorageSharedMergeTree::select
             auto & command = commands->emplace_back(entry->commands[i]);
             if (count_affected_rows)
                 command.command_identifier = MutationCommandIdentifier{parse<UInt64>(entry->znode_name), i};
-            addDropsOfAutomaticIndexes(entry->commands[i], source->part->getColumns(), *commands);
+            addDropsOfAutomaticIndexes(entry->commands[i], *source->part, res.metadata_snapshot, *commands);
         }
         if (entry->isAlterMutation())
             res.mutation->alter_version = entry->alter_version;

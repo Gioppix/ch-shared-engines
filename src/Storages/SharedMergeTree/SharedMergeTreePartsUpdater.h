@@ -169,6 +169,7 @@ public:
     void waitForEntry(Int64 entry, const CheckCancelled & check_cancelled);
     /// Returns false after the timeout, or if the replica is readonly.
     bool tryWaitForEntry(Int64 entry, UInt64 timeout_ms);
+    bool tryWaitForEntry(Int64 entry, UInt64 timeout_ms, const CheckCancelled & check_cancelled);
 
     /// False before the first join, and if the epoch was closed.
     bool isReadable() const;

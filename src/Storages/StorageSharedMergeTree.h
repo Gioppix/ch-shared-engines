@@ -634,7 +634,7 @@ private:
     bool hasTableSizeLimits() const;
     /// Before each part of an insert, and before a detached part is attached. As in `MergeTree`, the part that exceeds the limit is still accepted.
     void checkTableSizeLimits(const ContextPtr & query_context) const;
-    /// Before a partition is copied into this table. All of its parts count together. It is always allowed to add no more than what is replaced.
+    /// Before partitions are copied into this table. All of their parts count together. It is always allowed to add no more than what is replaced.
     void checkTableSizeLimits(
         const DataPartsVector & added_parts, const std::optional<String> & replaced_partition_id, const ContextPtr & query_context) const;
 

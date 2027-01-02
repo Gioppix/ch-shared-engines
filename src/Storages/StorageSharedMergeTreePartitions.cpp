@@ -1054,7 +1054,7 @@ void StorageSharedMergeTree::checkTableSizeLimits(
         const UInt64 new_size = size.*field - std::min(size.*field, replaced.*field) + added.*field;
         if (new_size > limit)
             throw Exception(ErrorCodes::TABLE_SIZE_LIMIT_EXCEEDED,
-                "Table size limit exceeded: with this partition, the table {} would have {}, and the setting `{}` allows {}. The partition was not added",
+                "Table size limit exceeded: with the new parts, the table {} would have {}, and the setting `{}` allows {}. No part was added",
                 getStorageID().getNameForLogs(), formatTableSize(field, new_size), name, formatTableSize(field, limit));
     });
 }
@@ -2082,6 +2082,11 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
                 parts.size(), partition_id, max_parts_of_replace, source.getStorageID().getNameForLogs());
     }
 
+    DataPartsVector all_parts;
+    for (const auto & [partition_id, parts] : partitions)
+        all_parts.insert(all_parts.end(), parts.begin(), parts.end());
+    checkTableSizeLimits(all_parts, replace ? only_partition_id : std::nullopt, query_context);
+
     Strings attached;
     for (const auto & [partition_id, parts] : partitions)
     {
@@ -2111,7 +2116,6 @@ void StorageSharedMergeTree::replacePartitionFrom(const StoragePtr & source_tabl
                 /// A part can only be committed under the epoch that has written it.
                 if (!copies.empty() && copies.front().new_part.attempt->getJoined().epoch.epoch != joined->epoch.epoch)
                     statement.discardCopies(copies);
-                checkTableSizeLimits(parts, replace ? std::optional(partition_id) : std::nullopt, query_context);
                 copyParts(joined, parts_to_copy, source, metadata_snapshot, /*keep_calculated_files=*/ is_same_engine, copies, statement, query_context);
                 return tryReplacePartition(joined, partition_id, replace, copies, statement);
             },
