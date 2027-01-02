@@ -58,6 +58,26 @@ function prepare()
     sql "SYSTEM DISABLE FAILPOINT smt_merges_long_idle"
 }
 
+# An OPTIMIZE of the table $1 that has a job for the parts of the partition $2, and does not end. Until then the merges in the background cannot take
+# these parts.
+function start_optimize()
+{
+    sql "SYSTEM ENABLE FAILPOINT smt_merge_selecting_task_reach_memory_limit"
+    sql "SYSTEM ENABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
+    sql "SYSTEM START MERGES $1"
+    $CLICKHOUSE_CLIENT --query_id "$CLICKHOUSE_DATABASE-$2" -q "OPTIMIZE TABLE $1 PARTITION $2" > /dev/null 2>&1 &
+    wait_for "SELECT count() FROM system.merges WHERE database = currentDatabase() AND table = '$1'"
+    sql "SYSTEM DISABLE FAILPOINT smt_merge_selecting_task_reach_memory_limit"
+}
+
+# SYSTEM STOP MERGES would be too late: the merge has written its part already, and would commit it.
+function cancel_optimize()
+{
+    sql "KILL QUERY WHERE query_id = '$CLICKHOUSE_DATABASE-$1' FORMAT Null"
+    sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
+    wait
+}
+
 function show_parts()
 {
     sql "SELECT 'parts', count() FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active AND partition = '$1'"
@@ -92,36 +112,29 @@ wait_for_merge 2
 
 echo "-- another replica has a job for the parts, and gives it up"
 prepare 3
-sql "SYSTEM ENABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
-sql "SYSTEM START MERGES r2"
-wait_for "SELECT count() FROM system.merges WHERE database = currentDatabase() AND table = 'r2'"
+start_optimize r2 3
+# The replica r2 must not merge these parts later.
+sql "SYSTEM STOP MERGES r2"
 sql "SYSTEM START MERGES r1"
 wait_for_look
 # The next look, caused by this insert, leaves the parts out, because they were refused a moment ago.
 sql "INSERT INTO r1 SELECT 4, 1"
 wait_for_look
 show_parts 3
-sql "SYSTEM STOP MERGES r2"
-sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
+cancel_optimize 3
 wait_for_merge 3
+wait_for "SELECT count() = 0 FROM system.merges WHERE database = currentDatabase()"
+sql "SYSTEM FLUSH LOGS part_log"
+sql "SELECT DISTINCT 'merged by', table FROM system.part_log WHERE event_date >= yesterday() AND database = currentDatabase()
+    AND event_type = 'MergeParts' AND error = 0 AND partition_id = '3'"
 
 echo "-- an OPTIMIZE of this server has the parts, and is cancelled"
 prepare 5
-# Until the OPTIMIZE has its job, the merges in the background cannot take the parts.
-sql "SYSTEM ENABLE FAILPOINT smt_merge_selecting_task_reach_memory_limit"
-sql "SYSTEM START MERGES r1"
-wait_for_look
-sql "SYSTEM ENABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
-query_id="$CLICKHOUSE_DATABASE-optimize"
-$CLICKHOUSE_CLIENT --query_id "$query_id" -q "OPTIMIZE TABLE r1 PARTITION 5" > /dev/null 2>&1 &
-wait_for "SELECT count() FROM system.merges WHERE database = currentDatabase() AND table = 'r1'"
-sql "SYSTEM DISABLE FAILPOINT smt_merge_selecting_task_reach_memory_limit"
+start_optimize r1 5
 sql "INSERT INTO r1 SELECT 4, 2"
 wait_for_look
 show_parts 5
-sql "KILL QUERY WHERE query_id = '$query_id' FORMAT Null"
-sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
-wait
+cancel_optimize 5
 wait_for_merge 5
 
 echo "-- the parts of another server are not open yet"

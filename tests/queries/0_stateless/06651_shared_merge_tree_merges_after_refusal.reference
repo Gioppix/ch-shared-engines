@@ -7,6 +7,7 @@ parts	10
 -- another replica has a job for the parts, and gives it up
 parts	10
 10	55
+merged by	r1
 -- an OPTIMIZE of this server has the parts, and is cancelled
 parts	10
 10	55
