@@ -2424,7 +2424,7 @@ Without `EXECUTE`, the statement only shows the dropped tables of this disk that
 - `released`: the servers look after the table already, see `system.shared_merge_tree_dropped`,
 - `stays`, and then `reason` says why. Tables that were dropped under the present ClickHouse Keeper belong here, because they need no statement.
 
-With `EXECUTE`, all tables with `can be released` become `released`. This deletes nothing yet. After the same time as for a dropped table, and when the lost ClickHouse Keeper has shown no sign for seven days, the servers delete the objects for good. So recover the lost tables first, and make sure that nobody needs rows of a dropped table any more.
+With `EXECUTE`, all tables with `can be released` become `released`. This deletes nothing yet. After the same time as for a dropped table, and when the lost ClickHouse Keeper has shown no sign for seven days, the servers delete the objects for good. They do not wait these seven days for what is left of a table that it had already begun to delete. So recover the lost tables first, and make sure that nobody needs rows of a dropped table any more.
 
 **What is not shown:** tables without recovery (`shared_merge_tree_recovery_period_seconds = 0`), because nothing in the object storage says whether such a table was dropped, and tables whose `DROP TABLE` was not finished. These can still be recovered with [`SYSTEM RESTORE REPLICA`](#restore-replica), and then dropped.
 

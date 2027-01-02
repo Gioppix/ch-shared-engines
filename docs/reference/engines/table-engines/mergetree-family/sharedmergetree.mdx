@@ -324,7 +324,7 @@ ALTER TABLE events ON CLUSTER my_cluster MODIFY SETTING shared_merge_tree_droppe
 
 `system.shared_merge_tree_dropped` shows the dropped tables. A table stays there for some time after all its objects are deleted, because an upload can arrive late: for seven more of these periods, and for at least one day.
 
-**A dropped table with [recovery](#recover-tables) leaves a few small objects in the bucket for good,** usually three, in the directory `recovery` below the prefix of the disk. They say how the table has ended, contain no rows and have 387 bytes together. Do not delete them, because a server that was stopped for a long time could need them. In a `Replicated` database, each refresh of a refreshable materialized view without `APPEND` replaces a table, so it also leaves them. For a view that is refreshed every minute, that is 4,320 objects a day. Create it with `shared_merge_tree_recovery_period_seconds = 0` if you do not want that: the next refresh makes its rows again.
+**A dropped table with [recovery](#recover-tables) leaves a few small objects in the bucket for good,** usually three, in the directory `recovery` below the prefix of the disk. They say how the table has ended, contain no rows and have about 400 bytes together. Do not delete them, because a server that was stopped for a long time could need them. In a `Replicated` database, each refresh of a refreshable materialized view without `APPEND` replaces a table, so it also leaves them. For a view that is refreshed every minute, that is 4,320 objects a day. Create it with `shared_merge_tree_recovery_period_seconds = 0` if you do not want that: the next refresh makes its rows again.
 
 To find out why the objects of removed parts are still there, look at `state` and `waits_for` in `system.shared_merge_tree_garbage`:
 
@@ -448,7 +448,7 @@ Stop the servers first, also if you restore ClickHouse Keeper from a snapshot. A
    SYSTEM RELEASE DROPPED TABLES s3;
    ```
 
-   If nobody needs their rows any more, run it again with `EXECUTE` at the end. Then the objects are deleted for good, but not before the lost ClickHouse Keeper has shown no sign of life for seven days.
+   If nobody needs their rows any more, run it again with `EXECUTE` at the end. Then the objects are deleted for good, but not before the lost ClickHouse Keeper has shown no sign of life for seven days. Only what is left of a table that it had already begun to delete goes after one day.
 
 Directly after the recovery, `sum(rows)` of the active parts in `system.parts` has to be the number of rows in `system.shared_merge_tree_recoverable` from step 7. `count()` can be smaller, because it leaves out rows of a lightweight `DELETE`. That shows that the list of the parts is complete, but not that all objects are still there. `CHECK TABLE events` reads all of them, which takes as long as reading the whole table. Neither of them can tell you which of the last inserts are missing, so also compare the newest rows with their source.
 

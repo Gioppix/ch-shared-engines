@@ -358,6 +358,8 @@ The same is true for all incarnations before A. So `deleted` is the one step tha
 - *Tables without recovery* have no `end`. Whether such a table was dropped or lost, or is in use under another Keeper, looks the same, and its root need not leave any sign.
 - *A table without `end`* was not dropped completely, also if the `DROP TABLE` without `SYNC` was confirmed: the server does the work some minutes later. It can be recovered, and then dropped.
 - A table with a damaged object, or with one that this version does not know.
+- *A table whose chain has an earlier incarnation in `<root>/tables` of this Keeper.* Example: this root has recovered A as B, a third one has recovered B as C and dropped C, and then its Keeper was lost, while this one is in use again. C is registered and gets `deleted`, but the cleaner cannot register B, so each round ends with `METADATA_MISMATCH` before it deletes an object.
+- *What is left when the lost side was stopped between the entry in the index and `table`.* The statement finds tables only in the index. These records contain no rows.
 
 **A rule for later:** if tables share objects one day, or a frozen copy refers to them, there has to be an object below `recovery/<owner>/` before the first reference. This version does not know its name and leaves the table alone. A feature in `T/format` is not enough, because that node goes with the `DROP`.
 
