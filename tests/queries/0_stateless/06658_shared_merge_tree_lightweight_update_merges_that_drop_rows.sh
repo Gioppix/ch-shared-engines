@@ -93,23 +93,25 @@ sql "OPTIMIZE TABLE later FINAL"
 sql "SELECT count(), sum(a) FROM later SETTINGS apply_patch_parts = 0"
 
 echo "-- DEDUPLICATE compares the updated values, whatever the setting says"
-sql "CREATE TABLE duplicates (k UInt64, v UInt64, w UInt64) ENGINE = SharedMergeTree('$path/duplicates', '1') ORDER BY k
+sql "CREATE TABLE duplicates (k UInt64, v UInt64, w UInt64, x UInt64) ENGINE = SharedMergeTree('$path/duplicates', '1') ORDER BY k
     SETTINGS $settings, apply_patches_on_merge = 0"
-sql "INSERT INTO duplicates VALUES (1, 1, 0), (2, 2, 0)"
+sql "INSERT INTO duplicates VALUES (1, 1, 0, 0), (2, 2, 0, 0)"
 sql "UPDATE duplicates SET v = 2 WHERE k = 1"
-sql "INSERT INTO duplicates VALUES (1, 1, 0), (2, 2, 0)"
+# Another block, otherwise the table would take it for a repetition of the first insert.
+sql "INSERT INTO duplicates VALUES (1, 1, 0, 0), (2, 2, 0, 0), (3, 3, 0, 0)"
 sql "OPTIMIZE TABLE duplicates FINAL DEDUPLICATE"
 sql "SELECT * FROM duplicates ORDER BY ALL"
 
 echo "-- and waits for an update with a lower block number"
+sql "ALTER TABLE duplicates MODIFY SETTING apply_patches_on_merge = 1"
+sql "INSERT INTO duplicates VALUES (4, 1, 1, 0), (4, 1, 2, 0)"
 sql "SYSTEM ENABLE FAILPOINT smt_update_pause_before_commit"
-sql "UPDATE duplicates SET w = 5 WHERE k = 2" &
+sql "UPDATE duplicates SET x = 5 WHERE k = 2" &
 update=$!
 wait_failpoint smt_update_pause_before_commit
-sql "UPDATE duplicates SET v = 3 WHERE k = 1 AND v = 1"
-sql "INSERT INTO duplicates VALUES (1, 1, 0)"
-try "OPTIMIZE TABLE duplicates PARTITION ID 'all' DEDUPLICATE SETTINGS optimize_throw_if_noop = 1"
-sql "OPTIMIZE TABLE duplicates FINAL DEDUPLICATE SETTINGS optimize_throw_if_noop = 1" &
+sql "UPDATE duplicates SET v = 2 WHERE k = 4 AND w = 2"
+try "OPTIMIZE TABLE duplicates PARTITION ID 'all' DEDUPLICATE BY k, v SETTINGS optimize_throw_if_noop = 1"
+sql "OPTIMIZE TABLE duplicates FINAL DEDUPLICATE BY k, v SETTINGS optimize_throw_if_noop = 1" &
 optimize=$!
 sql "SYSTEM DISABLE FAILPOINT smt_update_pause_before_commit"
 wait "$update" "$optimize"

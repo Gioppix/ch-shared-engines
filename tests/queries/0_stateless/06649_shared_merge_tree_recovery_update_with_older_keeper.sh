@@ -16,7 +16,6 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 path="/clickhouse/tables/$CLICKHOUSE_TEST_ZOOKEEPER_PREFIX/t"
 root="/clickhouse/shared_merge_tree"
 output="${CLICKHOUSE_TMP}/update_${CLICKHOUSE_DATABASE}.txt"
-query_id="update_${CLICKHOUSE_DATABASE}"
 
 function sql()
 {
@@ -26,7 +25,7 @@ function sql()
 function disable_failpoints()
 {
     for name in smt_commit_write_zk_fail_after_op smt_update_pause_before_commit smt_update_pause_before_resolve \
-        smt_update_pause_after_block_number smt_updater_pause smt_session_pause smt_recovery_client_repeats_write; do
+        smt_updater_pause smt_session_pause smt_recovery_client_repeats_write; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -66,7 +65,7 @@ id=$(sql "SELECT extract(value, '\nid: ([0-9a-z-]+)') $recovery")
 parts=$(get_parts)
 
 sql "SYSTEM ENABLE FAILPOINT smt_update_pause_before_commit"
-sql "UPDATE t_1 SET v = v + 100 WHERE k = 2" --query_id "$query_id" > "$output" &
+sql "UPDATE t_1 SET v = v + 100 WHERE k = 2 SETTINGS update_parallel_mode = 'sync', lock_acquire_timeout = 1" > "$output" &
 wait_failpoint smt_update_pause_before_commit
 # The end of an epoch does not wait for the period, so a server could write a delta. It must not be there before the one of the other server.
 sql "SYSTEM ENABLE FAILPOINT smt_recovery_client_repeats_write"
@@ -95,16 +94,15 @@ done
 for node in $(comm -13 <(echo "$parts") <(get_parts)); do
     commands+="; rm '$node'"
 done
+# Nobody else has the lock of the update, but the next try must not get it.
+commands+="; create '$path/lightweight_updates/lock' 'x'"
 $CLICKHOUSE_KEEPER_CLIENT -q "$commands"
 
-# The update hears that it has failed, and begins again. It is killed there, so only the first try has written a patch part for this row.
+# The update hears that it has failed, and begins again. That fails too, so only the first try has written a patch part for this row. The client
+# must not hear that nothing has happened, because the first try comes back below.
 sql "SYSTEM DISABLE FAILPOINT smt_updater_pause"
-sql "SYSTEM ENABLE FAILPOINT smt_update_pause_after_block_number"
 sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
 sql "SYSTEM DISABLE FAILPOINT smt_update_pause_before_resolve"
-wait_failpoint smt_update_pause_after_block_number
-sql "KILL QUERY WHERE query_id = '$query_id' ASYNC FORMAT Null"
-sql "SYSTEM DISABLE FAILPOINT smt_update_pause_after_block_number"
 wait
 grep -oE "\([A-Z_]{4,}\)" "$output" | tail -n 1
 rm "$output"

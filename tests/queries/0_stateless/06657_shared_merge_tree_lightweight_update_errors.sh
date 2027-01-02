@@ -47,7 +47,10 @@ function wait_for()
 function start()
 {
     sql "SYSTEM ENABLE FAILPOINT smt_update_pause_before_commit"
-    { sql "UPDATE r1 SET v = v + 1 WHERE k = 1" | grep -oE -m1 "The lightweight UPDATE was committed nevertheless, as the log entry|Code: .*"; } &
+    {
+        result=$(sql "UPDATE r1 SET v = v + 1 WHERE k = 1")
+        [[ -z $result ]] || grep -o "The lightweight UPDATE was committed nevertheless, as the log entry" <<< "$result" || echo "$result"
+    } &
     wait_failpoint smt_update_pause_before_commit
 }
 
