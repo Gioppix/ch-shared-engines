@@ -334,8 +334,8 @@ std::optional<Int64> SharedMergeTreeSinkPatch::send(LogEntry & entry)
             case Refused::Reason::Metadata:
             {
                 const auto changed = storage.getChangedStructure(holder.joined, *holder.metadata_snapshot, [&] { checkCancelled(); });
-                /// Also if the list is empty, then only the TTL has changed. An insert writes its rows again, but the patch parts have the names
-                /// of the old columns, and their values would get lost, or into another column with an old name.
+                /// Also if the list is empty, then only the TTL has changed. An insert converts its rows and writes them again. This sink does not:
+                /// its patch parts keep the names of the old columns, and the UPDATE was checked with the old TTL.
                 if (changed.alters)
                     throw Exception(ErrorCodes::METADATA_MISMATCH,
                         "Columns or the TTL of the table were changed while the lightweight UPDATE was running, so it has changed nothing. "
