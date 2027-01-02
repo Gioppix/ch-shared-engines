@@ -2092,6 +2092,9 @@ class Audit:
             firsts = [name for name in paths if name.startswith("first-")]
             if inc in known or inc in others or len(firsts) > 1:
                 continue
+            # A table that was dropped and cleaned without writing `end` leaves just this one. A killed `CREATE` hardly ever does.
+            if paths.keys() == {START_NAME} and not self.allow_waiting:
+                continue
             if "table" in paths and self.root_ids.get(inc) != self.root_id:
                 continue
             if START_NAME in paths:

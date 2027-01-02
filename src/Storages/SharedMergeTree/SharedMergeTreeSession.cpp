@@ -798,14 +798,14 @@ RecoveryIndex SharedMergeTreeSession::createTable(
         index = read_index();
         runner.waitForAllToFinishAndRethrowFirstError();
     }
-    if (!index.current.empty())
-        return index;
     if (has_first_state && start->first != first_name)
     {
         unfinished->objects.clear();
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the new table {} at {} names {}, but this statement has written {}",
             start_name, marker.incarnation, identity.table_path, start->first, first_name);
     }
+    if (!index.current.empty())
+        return index;
     FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_request);
 
     /// An incarnation is sent to Keeper only once. The next attempt takes a new one.

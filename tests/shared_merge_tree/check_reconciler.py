@@ -2735,7 +2735,12 @@ class AuditTest(unittest.TestCase):
         for count in (1, 2, 3):
             for names in itertools.combinations(objects, count):
                 with self.subTest(names=names), patch.dict(self.objects, {name: objects[name] for name in names}):
-                    status, text = self.audit()
+                    # A table that was cleaned without writing `end` leaves only `start`.
+                    is_ambiguous = names == (start,)
+                    if is_ambiguous:
+                        self.assertIn(f"orphan {start}", self.audit()[1])
+                        self.assertNotIn(notice, self.output.getvalue())
+                    status, text = self.audit(allow_waiting=is_ambiguous)
                     self.assertEqual(status, 0, text)
                     self.assertIn(notice, self.output.getvalue())
         for key, content in (
@@ -3879,6 +3884,7 @@ class AuditTest(unittest.TestCase):
             {alive: b"x"},
             {f"recovery_cross/{'9' * 32}/alive": b""},
             {start: None},
+            {end: None},
             {end: encode(f"decision: successor\nroot id: {EPOCH}\nsuccessor: {'9' * 32}\n")},
             {end: encode(f"decision: dropped\nroot id: {'9' * 32}\n")},
             {TABLE: table},
@@ -3890,10 +3896,6 @@ class AuditTest(unittest.TestCase):
                 for path in [path for path, data in self.objects.items() if data is None]:
                     self.objects.pop(path)
                 self.assertIn("orphan", self.audit()[1])
-        # A lone `start-1` is also what a `CREATE` can leave that was killed, so nothing shows that the decision is missing.
-        self.objects.pop(end)
-        self.assertEqual(self.audit(), (0, ""))
-        self.assertIn(f"unfinished CREATE {INC}\n", self.output.getvalue())
 
     def test_recovery_deltas(self):
         self.write_deltas()
