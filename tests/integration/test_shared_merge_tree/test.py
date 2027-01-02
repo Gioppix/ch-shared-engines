@@ -25,8 +25,8 @@ RETAINED = {
     "test_replicas_in_two_shards_of_a_cluster": (23, 85),
     "test_another_server_wants_the_name_of_a_table_without_a_session": (24, 86),
     "test_alter_of_a_table_with_its_own_disk": (25, 87),
-    "test_keeper_is_too_old": (25, 89),
-    "test_objects_of_dropped_tables_are_deleted": (27, 28),
+    "test_keeper_is_too_old": (26, 90),
+    "test_objects_of_dropped_tables_are_deleted": (28, 29),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -910,7 +910,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 26
+        assert len(incarnations) == 27
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
