@@ -10,7 +10,7 @@ The replicas of a `SharedMergeTree` table share one copy of the data. The data i
 There is one engine for each engine of the `MergeTree` family: `SharedMergeTree`, `SharedReplacingMergeTree`, `SharedSummingMergeTree`, `SharedAggregatingMergeTree`, `SharedCollapsingMergeTree`, `SharedVersionedCollapsingMergeTree`, `SharedCoalescingMergeTree` and `SharedGraphiteMergeTree`.
 
 <Note>
-The engine is new. It was tested on ARM servers only, mostly with a stand-in for Amazon S3, and for some hours with Amazon S3. So keep a [backup](#back-up-a-table) of everything that you cannot load again. Some statements are refused, see [What is not supported](#what-is-not-supported).
+The engine is new. It was tested mostly on ARM servers and with a stand-in for Amazon S3. With Amazon S3 it ran for some hours, and on one server with an AMD processor for about two. Intel processors were not tried. So keep a [backup](#back-up-a-table) of everything that you cannot load again. Some statements are refused, see [What is not supported](#what-is-not-supported).
 </Note>
 
 ## Create a table {#create-a-table}
