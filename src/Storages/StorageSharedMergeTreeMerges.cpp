@@ -975,14 +975,19 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     /// If other tables use many slots, only small merges are allowed, and no mutation. Nothing wakes this table when they have ended.
     auto waits_for_slots = [&]
     {
-        auto has_more = [](const Strings & found, const Strings & allowed)
-        {
-            return std::ranges::any_of(found, [&](const auto & partition_id) { return !std::ranges::contains(allowed, partition_id); });
-        };
-        if (has_more(getPartitionsWithMutations(std::numeric_limits<UInt64>::max()), partitions_with_mutations))
+        if (!max_bytes_to_mutate && !getPartitionsWithMutations(std::numeric_limits<UInt64>::max()).empty())
             return true;
         const auto free_selector = tryMakeMergeSelector(*this, /*aggressive=*/ false, /*as_with_free_pool=*/ true);
-        return free_selector && has_more(getPartitionsToMerge(*free_selector).to_merge, partitions.to_merge);
+        if (!free_selector)
+            return false;
+        /// Usually the limits are the same. Each log entry with a new part leads to a round, so it must not look at all parts twice then.
+        if (selector && selector->merge_with_ttl_allowed == free_selector->merge_with_ttl_allowed
+            && selector->merge_constraints.front().max_size_bytes == free_selector->merge_constraints.front().max_size_bytes)
+            return false;
+        return std::ranges::any_of(getPartitionsToMerge(*free_selector).to_merge, [&](const auto & partition_id)
+        {
+            return !std::ranges::contains(partitions.to_merge, partition_id);
+        });
     };
     if (partitions.to_merge.empty() && partitions.with_empty_parts.empty() && partitions_with_mutations.empty())
         return waits_for_slots() && look_again_soon();
