@@ -19,7 +19,6 @@
 #include <Common/Exception.h>
 #include <Common/ListWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
-#include <Common/UnorderedSetWithMemoryTracking.h>
 
 #include <filesystem>
 
@@ -171,24 +170,19 @@ private:
         if (!generation)
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The table has no state in the object storage, or has turned its recovery off");
 
-        const auto [state, records] = readRecoveryState(objects, row.table, *generation, ReadChain::Listed, check_cancelled);
+        const auto folded = readRecoveryState(objects, row.table, *generation, ReadChain::Listed, check_cancelled);
+        const auto & state = folded.state;
         row.generation = *generation;
         row.position = state.position;
         row.parts = state.parts.size();
         row.detached_parts = state.detached.size();
-        UnorderedSetWithMemoryTracking<String> detached;
-        for (const auto & part : state.detached)
-            detached.emplace(part.uid);
-        for (const auto & record : records)
-        {
+        const auto size = getSizeOfActiveParts(folded);
+        row.rows = size.rows;
+        row.bytes = size.bytes;
+        for (const auto & record : folded.records)
             for (const auto & dependency : record.deps)
                 if (dependency.incarnation != row.table.incarnation)
                     row.uses_data_of.emplace(dependency.incarnation);
-            if (detached.contains(record.uid))
-                continue;
-            row.rows += record.rows;
-            row.bytes += record.bytes;
-        }
         for (const auto & object : objects.listWithTimes())
             if (object.name.starts_with("delta-") || object.name.starts_with("base-") || object.name.starts_with("first-"))
                 row.last_write = std::max(row.last_write, object.last_modified);

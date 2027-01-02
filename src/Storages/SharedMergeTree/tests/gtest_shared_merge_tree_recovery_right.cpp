@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <filesystem>
 
 
@@ -134,10 +135,53 @@ TEST_F(SharedMergeTreeRecoveryRightTest, Dropped)
     expectOnly({a, b, c, lost}, third_root);
 
     decideAfterDrop(c, third_root, {});
-    expectOnly({a, b, c, lost}, third_root);
     EXPECT_TRUE(find(c, third_root).is_deleted);
+    /// Nobody can need an object of them any more, so everybody may delete what is left.
     for (const auto & incarnation : {a, b, c, lost})
-        EXPECT_FALSE(find(incarnation, third_root).last_incarnation);
+    {
+        for (const auto & root : {first_root, second_root, third_root, fourth_root})
+        {
+            const auto right = find(incarnation, root);
+            EXPECT_EQ(right.obstacle, "") << incarnation << " " << root;
+            EXPECT_FALSE(right.last_incarnation);
+            EXPECT_TRUE(right.is_last_dropped);
+            EXPECT_FALSE(right.is_dropped_by_another_root);
+            EXPECT_EQ(right.owner, third_root);
+        }
+    }
+}
+
+/// Another root may not delete anything before the decision, but it may decide. This is only about the incarnation that was dropped itself.
+TEST_F(SharedMergeTreeRecoveryRightTest, DroppedByAnotherRoot)
+{
+    recoverTwice();
+    auto check = [&](const Strings & by_another)
+    {
+        for (const auto & incarnation : {a, b, c, lost})
+            for (const auto & root : {first_root, second_root, third_root, fourth_root})
+                EXPECT_EQ(find(incarnation, root).is_dropped_by_another_root, root != third_root && std::ranges::contains(by_another, incarnation))
+                    << incarnation << " " << root;
+    };
+    /// The last one is a table.
+    check({});
+    for (const auto & incarnation : {a, b, c, lost})
+        EXPECT_FALSE(find(incarnation, first_root).is_last_dropped);
+
+    end(c, third_root, {});
+    check({c});
+    for (const auto & incarnation : {a, b, c, lost})
+        EXPECT_TRUE(find(incarnation, first_root).is_last_dropped);
+    EXPECT_NE(find(c, first_root).obstacle, "");
+
+    /// Somebody was faster and has brought it back.
+    const String next(32, 'e');
+    objects(next).write("predecessors", Predecessors{{{a, first_root, 16}, {b, second_root, 16}, {c, third_root, 16}}, {}});
+    objects(next).writeOnce(getGenerationStartName(1), GenerationStart{StateName{true, 1, 0, String(32, '0')}.toString(), {}});
+    decideAfterDrop(c, fourth_root, next);
+    decideAfterDrop(c, third_root, {});
+    check({});
+    EXPECT_FALSE(find(c, first_root).is_last_dropped);
+    expectOnly({a, b, c, lost}, fourth_root);
 }
 
 TEST_F(SharedMergeTreeRecoveryRightTest, CameBackAfterDrop)
@@ -164,10 +208,14 @@ TEST_F(SharedMergeTreeRecoveryRightTest, AttemptsOfDeletedTable)
     end(a, first_root, {});
     expectOnly({b}, "");
     decideAfterDrop(a, first_root, {});
-    expectOnly({a, b}, first_root);
+    for (const auto & root : {first_root, second_root})
+    {
+        EXPECT_TRUE(mayDelete(a, root));
+        EXPECT_TRUE(mayDelete(b, root));
+    }
     EXPECT_TRUE(find(b, first_root).is_lost_attempt);
 
-    /// Only the root that has dropped a table can decide to delete it.
+    /// Whoever decides to delete a table names the root that has dropped it.
     end(c, third_root, {});
     decideAfterDrop(c, fourth_root, {});
     EXPECT_THROW(find(c, third_root), Exception);

@@ -94,7 +94,7 @@ RecoveryRight findRecoveryRight(const String & incarnation, const String & root_
     }
 
     /// The side that has made the last incarnation has the right, or that has dropped it.
-    String owner;
+    auto & owner = result.owner;
     SetWithMemoryTracking<String> seen{current};
     while (decision)
     {
@@ -110,6 +110,13 @@ RecoveryRight findRecoveryRight(const String & incarnation, const String & root_
                 "The table {} was made under the root with the id {}, but dropped under {}", current, owner, decision->root_id);
     }
 
+    result.is_last_dropped = decision.has_value();
+    /// Nobody can need an object of these incarnations any more, so it does not matter who deletes it. Otherwise the objects would stay for ever
+    /// if the Keeper of the owner is lost.
+    if (decision && decision->is_deleted)
+        return result;
+
+    result.is_dropped_by_another_root = decision && current == incarnation && owner != root_id;
     if (owner != root_id)
         result.obstacle = current == incarnation
             ? fmt::format("The table {} was dropped under the root with the id {}, but this one has {}", incarnation, owner, root_id)
@@ -125,7 +132,7 @@ RecoveryRight findRecoveryRight(const String & incarnation, const String & root_
         else if (const auto end = objects.tryRead<GenerationEnd>(getGenerationEndName(*generation)); end && end->decision == "closed")
             result.obstacle = fmt::format("Somebody has begun to recover {}, the successor of the table {}", current, incarnation);
     }
-    if (result.obstacle.empty() && !(decision && decision->is_deleted))
+    if (result.obstacle.empty())
         result.last_incarnation = current;
     return result;
 }

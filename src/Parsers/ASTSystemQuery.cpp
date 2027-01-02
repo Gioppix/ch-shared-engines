@@ -326,6 +326,14 @@ void ASTSystemQuery::formatImpl(WriteBuffer & ostr, const FormatSettings & setti
 
             break;
         }
+        case Type::RELEASE_DROPPED_TABLES:
+        {
+            ostr << ' ';
+            print_identifier(disk);
+            if (is_release_executed)
+                print_keyword(" EXECUTE");
+            break;
+        }
         case Type::RELOAD_DICTIONARY:
         case Type::UNLOAD_DICTIONARY:
         case Type::RELOAD_FUNCTION:
@@ -862,6 +870,10 @@ void ASTSystemQuery::writeJSON(WriteBuffer & out) const
         w.writeString("filelog_file", *filelog_file);
     if (filelog_offset)
         w.writeUInt("filelog_offset", *filelog_offset);
+    if (is_restore_forced)
+        w.writeBool("is_restore_forced", true);
+    if (is_release_executed)
+        w.writeBool("is_release_executed", true);
     if (filelog_to_end)
         w.writeBool("filelog_to_end", true);
     if (!fail_point_name.empty())
@@ -1081,6 +1093,8 @@ void ASTSystemQuery::readJSON(const Poco::JSON::Object & json)
         filelog_file = r.getString("filelog_file");
     if (r.has("filelog_offset"))
         filelog_offset = r.getUInt("filelog_offset");
+    is_restore_forced = r.getBool("is_restore_forced");
+    is_release_executed = r.getBool("is_release_executed");
     filelog_to_end = r.getBool("filelog_to_end");
     fail_point_name = r.getString("fail_point_name");
     if (r.has("fail_point_action"))

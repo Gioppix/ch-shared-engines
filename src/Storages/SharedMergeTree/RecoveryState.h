@@ -123,6 +123,15 @@ struct FoldedState
     VectorWithMemoryTracking<PartRecord> records;
 };
 
+struct StateSize
+{
+    UInt64 rows = 0;
+    UInt64 bytes = 0;
+};
+
+/// The size of the active parts. Every part needs its record in `records`.
+StateSize getSizeOfActiveParts(const FoldedState & state);
+
 /// Applies entries of the log to a state. The result depends on nothing else, so everybody who folds the same entries gets the same state,
 /// and it can be compared with Keeper.
 class StateFold

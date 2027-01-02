@@ -1,0 +1,28 @@
+2 2 2 2 2	3
+-- the other Keeper has left no sign, or it is in use
+gone	1	1	0	\N	\N	stays	has left no sign of life
+own	0	0	0	\N	\N	stays	dropped under this Keeper
+gone	1	1	1	\N	\N	stays	is in use
+own	0	0	0	\N	\N	stays	dropped under this Keeper
+0
+-- it is lost, and without EXECUTE the statement only looks
+gone	1	1	1	3	1	can be released	
+own	0	0	0	\N	\N	stays	dropped under this Keeper
+0
+chain end predecessors start table
+-- both rights are needed for all tables
+have the grant SYSTEM RESTORE REPLICA ON *.*.
+have the grant DROP TABLE ON *.*.
+0
+-- released, but the other Keeper could still come back
+1
+2 2 2 2 2	3
+chain end predecessors start table
+-- it does not
+0 0 2 2 2	3
+after end predecessors start
+attempt end generation start
+format version: 1
+decision: deleted
+root id: the lost one
+x-written by: this one

@@ -664,6 +664,15 @@ bool ParserSystemQuery::parseImpl(IParser::Pos & pos, ASTPtr & node, Expected & 
                 return false;
             break;
         }
+        case Type::RELEASE_DROPPED_TABLES:
+        {
+            /// One server does this for all, so there is no `ON CLUSTER`.
+            ASTPtr disk;
+            if (!ParserIdentifier{}.parse(pos, disk, expected) || !tryGetIdentifierNameInto(disk, res->disk))
+                return false;
+            res->is_release_executed = ParserKeyword(Keyword::EXECUTE).ignore(pos, expected);
+            break;
+        }
         case Type::RESTORE_DATABASE_REPLICA:
         {
             if (!parseQueryWithOnCluster(res, pos, expected))
@@ -2401,6 +2410,26 @@ It needs two privileges on the recovered table, because it deletes data for good
 
 **What is lost for good:** data that is only in the lost table. That is what was inserted there in the last seconds before the loss and is not in the recovered table, and what servers have written that still use the old ClickHouse Keeper. Check the recovered table before you release the lost one. If the recovered table itself is dropped, its lost tables are released after the lifetime of the dropped table.
 
+### SYSTEM RELEASE DROPPED TABLES {#release-dropped-tables}
+
+Only for `SharedMergeTree` tables, and only after ClickHouse Keeper has lost its data. The objects of a dropped table are deleted some time after the `DROP TABLE`, and only ClickHouse Keeper knows that this still has to be done. So they stay in the object storage if it is lost before.
+
+```sql
+SYSTEM RELEASE DROPPED TABLES disk_name [EXECUTE]
+```
+
+Without `EXECUTE`, the statement only shows the dropped tables of this disk that still have objects: `path`, `incarnation`, `root_id`, `drop_time`, `last_sign_time`, `rows`, `bytes`, `state` and `reason`. The `root_id` is the identity of the ClickHouse Keeper under which the table was dropped, and `last_sign_time` is when a server has shown for the last time that it uses this ClickHouse Keeper. The `state` is
+
+- `can be released`,
+- `released`: the servers look after the table already, see `system.shared_merge_tree_dropped`,
+- `stays`, and then `reason` says why. Tables that were dropped under the present ClickHouse Keeper belong here, because they need no statement.
+
+With `EXECUTE`, all tables with `can be released` become `released`. This deletes nothing yet. After the same time as for a dropped table, and when the lost ClickHouse Keeper has shown no sign for seven days, the servers delete the objects for good. They do not wait these seven days for what is left of a table that it had already begun to delete. So recover the lost tables first, and make sure that nobody needs rows of a dropped table any more.
+
+**What is not shown:** tables without recovery (`shared_merge_tree_recovery_period_seconds = 0`), because nothing in the object storage says whether such a table was dropped, and tables whose `DROP TABLE` was not finished. These can still be recovered with [`SYSTEM RESTORE REPLICA`](#restore-replica), and then dropped.
+
+The statement needs the privileges `SYSTEM RESTORE REPLICA` and `DROP TABLE` on all tables. One server does this for all others. It writes a small object and deletes it again, to learn the time of the object storage, also without `EXECUTE`.
+
 ### SYSTEM RESTORE DATABASE REPLICA {#restore-database-replica}
 
 Restores a replica if data is [possibly] present but Zookeeper metadata is lost.
@@ -2768,6 +2797,7 @@ SYSTEM SYNC REPLICA | DATABASE REPLICA | TRANSACTION LOG | FILE CACHE | FILESYST
 SYSTEM RESTART REPLICA [db.]name
 SYSTEM RESTORE REPLICA [db.]name [FORCE]
 SYSTEM RELEASE LOST TABLE [db.]name
+SYSTEM RELEASE DROPPED TABLES disk_name [EXECUTE]
 SYSTEM REFRESH VIEW | WAIT VIEW | CANCEL VIEW [db.]name
 SYSTEM WAIT QUERY RUNNER [db.]name
 SYSTEM UNFREEZE WITH NAME 'backup_name'

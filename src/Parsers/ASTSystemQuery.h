@@ -72,6 +72,7 @@ public:
         RESTART_REPLICA,
         RESTORE_REPLICA,
         RELEASE_LOST_TABLE,
+        RELEASE_DROPPED_TABLES,
         RESTORE_DATABASE_REPLICA,
         WAIT_LOADING_PARTS,
         WAIT_QUERY_RUNNER,
@@ -207,6 +208,8 @@ public:
     bool if_exists = false;
     /// SYSTEM RESTORE REPLICA t FORCE
     bool is_restore_forced = false;
+    /// SYSTEM RELEASE DROPPED TABLES disk EXECUTE. Otherwise the statement only shows them.
+    bool is_release_executed = false;
     bool distributed_cache_drop_connections = false;
     bool with_tables{false};
 

@@ -103,6 +103,22 @@ if [[ ${3-} == --recovery-only ]]; then
     check MissEnd 13 'Temporal property EventuallyPublished was violated'
     check StopOnDecision 13 'Temporal property EventuallyPublished was violated'
 
+    model=Leftovers
+    check None 0 'Model checking completed. No error has been found.'
+    check None 0 'Model checking completed. No error has been found.' Fault LeftoversLoss
+    check NoEnd 12 'Invariant ObjectsAreThere is violated'
+    check AssumeDecision 12 'Invariant ObjectsAreThere is violated'
+    check IgnoreEnd 12 'Invariant ObjectsAreThere is violated'
+    check SilentShare 12 'Invariant ObjectsAreThere is violated'
+    check BeforeDecision 12 'Invariant CanComeBack is violated'
+    check BeforeDecision 12 'Invariant ObjectsAreThere is violated' Fault LeftoversLoss
+    check EarlyPredecessor 12 'Invariant CanComeBack is violated'
+    check EarlyPredecessor 12 'Invariant ObjectsAreThere is violated' Fault LeftoversLoss
+    check Overwrite 12 'Invariant Once is violated'
+    check Overwrite 12 'Invariant ObjectsAreThere is violated' Fault LeftoversLoss
+    check ForgetEnd 12 'Invariant ObjectsAreThere is violated' Fault LeftoversLoss
+    check OnlyOwner 13 'Temporal property EventuallyGone was violated'
+
     model=Abandon
     check None 0 'Model checking completed. No error has been found.'
     check LeakRef 12 'Invariant I10 is violated'
