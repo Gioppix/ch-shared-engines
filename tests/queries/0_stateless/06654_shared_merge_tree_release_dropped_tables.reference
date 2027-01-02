@@ -1,4 +1,4 @@
-1 2 2 2 2	3
+2 2 2 2 2	3
 -- the other Keeper has left no sign, or it is in use
 gone	1	1	0	\N	\N	stays	has left no sign of life
 own	0	0	0	\N	\N	stays	dropped under this Keeper
@@ -16,7 +16,7 @@ have the grant DROP TABLE ON *.*.
 0
 -- released, but the other Keeper could still come back
 1
-1 2 2 2 2	3
+2 2 2 2 2	3
 chain end predecessors start table
 -- it does not
 0 0 2 2 2	3
