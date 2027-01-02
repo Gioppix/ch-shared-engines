@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Tags: zookeeper, no-fasttest, no-parallel
+# Tags: zookeeper, no-fasttest, no-parallel, long
 # no-fasttest: needs S3
 # no-parallel: enables failpoints, which work for all tables of the server
+# long: waits for several rounds of the task that deletes
 
 # The client also prints log messages of the server, and one of them can name another error than the statement.
 CLICKHOUSE_CLIENT_SERVER_LOGS_LEVEL=fatal
@@ -51,7 +52,9 @@ function count_blobs()
 
 function show_recovery_objects()
 {
-    sql "SELECT arrayStringConcat(arraySort(groupUniqArray(extract(_file, '^[a-z]+'))), ' ') FROM $(objects "recovery/$1/*")"
+    # How the chain is divided depends on the time.
+    sql "SELECT arrayStringConcat(arraySort(groupUniqArray(extract(_file, '^[a-z]+') AS kind IN ('first', 'delta', 'segment', 'base') ? 'chain' : kind)), ' ')
+        FROM $(objects "recovery/$1/*")"
 }
 
 function read_object()
@@ -110,10 +113,13 @@ function is_registered()
 
 function create()
 {
-    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '1') ORDER BY k
+    sql "CREATE TABLE $1 (k UInt64) ENGINE = SharedMergeTree('$path/$1', '1') PARTITION BY intDiv(k, 10) ORDER BY k
         SETTINGS disk = disk(name = '$disk', type = s3, endpoint = '$place', access_key_id = 'clickhouse', secret_access_key = 'clickhouse'),
-            shared_merge_tree_recovery_period_seconds = ${2:-1000}, shared_merge_tree_disable_merges_and_mutations_assignment = 1"
-    sql "INSERT INTO $1 VALUES (1), (2)"
+            shared_merge_tree_recovery_period_seconds = ${2:-1000}, shared_merge_tree_disable_merges_and_mutations_assignment = 1,
+            min_bytes_for_full_part_storage = 1000000000, min_rows_for_full_part_storage = 1000000000, min_bytes_for_wide_part = 1000000000"
+    sql "INSERT INTO $1 VALUES (1), (2), (10)"
+    # Waits until the object storage has everything.
+    sql "ALTER TABLE $1 DROP PARTITION 1"
 }
 
 sql "CREATE TABLE somewhere (k UInt64) ENGINE = SharedMergeTree('$path/somewhere', '1') ORDER BY k SETTINGS storage_policy = 's3_cache'"
@@ -132,14 +138,14 @@ sql "DROP TABLE own SYNC"
 # It was recovered before, so it uses objects of the table before it.
 create gone
 before=$(get_incarnation gone)
-sql "ALTER TABLE gone MODIFY COMMENT 'waits until the object storage has the insert'"
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/gone'"
 wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'gone'"
 sql "DETACH TABLE gone"
 sql "ATTACH TABLE gone"
 sql "SYSTEM RESTORE REPLICA gone FORCE"
 gone=$(get_incarnation gone)
-sql "INSERT INTO gone VALUES (3)"
+sql "INSERT INTO gone VALUES (3), (11)"
+sql "ALTER TABLE gone DROP PARTITION 1"
 sql "DROP TABLE gone SYNC"
 forget_registration "$gone"
 for object in "$gone/table" "$gone/end" "$before/end"; do move_to_lost_root "recovery/$object"; done
@@ -154,7 +160,6 @@ move_to_lost_root "recovery/$without_recovery/table"
 # Keeper was lost before the end of this `DROP`, so this one can be recovered.
 create unfinished
 unfinished=$(get_incarnation unfinished)
-sql "ALTER TABLE unfinished MODIFY COMMENT 'waits until the object storage has the insert'"
 $CLICKHOUSE_KEEPER_CLIENT -q "rmr '$path/unfinished'"
 $CLICKHOUSE_KEEPER_CLIENT -q "rm '$root/tables/$unfinished'"
 wait_for "SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = 'unfinished'"
@@ -220,4 +225,6 @@ sql "DROP TABLE kept SYNC"
 wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE prefix LIKE '%$CLICKHOUSE_TEST_UNIQUE_NAME%'"
 # The audit does not know these objects, because it reads only the common place, where `somewhere` stays.
 for object in $(sql "SELECT DISTINCT substring(_path, position(_path, '/') + 1) FROM $(objects "**")"); do delete_object "$bucket$object"; done
+# The list does not have empty objects.
+delete_object "${place}recovery_cross/$lost_root/alive"
 sql "SYSTEM STOP MERGES somewhere"
