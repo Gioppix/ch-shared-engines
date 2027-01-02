@@ -1,0 +1,9 @@
+-- somebody else was faster
+parts	10
+10	55
+-- an error while it chooses the parts
+parts	10
+10	55
+-- another replica has a job for the parts, and gives it up
+parts	10
+10	55

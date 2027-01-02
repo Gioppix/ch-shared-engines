@@ -35,6 +35,8 @@ public:
     bool isPostponed(const String & part_name, UInt64 now) const;
     /// Whether Keeper has said a moment ago that nothing of this kind can be done there.
     bool isPartitionPostponed(const String & partition_id, UInt64 now, Work work) const;
+    /// Whether anything is held back only for some time. What a merge of this server holds back does not count, because its end wakes the table.
+    bool hasPostponed(UInt64 now) const;
     void removeExpired(UInt64 now);
 
     /// Somebody has a job for these parts. For a foreign one nobody says when it ends without a result, so it is asked again later.
