@@ -210,6 +210,8 @@ private:
     void delaySweepAfterError();
     /// The next sweep begins at once.
     void acceptSweepRequest();
+    /// The next try of a sweep that somebody has asked for, if that is before the next round. Returns false if there is none.
+    bool scheduleRequestedSweep();
 
     /// Returns false if old tokens can be left.
     bool removeOldTokens(const Joined & current);

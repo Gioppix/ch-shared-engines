@@ -130,6 +130,17 @@ void SharedMergeTreeCleaner::acceptSweepRequest()
     next_retry_seconds = min_retry_seconds;
 }
 
+bool SharedMergeTreeCleaner::scheduleRequestedSweep()
+{
+    const auto delay_ms = getSweepDelayMs();
+    /// Without a wait, the sweep only goes on in the next round.
+    if (!is_sweep_requested_now || !sweep_wait_ms || !delay_ms || *delay_ms >= getPeriodMs())
+        return false;
+    /// A new entry of the log can have scheduled a run already, after the whole period, which can be long.
+    scheduleRequestedRun(*delay_ms);
+    return true;
+}
+
 bool SharedMergeTreeCleaner::sweep(const JoinedPtr & joined)
 {
     if (!getSweepPeriod())
