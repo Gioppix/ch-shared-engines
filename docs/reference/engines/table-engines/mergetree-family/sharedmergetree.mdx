@@ -400,8 +400,8 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10;
 
 | Before the loss | After the recovery |
 |---|---|
-| Rows that were inserted earlier than about the last minute | They are in the table |
-| Inserts of up to about the last minute, also if the client got no error | They are [detached parts](#unconfirmed-inserts), and come back only when you attach them |
+| Rows that were inserted earlier than about the last minute (the last two periods, if you have changed the setting) | They are in the table |
+| Inserts of up to about the last minute (the last two periods, if you have changed the setting), also if the client got no error | They are [detached parts](#unconfirmed-inserts), and come back only when you attach them |
 | Other statements that have returned without an error | They stay done |
 | A statement that was still running | It is done or not. A lost `ALTER` has to be repeated |
 | Mutations that were not done | They go on |
