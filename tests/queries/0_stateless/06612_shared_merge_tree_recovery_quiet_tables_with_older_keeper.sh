@@ -32,6 +32,18 @@ function wait_for()
     echo "timeout: $1"
 }
 
+# A table uses its old session until the task of its session has run, and on a server with many tables that takes a while. Until then, its statements
+# fail with `Session expired`, and `is_readonly` is still 0.
+function reconnect()
+{
+    sql "SYSTEM RECONNECT ZOOKEEPER"
+    for table in "$@"; do
+        wait_for "SELECT count() FROM system.zookeeper WHERE name = 'active'
+            AND path IN (SELECT concat('$path/$table/epochs/', name) FROM system.zookeeper WHERE path = '$path/$table/epochs')
+            AND ephemeralOwner = (SELECT client_id FROM system.zookeeper_connection WHERE name = 'default')"
+    done
+}
+
 function get_incarnation()
 {
     sql "SELECT substring(name, 7) FROM system.zookeeper WHERE path = '$path/$1' AND name LIKE 'table-%'"
@@ -72,6 +84,9 @@ place="$bucket$CLICKHOUSE_TEST_UNIQUE_NAME/"
 for table in last released gone; do create $table 1 1; done
 create last_without_recovery 1 0
 for table in last released gone last_without_recovery; do sql "INSERT INTO $table VALUES (1)"; done
+# The log of the recovery is written once per second. A release build removes the table from Keeper before that, and the row would only be offered as a detached part.
+wait_for "SELECT toUInt64(extract(value, 'position: ([0-9]+)')) = (SELECT toUInt64(substring(max(name), 5)) FROM system.zookeeper WHERE path = '$path/released/log')
+    FROM system.zookeeper WHERE path = '$path/released' AND name = 'recovery'"
 last=$(get_incarnation last)
 last_without_recovery=$(get_incarnation last_without_recovery)
 gone=$(get_incarnation gone)
@@ -96,7 +111,7 @@ mark="$cross/mark-$(printf '%020d' $((number + 5)))"
 sql "INSERT INTO FUNCTION s3('$mark', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String')
     SELECT concat('format version: 1\nid: ', lower(hex(randomString(16))), '\n')"
 # What was proven counts for the session.
-sql "SYSTEM RECONNECT ZOOKEEPER"
+reconnect last last_without_recovery released
 
 echo "-- the last replica of a table"
 sql "DROP TABLE last SYNC"
@@ -118,7 +133,7 @@ sql "SELECT count() > 0, (SELECT count() FROM $(objects "recovery/$gone/after-d*
 
 echo "-- Keeper has all its data again"
 curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$mark"
-sql "SYSTEM RECONNECT ZOOKEEPER"
+reconnect released
 # The names of the replicas that were dropped are still in Keeper.
 create last 2 1
 create last_without_recovery 2 0

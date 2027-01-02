@@ -7,6 +7,7 @@
 #include <Storages/SharedMergeTree/RecoveryChain.h>
 #include <Storages/SharedMergeTree/RecoveryIndex.h>
 #include <Storages/SharedMergeTree/RecoveryRecords.h>
+#include <Storages/SharedMergeTree/SharedMergeTreeRecovery.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeRecoveryObjects.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Common/Exception.h>
@@ -2157,6 +2158,51 @@ TEST_F(SharedMergeTreeRecoveryChain, ManyDeltas)
     expectState(9);
     remove(getDeltaName(1, 4));
     EXPECT_THROW(read(), Exception);
+}
+
+/// Who writes the next delta: the first one whose time is over.
+TEST(SharedMergeTreeRecovery, WaitForTheNextDelta)
+{
+    constexpr UInt64 period = 30'000;
+    const auto get = [](bool is_change, bool is_last_writer, bool is_alone = false, UInt64 hash = 0)
+    {
+        return SharedMergeTreeRecovery::getWaitMs(period, is_change, is_last_writer, is_alone, hash);
+    };
+    EXPECT_EQ(get(false, true), period);
+    EXPECT_EQ(get(false, true, true), period);
+    EXPECT_EQ(get(false, false, false, 12'345), period + 10'000);
+    /// Another one is always earlier than the last writer, and never later than it would have been.
+    for (const auto hash : {UInt64(0), UInt64(9'999), UInt64(10'000), std::numeric_limits<UInt64>::max()})
+    {
+        EXPECT_GE(get(true, false, false, hash), 20'000);
+        EXPECT_LT(get(true, false, false, hash), period);
+    }
+    EXPECT_NE(get(true, false, false, 1), get(true, false, false, 2));
+    EXPECT_EQ(get(true, true), period + 10'000);
+    /// Nobody else has come the last time.
+    EXPECT_EQ(get(true, true, true), period);
+    /// The shortest period.
+    EXPECT_EQ(SharedMergeTreeRecovery::getWaitMs(1, true, false, false, 7), 0);
+}
+
+/// Two servers must not give all their tables to each other.
+TEST(SharedMergeTreeRecovery, HalfOfTheWritersChange)
+{
+    size_t changes = 0;
+    size_t changes_again = 0;
+    for (size_t i = 0; i < 1000; ++i)
+    {
+        const auto incarnation = fmt::format("{:032x}", i);
+        for (Int32 version = 1; version < 20; ++version)
+            EXPECT_FALSE(SharedMergeTreeRecovery::isChangeOfWriter(incarnation, version));
+        const bool is_change = SharedMergeTreeRecovery::isChangeOfWriter(incarnation, 20);
+        changes += is_change;
+        changes_again += is_change && SharedMergeTreeRecovery::isChangeOfWriter(incarnation, 40);
+    }
+    EXPECT_GT(changes, 400);
+    EXPECT_LT(changes, 600);
+    EXPECT_GT(changes_again, 150);
+    EXPECT_LT(changes_again, 350);
 }
 
 /// The listing has gone past the place of a delta when it is written, and then comes to the next one.

@@ -72,8 +72,9 @@ function release()
     sql "ALTER TABLE $1_1 DETACH PARTITION 1"
     sql "ALTER TABLE $1_1 ATTACH PARTITION 1"
     # Everything older has to go first. Otherwise the round below stops before it removes the dropped part, and what waits leads to a new one.
-    for _ in {1..30}; do
-        [[ $(count_retired) == 1 && $(count_entries) == 1 ]] && break
+    # That takes until the recovery has written these entries. In a release build, 30 rounds are over before that.
+    local end=$((SECONDS + 90))
+    until [[ $(count_retired) == 1 && $(count_entries) == 1 ]] || ((SECONDS >= end)); do
         clean "$1_1"
     done
     count_retired

@@ -12,6 +12,7 @@
 #include <Common/CurrentThread.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/SipHash.h>
 #include <Common/ThreadGroupSwitcher.h>
 #include <Common/ThreadStatus.h>
 #include <Common/ZooKeeper/ZooKeeper.h>
@@ -69,6 +70,8 @@ constexpr UInt64 max_ms_between_looks = 240'000;
 /// as a tenth of the parts, but not after a few entries of a small table.
 constexpr size_t max_deltas_after_base = 1000;
 constexpr size_t min_entries_before_base = 1000;
+/// Then another replica can write the next one, if there is one.
+constexpr Int32 deltas_of_one_writer = 20;
 /// All of them are in memory. After a base that nobody could write for a long time, several ones follow each other.
 constexpr size_t max_deltas_in_base = 10'000;
 /// If the setting is 0 on this server, but the table was created with recovery.
@@ -246,6 +249,7 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::compare
         compared = {
             .generation = recovery.generation,
             .position = recovery.position,
+            .version = found.version,
             .base_position = chain->beginning,
             .deltas_after_base = chain->deltas,
             .look_ns = now_ns,
@@ -277,6 +281,7 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
             last_look_for_end_ns = compared->look_ns;
             base_position = compared->base_position;
             deltas_after_base = compared->deltas_after_base;
+            counted_version = compared->version;
             {
                 std::lock_guard lock(checked_mutex);
                 if (checked_incarnation != table.getMarker().incarnation)
@@ -564,6 +569,44 @@ void SharedMergeTreeRecovery::compareBeforeSweep(const Joined & current)
             "The objects that seem to belong to nobody stay, because the object {} of the recovery is damaged", damaged_object);
 }
 
+void SharedMergeTreeRecovery::countDeltas(Int32 version)
+{
+    Int32 counted = counted_version;
+    while (counted < version)
+    {
+        if (counted_version.compare_exchange_weak(counted, version))
+        {
+            deltas_after_base += version - counted;
+            return;
+        }
+    }
+}
+
+bool SharedMergeTreeRecovery::isChangeOfWriter(const String & incarnation, Int32 version)
+{
+    if (version % deltas_of_one_writer != 0)
+        return false;
+    /// Only in half of the cases. The last writer does not come first at a change, so with a change each time, two servers would give all their
+    /// tables to each other again and again.
+    SipHash hash;
+    hash.update(incarnation);
+    hash.update(version);
+    return hash.get64() % 2 == 1;
+}
+
+UInt64 SharedMergeTreeRecovery::getWaitMs(UInt64 period_ms, bool is_change, bool is_last_writer, bool is_alone, UInt64 hash)
+{
+    const UInt64 third = std::max<UInt64>(1, period_ms / 3);
+    /// The others leave the one that wrote the last delta enough time for the next one. With the same time for all, two of them that
+    /// have written at once would do so again in each period, because both begin to wait when they have finished.
+    if (!is_change)
+        return is_last_writer ? period_ms : period_ms + third;
+    /// Earlier than usual and not later, because until the next delta the newest inserts are only in Keeper.
+    if (!is_last_writer)
+        return std::max(period_ms, third) - third + hash % third;
+    return is_alone ? period_ms : period_ms + third;
+}
+
 void SharedMergeTreeRecovery::advancePosition(const String & incarnation, Int64 new_position)
 {
     std::lock_guard lock(checked_mutex);
@@ -603,6 +646,7 @@ bool SharedMergeTreeRecovery::writeDelta(const Joined & current, Int64 last_entr
         throw Exception(ErrorCodes::CORRUPTED_DATA, "The recovery of the table is {} in the generation {} instead of on in {}",
             read.recovery.state, read.recovery.generation, generation.load());
     position = read.recovery.position;
+    countDeltas(read.version);
     /// Another replica has written a delta, and no entry has come since that would have shown it.
     if (seen && std::exchange(*seen, read.version) != read.version)
         return false;
@@ -652,7 +696,7 @@ bool SharedMergeTreeRecovery::writeDelta(const Joined & current, Int64 last_entr
         if (seen)
             *seen = read.version + 1;
         last_written = last;
-        ++deltas_after_base;
+        countDeltas(read.version + 1);
         LOG_DEBUG(log, "The object storage has the log up to the entry {}", last);
     }
     return true;
@@ -962,13 +1006,15 @@ void SharedMergeTreeRecovery::run()
         const auto lacks_entry = [&] { return current && storage.updater->getNewestEntry() > position; };
         if (lacks_entry())
         {
-            /// Every replica looks at this, and the first one that sees no progress for long enough writes. After that, the others see
-            /// progress, so it is always the same one as long as it lives.
+            /// Every replica looks at this, and the first one that sees no progress for long enough writes, see `getWaitMs`. After that, the others
+            /// see progress.
             const auto seen = storage.updater->tryGetSeenRecovery(seen_epoch);
             if (seen && (!seen_version || *seen_version < seen->version))
             {
                 seen_version = seen->version;
-                since_seen.restart();
+                /// Not from now on, because this looks only a few times in each period.
+                since_seen = Stopwatch(STOPWATCH_DEFAULT_CLOCK, seen->since_ns, /*is_running_=*/ true);
+                countDeltas(seen->version);
                 advancePosition(current->table->getMarker().incarnation, parseRecord<Recovery>(seen->record).position);
             }
         }
@@ -993,10 +1039,19 @@ void SharedMergeTreeRecovery::run()
             /// Only a join does not wait for the period: if Keeper starts with a copy from before it, a `DROP TABLE` on another replica has to
             /// find it in the object storage.
             const auto missing_join = may_be_urgent ? findMissingJoin(*current) : std::nullopt;
-            /// The others leave the one that wrote the last delta enough time for the next one. With the same time for all, two of them that
-            /// have written at once would do so again in each period, because both begin to wait when they have finished.
-            const UInt64 wait_ms = last_written == position ? period_ms : period_ms + next_run_ms;
-            if (missing_join || since_seen.elapsedMilliseconds() + next_run_ms / 2 >= wait_ms)
+            const bool is_last_writer = last_written == position;
+            is_alone = is_alone && is_last_writer;
+            const auto & incarnation = current->table->getMarker().incarnation;
+            const bool is_change = seen_version && isChangeOfWriter(incarnation, *seen_version);
+            SipHash hash;
+            hash.update(incarnation);
+            hash.update(current->epoch.epoch);
+            hash.update(position.load());
+            const UInt64 wait_ms = getWaitMs(period_ms, is_change, is_last_writer, is_alone, hash.get64());
+            const UInt64 waited_ms = since_seen.elapsedMilliseconds();
+            if (!missing_join && waited_ms < wait_ms)
+                next_run_ms = std::min(next_run_ms, wait_ms - waited_ms);
+            else
             {
                 /// Otherwise a statement is writing. A thread of the pool does not wait for it, the next run looks again.
                 std::unique_lock lock(write_mutex, std::try_to_lock);
@@ -1007,6 +1062,8 @@ void SharedMergeTreeRecovery::run()
                     const auto last_entry = std::max(storage.updater->getNewestEntry(), missing_join.value_or(0));
                     /// The delta of another replica can end before the join.
                     auto * seen = missing_join ? nullptr : &seen_version;
+                    if (is_last_writer && is_change && !missing_join)
+                        is_alone = true;
                     while (!stopped && last_entry > position && writeDelta(*current, last_entry, seen))
                         ;
                     since_seen.restart();

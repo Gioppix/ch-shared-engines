@@ -4,7 +4,6 @@ a replica that runs
 after a restart it has everything, and only the object storage lacks something
 2
 3
-1
 the statements are committed, and are not repeated
 (ABORTED)
 The statement has changed the table before this error, completely or in part, so it is not executed again
@@ -21,7 +20,6 @@ a replica that runs
 after a restart it has everything, and only the object storage lacks something
 2
 3
-1
 the statements are committed, and are not repeated
 (ABORTED)
 The statement has changed the table before this error, completely or in part, so it is not executed again

@@ -1,5 +1,6 @@
 import concurrent.futures
 import io
+import os
 import time
 import zlib
 
@@ -24,6 +25,7 @@ RETAINED = {
     "test_replicas_in_two_shards_of_a_cluster": (23, 85),
     "test_another_server_wants_the_name_of_a_table_without_a_session": (24, 86),
     "test_alter_of_a_table_with_its_own_disk": (25, 87),
+    "test_keeper_is_too_old": (25, 89),
     "test_objects_of_dropped_tables_are_deleted": (27, 28),
 }
 
@@ -823,6 +825,60 @@ def test_alter_of_a_table_with_its_own_disk():
     finally:
         node1.exec_in_container(["rm", "-f", config])
         node1.restart_clickhouse()
+
+
+def test_keeper_is_too_old():
+    """With an older Keeper, the other replicas would not see new rows, and no error would say so. So no table works with it, also not `t`, which
+    the audit after the test needs again."""
+    keepers = ["zoo1", "zoo2", "zoo3"]
+    reason = "requires ClickHouse Keeper 26.10 or newer"
+
+    def turn_flag(is_on):
+        # A Keeper before version 26.10 does not have this flag. Since then, it is on by default.
+        for i in range(1, 4):
+            directory = os.path.join(f"{cluster.keeper_instance_dir_prefix}{i}", "config", f"keeper_config{i}.d")
+            with open(os.path.join(directory, "list_with_options.yaml"), "w") as config:
+                config.write(f"keeper_server:\n    feature_flags:\n        list_with_options: {int(is_on)}\n")
+        cluster.kill_zookeeper_nodes(keepers)
+        cluster.start_zookeeper_nodes(keepers)
+        cluster.wait_zookeeper_nodes_to_start(keepers)
+
+    def create(table, shard):
+        return (
+            f"CREATE TABLE {table} (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/5e0c7a14-2d8b-4f36-9b1e-c83f6a7d2e95/{shard}', '{{replica}}') "
+            "ORDER BY k SETTINGS storage_policy = 's3', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        )
+
+    def wait_for_all_tables(node, condition):
+        query = f"SELECT count() > 0 AND countIf(NOT ({condition})) = 0 FROM system.replicas WHERE database = 'default'"
+        node.query_with_retry(query, retry_count=240, sleep_time=0.5, check_callback=lambda result: result == "1\n")
+        assert node.query(query) == "1\n"
+
+    for node in (node1, node2):
+        node.query(create("refused", "s1"))
+    node1.query("INSERT INTO refused VALUES (1)")
+    node2.query("SYSTEM SYNC REPLICA refused")
+
+    turn_flag(False)
+    # One server gets a new session, and the other one starts with such a Keeper.
+    node2.restart_clickhouse()
+    for node in (node1, node2):
+        wait_for_all_tables(node, f"is_readonly AND position(zookeeper_exception, '{reason}') > 0")
+        for statement in ("SELECT * FROM refused", "INSERT INTO refused VALUES (2)"):
+            error = node.query_and_get_error(statement)
+            assert "TABLE_IS_READ_ONLY" in error and reason in error
+        error = node.query_and_get_error(create("another", "s2"))
+        assert "SUPPORT_IS_DISABLED" in error and reason in error
+
+    turn_flag(True)
+    for node in (node1, node2):
+        wait_for_all_tables(node, "NOT is_readonly")
+    node1.query("INSERT INTO refused VALUES (2)")
+    node2.query("SYSTEM SYNC REPLICA refused")
+    for node in (node1, node2):
+        assert node.query("SELECT sum(k) FROM refused") == "3\n"
+    for node in (node2, node1):
+        node.query("DROP TABLE refused SYNC")
 
 
 def test_objects_of_dropped_tables_are_deleted():

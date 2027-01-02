@@ -2,7 +2,7 @@
 
 For one person who hosts this and has never seen the code: from nothing to two servers that share their tables in a bucket. What to do when something goes wrong is in `RUNBOOK.md`. The statements are explained on the page for users, `docs/reference/engines/table-engines/mergetree-family/sharedmergetree.mdx`. All files that are named here are in `utils/shared-merge-tree/install/`.
 
-**Know this first.** The engine is new. It was tested **on ARM servers only** (`aarch64`), mostly with a stand-in for Amazon S3 (MinIO), and for some hours with Amazon S3. So keep a backup of everything that you cannot load again. Another object storage has to support conditional writes (`If-None-Match`), which `CREATE TABLE` checks.
+**Know this first.** The engine is new. It was tested **mostly on ARM servers** (`aarch64`) and with a stand-in for Amazon S3 (MinIO). Earlier versions ran with Amazon S3 for some hours, and this one on one server with an AMD processor (`x86_64`) for about two. Intel processors were not tried. So keep a backup of everything that you cannot load again. Another object storage has to support conditional writes (`If-None-Match`), which `CREATE TABLE` checks.
 
 **Try it on one machine before you rent anything.** Build the image (part 2), then start `compose.yaml`: three Keeper nodes, two servers and MinIO, with the same configuration files as a real installation. Parts 5 to 8 work there too.
 
@@ -41,7 +41,7 @@ Server, Keeper and client are one file, `clickhouse`. This command in a checkout
 JOBS=6 utils/shared-merge-tree/install/build.sh     # the result is build_release/programs/clickhouse
 ```
 
-With 8 ARM cores and 24 GiB of memory it takes about 2 hours. It needs about 40 GB of disk. The script as a whole has not been run yet, only its options were used for our builds. **Write down the commit** (`git rev-parse HEAD`): all servers and Keeper nodes should run the same one.
+With 8 ARM cores and 24 GiB of memory it takes about 2 hours. It needs about 40 GB of disk. The script as a whole has not been run yet, only its options were used for our builds. **Write down the commit** (`git rev-parse HEAD`): all servers and Keeper nodes should run the same one. The servers refuse to create or open tables of this engine with a Keeper before version 26.10, because it does not tell the other replicas about new data.
 
 **As a container image,** with the Dockerfile of the official image:
 

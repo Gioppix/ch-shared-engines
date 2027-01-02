@@ -1,0 +1,39 @@
+compact
+  while it waits
+    [1, [0,0], ["a","b"], 2, "old", 7]
+    [2, [3,4,5], ["p","q","r"], 3, "new", 8]
+  after it
+    [1, [0,0], ["a","b"], 2, "old", 7]
+    [2, [3,4,5], ["p","q","r"], 3, "new", 8]
+  after a merge
+    [1, [0,0], ["a","b"], 2, "old", 7]
+    [2, [3,4,5], ["p","q","r"], 3, "new", 8]
+    [3, [6], ["z"], 1, "newest", 9]
+  DROP COLUMN `n.x`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+  RENAME COLUMN `n.s` TO `n.c`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+wide
+  while it waits
+    [1, [0,0], ["a","b"], 2, "old", 7]
+    [2, [3,4,5], ["p","q","r"], 3, "new", 8]
+  after it
+    [1, [0,0], ["a","b"], 2, "old", 7]
+    [2, [3,4,5], ["p","q","r"], 3, "new", 8]
+  after a merge
+    [1, [0,0], ["a","b"], 2, "old", 7]
+    [2, [3,4,5], ["p","q","r"], 3, "new", 8]
+    [3, [6], ["z"], 1, "newest", 9]
+  DROP COLUMN `n.x`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+  RENAME COLUMN `n.s` TO `n.c`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+packed
+  while it waits
+    [1, [0,0], ["a","b"], 2, "old", 7]
+    [2, [3,4,5], ["p","q","r"], 3, "new", 8]
+  after it
+    [1, [0,0], ["a","b"], 2, "old", 7]
+    [2, [3,4,5], ["p","q","r"], 3, "new", 8]
+  after a merge
+    [1, [0,0], ["a","b"], 2, "old", 7]
+    [2, [3,4,5], ["p","q","r"], 3, "new", 8]
+    [3, [6], ["z"], 1, "newest", 9]
+  DROP COLUMN `n.x`: (ALTER_OF_COLUMN_IS_FORBIDDEN)
+  RENAME COLUMN `n.s` TO `n.c`: (ALTER_OF_COLUMN_IS_FORBIDDEN)

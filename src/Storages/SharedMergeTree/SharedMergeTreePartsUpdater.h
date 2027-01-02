@@ -237,6 +237,8 @@ public:
         String epoch;
         Int32 version = 0;
         String record;
+        /// When this version was read for the first time, by the monotonic clock.
+        UInt64 since_ns = 0;
     };
     /// Nothing if the log was not read in this epoch yet.
     std::optional<SeenRecovery> tryGetSeenRecovery(const String & epoch) const;
@@ -391,10 +393,13 @@ private:
         size_t bytes = 0;
         /// More than `max_lag` entries have not been applied. Then `entries` is empty.
         bool is_too_far_behind = false;
+        /// The entry after the next one was missing, and `watch` is set on it since the same moment.
+        bool is_second_watched = false;
     };
     /// Reads the entries after `last` together with the own epoch. An incomplete batch means that this is the head.
-    /// Returns nothing if the epoch was closed.
-    std::optional<LogRead> readLog(const Joined & current, Int64 last, size_t max_entries, std::optional<UInt64> max_lag);
+    /// Returns nothing if the epoch was closed. With `watch`, it is set on the entry after the next one in the same request.
+    std::optional<LogRead> readLog(
+        const Joined & current, Int64 last, size_t max_entries, std::optional<UInt64> max_lag, const Coordination::WatchCallbackPtr & watch = {});
     static size_t getNextReadSize(size_t max_entries, const LogRead & last);
 
     std::optional<String> findLostWrites(const Joined & current) const;
@@ -418,6 +423,8 @@ private:
     /// Sets the watch and looks in one step, so no entry is missed in between. Returns true if the entry is already there.
     bool watchNextEntry(const Joined & current);
     struct EntryWatch;
+    /// The callback fires it and schedules the task.
+    Coordination::WatchCallbackPtr makeWatchCallback(EntryWatch & watch, Int64 entry);
     void setNextEntryWatch(EntryWatch watch);
     /// For an entry that is there already, or can be.
     EntryWatch makeFiredWatch() const;
@@ -524,6 +531,10 @@ private:
     time_t forgetting_since = 0;
     /// The last watch that was set in this session. Changed only by `setNextEntryWatch`.
     EntryWatch next_entry_watch;
+    /// Usually each run finds one new entry. So the request that reads it also sets a watch on the one after it, and this becomes `next_entry_watch`
+    /// without another request. Only if that entry was missing when the watch was set in this session.
+    EntryWatch second_entry_watch;
+    size_t entries_in_last_read = 0;
     /// The last content of the position node.
     SharedMergeTree::Position published;
     /// False after a write that has failed, because only its reply can be lost.

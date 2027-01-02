@@ -115,7 +115,12 @@ for t in given_up refused; do
     if [[ $t == given_up ]]; then
         sql "SYSTEM DISABLE FAILPOINT smt_keep_unknown_outcome"
         sql "SYSTEM DISABLE FAILPOINT smt_session_pause"
-        wait_for "SELECT NOT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '${t}_1'"
+        # A replica looks writable until it has noticed that its session is gone. Without a new one, `DETACH` cannot close the epoch, and as long as
+        # that is open, the sweep below takes none of its objects.
+        wait_for "SELECT count() = 2 FROM system.zookeeper WHERE name = 'active' AND path IN (
+                SELECT concat('$path/$t/epochs/', name) FROM system.zookeeper WHERE path = '$path/$t/epochs')
+            AND ephemeralOwner = (SELECT client_id FROM system.zookeeper_connection WHERE name = 'default')"
+        wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase() AND table IN ('${t}_1', '${t}_2')"
         # It waits until the outcome is known.
         sql "DETACH TABLE ${t}_1 SYNC"
     else
