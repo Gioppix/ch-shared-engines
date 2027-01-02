@@ -10,3 +10,6 @@ parts	10
 -- an OPTIMIZE of this server has the parts, and is cancelled
 parts	10
 10	55
+-- the parts of another server are not open yet
+not open	10
+10	55

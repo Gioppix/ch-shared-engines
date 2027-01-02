@@ -1,0 +1,6 @@
+[]	4
+['by_v']	4
+-- together they are enough for a merge, but not those of one kind
+refused	0
+-- those of one kind are merged as soon as there are enough
+18	171	171

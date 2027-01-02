@@ -21,7 +21,8 @@ function sql()
 
 function finish()
 {
-    for name in smt_merges_long_idle smt_assign_job_conflict smt_merge_selecting_task_reach_memory_limit merge_mutate_task_pause_after_part_handoff; do
+    for name in smt_merges_long_idle smt_assign_job_conflict smt_merge_selecting_task_reach_memory_limit smt_open_part_fail \
+        merge_mutate_task_pause_after_part_handoff; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
     # A merge in the background would stop at the failpoint of a later test, and that one would wait for its own merge.
@@ -64,7 +65,7 @@ function show_parts()
 
 function wait_for_merge()
 {
-    wait_for "SELECT count() < 10 FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active AND partition = '$1'"
+    wait_for "SELECT count() > 0 FROM system.parts WHERE database = currentDatabase() AND table = 'r1' AND active AND partition = '$1' AND level > 0"
     sql "SELECT count(), sum(k) FROM r1 WHERE p = $1"
 }
 
@@ -122,3 +123,17 @@ sql "KILL QUERY WHERE query_id = '$query_id' FORMAT Null"
 sql "SYSTEM DISABLE FAILPOINT merge_mutate_task_pause_after_part_handoff"
 wait
 wait_for_merge 5
+
+echo "-- the parts of another server are not open yet"
+for table in r1 r2; do sql "SYSTEM STOP MERGES $table"; done
+sql "SYSTEM ENABLE FAILPOINT smt_merges_long_idle"
+sql "SYSTEM ENABLE FAILPOINT smt_open_part_fail"
+for k in {1..10}; do sql "INSERT INTO r2 SELECT 6, $k"; done
+wait_for "SELECT queue_size = 10 FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
+wait_for_look
+sql "SYSTEM DISABLE FAILPOINT smt_merges_long_idle"
+sql "SYSTEM START MERGES r1"
+wait_for_look
+sql "SELECT 'not open', queue_size FROM system.replicas WHERE database = currentDatabase() AND table = 'r1'"
+sql "SYSTEM DISABLE FAILPOINT smt_open_part_fail"
+wait_for_merge 6

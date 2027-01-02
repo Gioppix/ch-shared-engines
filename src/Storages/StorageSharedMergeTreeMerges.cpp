@@ -201,6 +201,9 @@ public:
     {
         if (left.info.getPartitionId() != right.info.getPartitionId())
             return std::unexpected(PreformattedMessage::create("Parts {} and {} belong to different partitions", left.name, right.name));
+        /// That does not go away by itself, so the table would ask Keeper again and again.
+        if (left.projection_names != right.projection_names)
+            return std::unexpected(PreformattedMessage::create("Parts {} and {} have different projections", left.name, right.name));
         return {};
     }
     PartsRange getPatchesToApplyOnMerge(const PartsRange &) const override { return {}; }
@@ -915,6 +918,7 @@ StorageSharedMergeTree::PartitionsToMerge StorageSharedMergeTree::getPartitionsT
             && !merge_hints.isPartitionPostponed(part.info.getPartitionId(), now, Work::RemovalOfEmptyPart))
             with_empty_parts.insert(part.info.getPartitionId());
     res.with_empty_parts.assign(with_empty_parts.begin(), with_empty_parts.end());
+    res.has_unopened_parts = std::ranges::any_of(snapshot->parts, [](const auto & part) { return !part.part; });
 
     /// Each commit wakes all replicas, and they should not all begin with the same partition.
     std::ranges::shuffle(res.to_merge, thread_local_rng);
@@ -1007,8 +1011,8 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     {
         if (waits_for_slots())
             return look_again_soon();
-        /// Some work can be left out only because it was refused a moment ago.
-        if (merge_hints.hasPostponed(SharedMergeTreeMergeHints::getTime()))
+        /// Some work can be left out only because its parts are not open yet, or because it was refused a moment ago.
+        if (partitions.has_unopened_parts || merge_hints.hasPostponed(SharedMergeTreeMergeHints::getTime()))
             return true;
         max_wait.reset();
         return false;
