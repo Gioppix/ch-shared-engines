@@ -112,6 +112,7 @@ The [lightweight `UPDATE`](/reference/statements/update) needs a table that was 
 - `DETACH`, `BACKUP` and the statements that copy or move a partition are refused while an `UPDATE` is not applied to all of their parts, because its changes would be lost. `ALTER TABLE ... APPLY PATCHES SETTINGS mutations_sync = 2` applies it.
 - An `UPDATE` of a column that a TTL reads, or of which it reads a subcolumn, is refused. Use `ALTER TABLE ... UPDATE` with `alter_update_mode = 'heavy'`.
 - An `UPDATE` applies all earlier mutations to the rows that it reads, also if they still wait. If that is not possible, it is refused until the mutation is finished: for a mutation with a subquery or a non-deterministic function, `MATERIALIZE COLUMN`, `MATERIALIZE TTL` with a TTL that changes values, and `CLEAR COLUMN` of a column from which a `MATERIALIZED` column is calculated.
+- **Do not stop an earlier mutation with `KILL MUTATION` after such an `UPDATE`.** What the `UPDATE` has calculated from its values stays. The rows that an `ALTER TABLE ... DELETE` was to remove come back without the change of the `UPDATE`, because it did not see them any more. `MergeTree` does the same with `apply_mutations_on_fly = 1`. If you have to stop one, look at the rows, and run the `UPDATE` again for those that lack it.
 - `ALTER TABLE ... DROP PART` with the name of a patch part undoes the changes in this part.
 
 ## Change the structure of a table {#change-the-structure-of-a-table}
@@ -415,7 +416,7 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10;
 | Rows that were inserted earlier than about the last period | They are in the table |
 | Inserts of about the last period, also if the client got no error | They are [detached parts](#unconfirmed-inserts), and come back only when you attach them |
 | Other statements that have returned without an error | They stay done |
-| A statement that was still running | It is done or not. A lost `ALTER` has to be repeated |
+| A statement that was still running, or that has ended with an error since the loss, for example with `TIMEOUT_EXCEEDED` | It is done or not. Look at the rows before you repeat an `UPDATE` such as `n = n + 1`, because it could change them twice. A lost `ALTER` has to be repeated |
 | Mutations that were not done | They go on |
 
 **Deduplication also remembers older inserts after a recovery.** The last 10,000 inserts count as new for it (`replicated_deduplication_window`), whatever their age. So if you insert exactly the same rows again on purpose, for example a daily value that has not changed, the insert returns without an error and adds nothing. This lasts at least one hour after the recovery (`replicated_deduplication_window_seconds`), and longer in a table with few inserts. Use `deduplicate_insert = 'disable'` for such inserts in this time.
