@@ -3786,6 +3786,57 @@ class AuditTest(unittest.TestCase):
             with self.subTest(path=path), patch.dict(self.objects, {path: changed}):
                 self.assertIn("orphan", self.audit()[1])
 
+    def test_table_dropped_by_another_root(self):
+        """Its Keeper was lost after the drop. This root has released it, and deletes its objects after `deleted`."""
+        self.write_deltas()
+        text = self.nodes.pop(f"/root/tables/{INC}")
+        self.remove_table()
+        other = "7" * 32
+        marker = self.objects[TABLE]
+        self.objects[TABLE] = re.sub(rb"root id: [0-9a-f]{32}", b"root id: " + other.encode(), marker)
+        self.assertNotEqual(self.objects[TABLE], marker)
+        end = self.put_end(text=f"decision: dropped\nroot id: {other}\n")
+        signs = {f"recovery_cross/{other}/alive": b"", f"recovery_cross/{other}/mark-{7:020d}": encode(f"id: {'5' * 32}\n")}
+        self.objects |= signs
+        # Nobody has released it yet.
+        self.assertIn(f"unexpected waiting incarnation {INC}", self.audit()[1])
+
+        node = f"/root/dropped_tables/{INC}"
+        self.nodes[node] = text.replace(EPOCH, other) + "foreign: 1\n"
+        self.assertEqual(self.audit(), (0, ""))
+        self.assertIn(f"released {INC}", self.output.getvalue())
+
+        # Everything goes, but only after the decision.
+        permanent = {path: data for path, data in self.objects.items() if re.fullmatch(r"recovery/[^/]+/(end|start-.*)|recovery_cross/.*", path)}
+        rest = {path: data for path, data in self.objects.items() if path not in permanent}
+        self.assertIn(BLOB, rest)
+        self.objects = permanent
+        after = f"recovery/{INC}/after-drop"
+        for registry in (self.nodes, {path: data for path, data in self.nodes.items() if path != node}):
+            with patch.object(self, "nodes", registry):
+                self.assertIn("orphan", self.audit()[1])
+                decision = encode(f"decision: deleted\nroot id: {other}\nx-written by: {EPOCH}\n")
+                with patch.dict(self.objects, {after: decision}):
+                    self.assertEqual(self.audit(), (0, ""))
+                    for path in (end, after):
+                        self.assertIn(f"permanent {path}", self.output.getvalue())
+                # Somebody has brought it back elsewhere, and can need everything.
+                decision = encode(f"decision: successor\nroot id: {other}\nsuccessor: {'6' * 32}\n")
+                with patch.dict(self.objects, {after: decision}):
+                    self.assertIn("orphan", self.audit()[1])
+        self.nodes.pop(node)
+        self.objects[after] = encode(f"decision: deleted\nroot id: {other}\n")
+        # What nobody is registered for stays an orphan, also after the decision.
+        for path in (BLOB, f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}"):
+            with self.subTest(path=path), patch.dict(self.objects, {path: rest[path]}):
+                self.assertIn("orphan", self.audit()[1])
+        # A root that no table names.
+        with patch.dict(self.objects, {f"recovery_cross/{'9' * 32}/alive": b""}):
+            self.assertIn("orphan", self.audit()[1])
+        # The id of this root belongs into the other key.
+        with patch.dict(self.objects, {after: encode(f"decision: deleted\nroot id: {EPOCH}\n")}):
+            self.assertIn("orphan", self.audit()[1])
+
     def test_last_steps_of_dropped_tables(self):
         """When the blobs are gone: the index, the chain, `table`, the node. What was decided stays."""
         self.write_deltas()

@@ -451,6 +451,8 @@ class Audit:
         self.marks = {}
         self.signs_elsewhere = set()
         self.lost_roots = set()
+        # Read only if they are needed.
+        self.roots_of_ends = None
         # Findings of earlier readings that nothing has made doubtful.
         self.kept = {}
 
@@ -1520,11 +1522,19 @@ class Audit:
         path = f"{self.prefix}recovery/{inc}/after-drop"
         if end and end["decision"] == "dropped" and path in self.objects:
             after = record(lines(self.bucket.read(path)), {"decision": 1, "root id": 1}, {"successor": 1})
-            return after if "successor" in after else {**end, "decision": "deleted"}
+            if "successor" in after:
+                return after
+            # Servers take another root for damage, so nobody deletes anything then.
+            return {**end, "decision": "deleted"} if after["root id"] == end["root id"] else None
         return end
 
-    def find_root(self, inc):
-        """The id of the root that may delete the objects of an incarnation, or None if nobody may."""
+    def may_delete(self, inc):
+        """Whether this root may delete the objects of an incarnation: it has the right, or nobody can need them any more."""
+        end = self.find_last_end(inc)
+        return end is not None and (end["decision"] == "deleted" or end["root id"] == self.root_id)
+
+    def find_last_end(self, inc):
+        """The decision at the end of the chain of an incarnation, which names the root with the right, or None if nobody has it."""
         end = self.read_decision(inc)
         if not end:
             # Another recovery of the same table was faster, or it was dropped.
@@ -1541,15 +1551,15 @@ class Audit:
             following = self.read_decision(end["successor"])
             if not following:
                 # Then it is in use, and its root knows it.
-                return end["root id"] if end["successor"] in self.tables else None
+                return end if end["successor"] in self.tables else None
             end = following
-        return None if "successor" in end else end["root id"]
+        return None if "successor" in end else end
 
     def check_removed(self):
         """What is left for ever of a table with recovery."""
         for inc, objects in sorted(self.removed.items()):
             is_complete = "start-0000000001" in objects if "end" in objects else "predecessors" in objects
-            is_known = is_complete and self.find_root(inc) == self.root_id
+            is_known = is_complete and self.may_delete(inc)
             for path in objects.values():
                 if is_known:
                     print(f"permanent {path}")
@@ -2009,6 +2019,15 @@ class Audit:
             self.predecessors[inc] = names
         self.errors.about = None
 
+    def is_known_root(self, root_id):
+        """Whether a table says that this root was here, perhaps only with its `end`."""
+        if root_id in {self.root_id, *self.root_ids.values(), *self.lost_roots}:
+            return True
+        if self.roots_of_ends is None:
+            found = (re.fullmatch(rf"{re.escape(self.prefix)}recovery/({HEX})/end", path) for path in self.objects)
+            self.roots_of_ends = {self.read_end(end[1])["root id"] for end in found if end and end[1] not in self.tables}
+        return root_id in self.roots_of_ends
+
     def is_attempt(self, inc):
         """Whether somebody has begun to recover a table as `inc`, but another recovery of the same table counts."""
         path = f"{self.prefix}recovery/{inc}/predecessors"
@@ -2092,14 +2111,14 @@ class Audit:
                 if recovery and self.add_recovery_object(*recovery.groups(), path):
                     continue
                 alive = re.fullmatch(ALIVE_KEY, key)
-                if alive and not size and alive[1] in {self.root_id, *self.root_ids.values(), *self.lost_roots}:
+                if alive and not size and self.is_known_root(alive[1]):
                     self.signs_of_life.add(path)
                     if not self.tables:
                         # One for each root, and nobody deletes it. Without a table, nothing else explains it.
                         print(f"sign of life {path}")
                     continue
                 mark = re.fullmatch(MARK_KEY, key)
-                if mark and int(mark[2]) and mark[1] in {self.root_id, *self.root_ids.values(), *self.lost_roots}:
+                if mark and int(mark[2]) and self.is_known_root(mark[1]):
                     self.marks[path] = (mark[1], int(mark[2]))
                     continue
                 indexed = re.fullmatch(INDEX_KEY, key)
