@@ -2418,7 +2418,7 @@ Only for `SharedMergeTree` tables, and only after ClickHouse Keeper has lost its
 SYSTEM RELEASE DROPPED TABLES disk_name [EXECUTE]
 ```
 
-Without `EXECUTE`, the statement changes nothing. It shows the dropped tables of this disk that still have objects: `path`, `incarnation`, `root_id`, `drop_time`, `last_sign_time`, `rows`, `bytes`, `state` and `reason`. The `root_id` is the identity of the ClickHouse Keeper under which the table was dropped, and `last_sign_time` is when a server has shown for the last time that it uses this ClickHouse Keeper. The `state` is
+Without `EXECUTE`, the statement only shows the dropped tables of this disk that still have objects: `path`, `incarnation`, `root_id`, `drop_time`, `last_sign_time`, `rows`, `bytes`, `state` and `reason`. The `root_id` is the identity of the ClickHouse Keeper under which the table was dropped, and `last_sign_time` is when a server has shown for the last time that it uses this ClickHouse Keeper. The `state` is
 
 - `can be released`,
 - `released`: the servers look after the table already, see `system.shared_merge_tree_dropped`,
@@ -2428,7 +2428,7 @@ With `EXECUTE`, all tables with `can be released` become `released`. This delete
 
 **What is not shown:** tables without recovery (`shared_merge_tree_recovery_period_seconds = 0`), because nothing in the object storage says whether such a table was dropped, and tables whose `DROP TABLE` was not finished. These can still be recovered with [`SYSTEM RESTORE REPLICA`](#restore-replica), and then dropped.
 
-The statement needs the privileges `SYSTEM RESTORE REPLICA` and `DROP TABLE` on all tables. One server does this for all others.
+The statement needs the privileges `SYSTEM RESTORE REPLICA` and `DROP TABLE` on all tables. One server does this for all others. It writes a small object and deletes it again, to learn the time of the object storage, also without `EXECUTE`.
 
 ### SYSTEM RESTORE DATABASE REPLICA {#restore-database-replica}
 

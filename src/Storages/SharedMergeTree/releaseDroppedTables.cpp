@@ -149,7 +149,7 @@ private:
         };
         try
         {
-            checkUUID(candidate.incarnation);
+            RecordIO::checkUUID(candidate.incarnation);
             const auto right = findRecoveryRight(
                 candidate.incarnation, own_root_id, [this](const String & other) { return getObjects("recovery/" + other); });
             /// It is a table, or it can be recovered, or it is an attempt to recover one.
@@ -262,7 +262,7 @@ VectorWithMemoryTracking<DroppedTableInObjectStorage> releaseDroppedTables(const
     for (const auto & candidate : candidates)
         for (const auto & list : {SharedMergeTreeDroppedTable::listPath(root), root + "/tables"})
             nodes.push_back(list + "/" + candidate.incarnation);
-    const auto registered = keeper->exists(nodes);
+    auto registered = keeper->exists(nodes);
     VectorWithMemoryTracking<RegistryEntry> others;
     for (size_t i = 0; i < candidates.size(); ++i)
     {
