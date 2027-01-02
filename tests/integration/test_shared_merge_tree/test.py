@@ -1,5 +1,6 @@
 import concurrent.futures
 import io
+import os
 import time
 import zlib
 
@@ -23,7 +24,8 @@ RETAINED = {
     "test_another_server_executes_the_statement_meanwhile": (22, 80),
     "test_replicas_in_two_shards_of_a_cluster": (23, 85),
     "test_another_server_wants_the_name_of_a_table_without_a_session": (24, 86),
-    "test_objects_of_dropped_tables_are_deleted": (26, 27),
+    "test_keeper_is_too_old": (25, 89),
+    "test_objects_of_dropped_tables_are_deleted": (27, 28),
 }
 
 cluster = ClickHouseCluster(__file__)
@@ -791,6 +793,59 @@ def test_another_server_wants_the_name_of_a_table_without_a_session():
     node1.query("DROP TABLE owner SYNC")
 
 
+def test_keeper_is_too_old():
+    """With an older Keeper, the other replicas would not see new rows, and no error would say so. So a table does not work with it at all."""
+    keepers = ["zoo1", "zoo2", "zoo3"]
+    reason = "requires ClickHouse Keeper 26.10 or newer"
+
+    def turn_flag(is_on):
+        # A Keeper before version 26.10 does not have this flag. Since then, it is on by default.
+        for i in range(1, 4):
+            directory = os.path.join(f"{cluster.keeper_instance_dir_prefix}{i}", "config", f"keeper_config{i}.d")
+            with open(os.path.join(directory, "list_with_options.yaml"), "w") as config:
+                config.write(f"keeper_server:\n    feature_flags:\n        list_with_options: {int(is_on)}\n")
+        cluster.kill_zookeeper_nodes(keepers)
+        cluster.start_zookeeper_nodes(keepers)
+        cluster.wait_zookeeper_nodes_to_start(keepers)
+
+    def create(table):
+        return (
+            f"CREATE TABLE {table} (k UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/5e0c7a14-2d8b-4f36-9b1e-c83f6a7d2e95/{table}', '{{replica}}') "
+            "ORDER BY k SETTINGS storage_policy = 's3', shared_merge_tree_disable_merges_and_mutations_assignment = 1"
+        )
+
+    def wait_for(node, condition):
+        query = f"SELECT {condition} FROM system.replicas WHERE table = 't'"
+        node.query_with_retry(query, retry_count=240, sleep_time=0.5, check_callback=lambda result: result == "1\n")
+        assert node.query(query) == "1\n"
+
+    for node in (node1, node2):
+        node.query(create("t"))
+    node1.query("INSERT INTO t VALUES (1)")
+    node2.query("SYSTEM SYNC REPLICA t")
+
+    turn_flag(False)
+    # One server gets a new session, and the other one starts with such a Keeper.
+    node2.restart_clickhouse()
+    for node in (node1, node2):
+        wait_for(node, f"is_readonly AND position(zookeeper_exception, '{reason}') > 0")
+        for statement in ("SELECT * FROM t", "INSERT INTO t VALUES (2)"):
+            error = node.query_and_get_error(statement)
+            assert "TABLE_IS_READ_ONLY" in error and reason in error
+        error = node.query_and_get_error(create("another"))
+        assert "SUPPORT_IS_DISABLED" in error and reason in error
+
+    turn_flag(True)
+    for node in (node1, node2):
+        wait_for(node, "NOT is_readonly")
+    node1.query("INSERT INTO t VALUES (2)")
+    node2.query("SYSTEM SYNC REPLICA t")
+    for node in (node1, node2):
+        assert node.query("SELECT sum(k) FROM t") == "3\n"
+    for node in (node2, node1):
+        node.query("DROP TABLE t SYNC")
+
+
 def test_objects_of_dropped_tables_are_deleted():
     """The server that drops the last replica is killed in the middle, and the one that goes on is killed before it deletes the first
     objects. Tables that the tests above have dropped go, too. The table `t` stays, the audit after the test reads all of it."""
@@ -820,7 +875,7 @@ def test_objects_of_dropped_tables_are_deleted():
     def wait_for_deletion(node, expected):
         """Until only these dropped tables have objects of parts."""
         incarnations = node.query("SELECT incarnation FROM system.shared_merge_tree_dropped").split()
-        assert len(incarnations) == 25
+        assert len(incarnations) == 26
         end = time.monotonic() + timeout
         while True:
             objects = cluster.minio_client.list_objects(cluster.minio_bucket, "data/", recursive=True)
