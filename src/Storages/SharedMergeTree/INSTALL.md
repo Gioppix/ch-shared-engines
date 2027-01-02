@@ -185,7 +185,7 @@ INSERT INTO app.back SELECT * FROM app.events;
    sleep 300 && docker compose up -d
    ```
 
-   Then steps 7 to 9 of the runbook, on one server after the other: `SYSTEM RESTORE DATABASE REPLICA app`, and `SYSTEM RESTORE REPLICA` for **every** table. Step 8 has a query that writes these statements, but only for tables of this engine: `app.old` and `app.back` of part 7 need the same statement. What was inserted in about the last minute before the loss is in `system.detached_parts`, and the runbook says what to do with it.
+   Then steps 7 to 9 of the runbook, on one server after the other: `SYSTEM RESTORE DATABASE REPLICA app`, and `SYSTEM RESTORE REPLICA` for **every** table. Step 8 has a query that writes these statements, but only for tables of this engine: `app.old` and `app.back` of part 7 need the same statement. What was inserted in up to about the last 90 seconds before the loss is in `system.detached_parts`, and the runbook says what to do with it.
 3. **The first update.** Read "Start, stop and update" in the runbook. In short: first the Keeper nodes, then the servers, always one after the other, with `SIGTERM` and 120 seconds of time. Go on after a Keeper node when the first query returns 3 and 2, and after a server when the second one returns 0 on it:
 
    ```sql
