@@ -274,7 +274,8 @@ std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightwe
 {
     if (auto supports = MergeTreeData::supportsLightweightUpdate(); !supports)
         return supports;
-    return checkMergesJoinNoRows(*getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ false));
+    const auto metadata = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ false);
+    return checkMergesJoinNoRows(*metadata);
 }
 
 /// A patch finds its rows by `_block_number` and `_block_offset`. If a merge makes one row of several, it has the numbers of one of them. A patch
