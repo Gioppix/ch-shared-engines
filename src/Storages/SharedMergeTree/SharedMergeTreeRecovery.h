@@ -32,6 +32,7 @@ class SharedMergeTreeRecovery
 public:
     using Joined = SharedMergeTreeSession::Joined;
     using Problem = SharedMergeTreeSession::RecoveryProblem;
+    using ComparisonStart = SharedMergeTreeSession::ComparisonStart;
 
     SharedMergeTreeRecovery(StorageSharedMergeTree & storage_, const StorageID & table_id, const ContextPtr & context);
     ~SharedMergeTreeRecovery();
@@ -43,8 +44,12 @@ public:
     void start();
     void stop();
 
-    /// Before anything is committed in a new session. Returns why nothing may be committed, if that is so.
-    std::optional<Problem> check(zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid);
+    /// Before anything is committed in a new session. Returns why nothing may be committed, if that is so. With `start`, the caller also has to call
+    /// `writeIndexEntry` before that.
+    std::optional<Problem> check(
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, const ComparisonStart * start);
+    /// If Keeper has lost the table, the object storage can still tell which tables had this path.
+    void writeIndexEntry(const String & table_path, const String & incarnation);
     /// The entry 0 creates the table, or says that it was recovered, and the entry 1 is the first join. Then there is no other replica yet that could
     /// drop the table, so nothing is lost with these two, and nobody waits for them.
     static constexpr Int64 first_join_entry = 1;
@@ -130,7 +135,8 @@ private:
 
     /// Sets neither `compared` nor a problem if the recovery is not on.
     std::optional<Problem> compare(
-        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, std::optional<Compared> & compared) const;
+        zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, std::optional<Compared> & compared,
+        const ComparisonStart * start = nullptr) const;
     void run();
     /// What can take long, apart from `run`: meanwhile the log has to be written, and somebody has to look for the end of the generation.
     void runForBase();
@@ -167,8 +173,6 @@ private:
     /// Throws if the table was dropped or recovered. Then only an older copy of Keeper still has it.
     void lookForEnd(const Joined & current);
     [[noreturn]] void throwLostEntries(const String & evidence);
-    /// If Keeper has lost the table, the object storage can still tell which tables had this path.
-    void writeIndexEntry(const SharedMergeTreeKeeper & table);
 
     StorageSharedMergeTree & storage;
     const LoggerPtr log;

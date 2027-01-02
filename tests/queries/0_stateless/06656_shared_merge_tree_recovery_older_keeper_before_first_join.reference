@@ -1,0 +1,10 @@
+on	0
+1	0
+on	0
+-- a new replica
+(TABLE_IS_READ_ONLY)
+Cannot create a replica of the table
+0
+on	0
+-- the operator recovers the table
+[1,3]

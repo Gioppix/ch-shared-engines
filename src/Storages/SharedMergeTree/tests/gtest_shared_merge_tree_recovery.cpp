@@ -526,6 +526,33 @@ TEST_F(SharedMergeTreeRecoveryObjectsTest, OneRequestForAnExpectedObject)
     EXPECT_THROW(objects.tryRead<IncarnationEnd>("end", /*is_expected=*/ true), Exception);
 }
 
+TEST_F(SharedMergeTreeRecoveryObjectsTest, WhatWasReadAheadIsTakenOnce)
+{
+    getIOThreadPool().initializeWithDefaultSettingsIfNotInitialized();
+    const auto objects = makeObjects();
+    objects.write("a", dropped);
+
+    const auto ahead = objects.readAhead({{.name = "a", .is_expected = true}, {.name = "b", .is_expected = false}});
+    EXPECT_FALSE(ahead.tryRead<IncarnationEnd>("b"));
+    EXPECT_EQ(ahead.list().size(), 1);
+    objects.write("a", replaced);
+    objects.write("b", replaced);
+    /// It does not matter how the caller asks.
+    EXPECT_TRUE(ahead.tryRead<IncarnationEnd>("a", /*is_expected=*/ false));
+    EXPECT_EQ(ahead.tryRead<IncarnationEnd>("a")->decision, "successor");
+    EXPECT_EQ(ahead.tryRead<IncarnationEnd>("b")->decision, "successor");
+    EXPECT_EQ(ahead.list().size(), 2);
+    EXPECT_EQ(storage->lists, 2);
+    /// Not requested ahead.
+    EXPECT_FALSE(ahead.tryRead<IncarnationEnd>("c"));
+
+    storage->fail_reads = true;
+    const auto failed = objects.readAhead({{.name = "a", .is_expected = true}});
+    EXPECT_THROW(failed.tryRead<IncarnationEnd>("a"), Exception);
+    storage->fail_reads = false;
+    EXPECT_TRUE(failed.tryRead<IncarnationEnd>("a"));
+}
+
 TEST_F(SharedMergeTreeRecoveryObjectsTest, ConditionalWritesAreProvenOnce)
 {
     /// Only a success is remembered.

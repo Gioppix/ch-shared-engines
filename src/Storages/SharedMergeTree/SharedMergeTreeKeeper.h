@@ -136,8 +136,16 @@ public:
 
     static Creation reserveIncarnation(
         zkutil::ZooKeeper & keeper, const String & root, const String & root_id, const UUID & random = UUIDHelpers::generateV4());
-    Coordination::Requests prepareCreate(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create, Creation & creation) const;
-    void createTable(zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create, Creation & creation) const;
+    /// What `T/format` and `T/recovery` say about a new table.
+    static SharedMergeTree::Format makeFirstFormat(bool has_recovery);
+    /// It is on only if `start-1` and the state that it names are in the object storage already. Otherwise it is `starting`, and whoever finds it
+    /// writes them, see `setRecoveryOn`. Older versions have created all tables like that.
+    static SharedMergeTree::Recovery makeFirstRecovery(const SharedMergeTree::LogEntry & create, bool has_first_state);
+
+    Coordination::Requests prepareCreate(
+        zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create, Creation & creation, bool has_first_state = false) const;
+    void createTable(
+        zkutil::ZooKeeper & keeper, const SharedMergeTree::LogEntry & create, Creation & creation, bool has_first_state = false) const;
     /// A path that is reserved for a table that is being recovered, or that was given up and is not free yet.
     struct Reservation
     {

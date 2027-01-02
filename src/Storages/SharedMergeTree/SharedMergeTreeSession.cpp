@@ -4,6 +4,7 @@
 #include <Core/UUID.h>
 #include <IO/ReadBufferFromFile.h>
 #include <IO/ReadHelpers.h>
+#include <IO/SharedThreadPools.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
@@ -35,6 +36,8 @@
 #include <Common/ZooKeeper/ZooKeeperRetries.h>
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
+#include <Common/setThreadName.h>
+#include <Common/threadPoolCallbackRunner.h>
 #include <Common/thread_local_rng.h>
 #include <base/sleep.h>
 
@@ -71,6 +74,8 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_create_table_leaves_recovery_starting[];
+    extern const char smt_create_table_pause_before_request[];
     extern const char smt_create_table_throw_after_join[];
     extern const char smt_create_table_throw_before_recovery_is_on[];
     extern const char smt_create_table_throw_before_recovery_starts[];
@@ -121,6 +126,26 @@ constexpr auto no_uuid_message
 String randomID()
 {
     return getHexUIntLowercase(UUIDHelpers::generateV4().toUnderType());
+}
+
+/// The state after the entry that creates the table, and before anybody has joined it.
+TableState makeFirstState(
+    const String & incarnation, const SharedMergeTreeSession::Definition & definition, VectorWithMemoryTracking<String> features,
+    const Recovery & recovery, const LogEntry & create)
+{
+    TableState nothing;
+    nothing.incarnation = incarnation;
+    nothing.features = std::move(features);
+    nothing.generation = recovery.generation;
+    nothing.definition = definition.create_query;
+    StateFold fold(std::move(nothing), definition.token_window);
+    fold.apply(recovery.position, create);
+    return std::move(fold).finish().state;
+}
+
+String makeFirstStateName(const Recovery & recovery)
+{
+    return StateName{.is_first = true, .generation = recovery.generation, .position = recovery.position, .id = randomID()}.toString();
 }
 
 /// The nodes at a path that has no table. A table there would be dropped together with everything below the path.
@@ -418,7 +443,11 @@ void SharedMergeTreeSession::create(const Definition & definition, const ZooKeep
         throw Exception(ErrorCodes::BAD_ARGUMENTS, no_uuid_message);
 
     /// Each attempt starts with a look at the path, so it does not matter whether the last one had an effect.
-    CreationProgress progress;
+    CreationProgress progress{
+        .unfinished = {}, .created = {}, .confirmed = {},
+        .removals{getIOThreadPool().get(), ThreadName::REMOTE_FS_WRITE_THREAD_POOL}};
+    /// Otherwise the ones that have not begun would be cancelled.
+    SCOPE_EXIT({ progress.removals.waitForAllToFinish(); });
     ZooKeeperRetriesControl retries("SharedMergeTreeSession::create", log, retries_info);
     try
     {
@@ -453,11 +482,15 @@ void SharedMergeTreeSession::resolve(zkutil::ZooKeeper & keeper, const Definitio
     if (created)
         progress.created = unfinished->creation.incarnation();
 
-    /// Only a refusal, or a request that was never sent, allows to delete the object. Otherwise the table can have existed,
+    /// Only a refusal, or a request that was never sent, allows to delete the objects. Otherwise the table can have existed,
     /// even if Keeper does not show it: a Keeper that was restored from an older snapshot has lost it, and its recovery
-    /// needs the object.
-    if (unfinished->object && unfinished->creation.wasRefused())
-        definition.remove_table_object(*unfinished->object);
+    /// needs the objects.
+    if (!unfinished->objects.empty() && unfinished->creation.wasRefused())
+        progress.removals.enqueueAndKeepTrack(
+            [remove = definition.remove_objects, incarnation = unfinished->creation.incarnation(), names = unfinished->objects]
+            {
+                remove(incarnation, names);
+            });
     unfinished.reset();
 }
 
@@ -479,12 +512,12 @@ void SharedMergeTreeSession::createOrJoin(
             case SharedMergeTreeKeeper::OpenState::Empty:
             {
                 /// An empty node can have been created after the loss of Keeper. See "CREATE TABLE over lost data" in RECOVERY.md.
-                auto look = [&]
+                const std::function look = [&]
                 {
                     return readRecoveryIndex(
                         identity.table_path, callbacks.get_recovery_index(identity.table_path), callbacks.get_recovery_objects, check_cancelled);
                 };
-                if (const auto first = look().current; !first.empty())
+                if (const auto first = createTable(keeper, definition, progress, look).current; !first.empty())
                 {
                     /// A concurrent CREATE can have finished and written its index entry since our first look. Join that table as usual.
                     const auto state = open(*keeper).state;
@@ -503,7 +536,6 @@ void SharedMergeTreeSession::createOrJoin(
                         "A new table needs another path",
                         identity.table_path, lost->first);
                 }
-                createTable(*keeper, definition, progress);
                 continue;
             }
             case SharedMergeTreeKeeper::OpenState::Dropping:
@@ -571,7 +603,28 @@ void SharedMergeTreeSession::createOrJoin(
                 "remove it with a plain CREATE TABLE and DROP TABLE ... SYNC. Or create the new table with another path",
                 identity.table_path);
 
-        callbacks.check_table(opened, StructureCheck::Equal);
+        /// In this session, Keeper cannot start with an older copy of its data. And nobody has known the table before the request was sent, so nobody
+        /// can have begun to recover it before that. If somebody has moved the position since, it is compared like any other table.
+        /// Only once: if the join is refused, for example because the table was replaced in another Keeper, the comparison has to find out why.
+        const auto incarnation = opened.table->getMarker().incarnation;
+        const auto confirmed = std::exchange(progress.confirmed, std::nullopt);
+        const bool is_new = confirmed && confirmed->keeper == keeper && progress.created == incarnation
+            && opened.recovery_version == 0 && opened.recovery.state != "starting";
+        std::optional<ComparisonStart> start;
+        if (is_new)
+            start.emplace(ComparisonStart{
+                .recovery = opened.recovery, .recovery_version = opened.recovery_version, .look_ns = confirmed->begin_ns, .objects = {}});
+        else if (opened.recovery.state == "on")
+        {
+            const UInt64 now_ns = clock_gettime_ns();
+            start.emplace(ComparisonStart{
+                .recovery = opened.recovery, .recovery_version = opened.recovery_version, .look_ns = now_ns,
+                .objects = callbacks.get_recovery_objects(incarnation).readAhead({
+                    {.name = "table", .is_expected = true},
+                    {.name = getGenerationEndName(opened.recovery.generation), .is_expected = false},
+                    {.name = getGenerationStartName(opened.recovery.generation), .is_expected = true}})});
+        }
+        callbacks.check_table(opened, StructureCheck::Equal, start ? &*start : nullptr);
         if (opened.recovery.state == "starting")
         {
             /// Also if somebody else has created the table, whose server can be gone. What counts is what the next look finds.
@@ -580,7 +633,7 @@ void SharedMergeTreeSession::createOrJoin(
         }
         FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_recovery_check);
         /// A new replica of a table that goes on in another Keeper would only be a mistake.
-        if (const auto problem = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid))
+        if (const auto problem = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid, start ? &*start : nullptr))
         {
             /// Another server can have dropped the table since it was opened.
             if (const auto now = open(*keeper); now.state != opened.state || now.marker_czxid != opened.marker_czxid)
@@ -623,6 +676,10 @@ void SharedMergeTreeSession::createOrJoin(
             }
         }
 
+        /// Together with the join, and for a further replica also with its delta. Nothing is committed before this function returns.
+        ThreadPoolCallbackRunnerLocal<void> index_writer(getIOThreadPool().get(), ThreadName::REMOTE_FS_WRITE_THREAD_POOL);
+        if (opened.table->hasRecovery())
+            index_writer.enqueueAndKeepTrack([write = callbacks.write_index_entry, incarnation] { write(incarnation); });
         try
         {
             const auto pause_ms = join(keeper, std::move(opened), mode, observation);
@@ -645,6 +702,7 @@ void SharedMergeTreeSession::createOrJoin(
                             throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
                                 "The table at {} was recovered in another Keeper, or this one has lost a part of it", identity.table_path);
                     });
+                index_writer.waitForAllToFinishAndRethrowFirstError();
                 return;
             }
             sleepForMilliseconds(std::min<UInt64>(1000, *pause_ms));
@@ -659,13 +717,16 @@ void SharedMergeTreeSession::createOrJoin(
     }
 }
 
-void SharedMergeTreeSession::createTable(zkutil::ZooKeeper & keeper, const Definition & definition, CreationProgress & progress) const
+RecoveryIndex SharedMergeTreeSession::createTable(
+    const zkutil::ZooKeeperPtr & keeper, const Definition & definition, CreationProgress & progress,
+    const std::function<RecoveryIndex()> & read_index) const
 {
     auto & unfinished = progress.unfinished;
-    const auto root_id = SharedMergeTreeKeeper::initializeRoot(keeper, identity.root, randomID()).root_id;
+    progress.confirmed.reset();
+    const auto root_id = SharedMergeTreeKeeper::initializeRoot(*keeper, identity.root, randomID()).root_id;
     /// The session belongs to the whole server, so the reservation would stay as long as the server runs. From now on an
     /// exception leaves it to `resolve`.
-    unfinished.emplace(SharedMergeTreeKeeper::reserveIncarnation(keeper, identity.root, root_id));
+    unfinished.emplace(SharedMergeTreeKeeper::reserveIncarnation(*keeper, identity.root, root_id));
 
     TableMarker marker;
     marker.incarnation = unfinished->creation.incarnation();
@@ -687,7 +748,7 @@ void SharedMergeTreeSession::createTable(zkutil::ZooKeeper & keeper, const Defin
     /// The author of this entry never joins. The multi records its epoch as closed.
     LogEntry entry;
     entry.type = "create";
-    entry.epoch = table.newEpoch(keeper);
+    entry.epoch = table.newEpoch(*keeper);
     entry.id = AttemptID{entry.epoch, 'f', 0}.toString();
     entry.replica = identity.replica;
     entry.created = time(nullptr);
@@ -695,7 +756,7 @@ void SharedMergeTreeSession::createTable(zkutil::ZooKeeper & keeper, const Defin
     entry.columns = definition.columns;
     entry.metadata_version = 0;
 
-    auto & object = unfinished->object.emplace();
+    TableObject object;
     object.incarnation = marker.incarnation;
     object.table_path = identity.table_path;
     object.root = marker.root;
@@ -703,26 +764,74 @@ void SharedMergeTreeSession::createTable(zkutil::ZooKeeper & keeper, const Defin
     object.shards = marker.shards;
     object.created = entry.created;
 
+    bool has_first_state = definition.has_recovery;
+    /// As an older version, which writes the first state only after the table exists.
+    fiu_do_on(FailPoints::smt_create_table_leaves_recovery_starting, { has_first_state = false; });
+    const auto recovery = SharedMergeTreeKeeper::makeFirstRecovery(entry, has_first_state);
+    const auto first_name = makeFirstStateName(recovery);
+    const auto start_name = getGenerationStartName(recovery.generation);
+
+    if (definition.has_recovery)
+        definition.check_recovery_is_possible(marker.incarnation);
+    /// In this order they are deleted if the storage does not delete them at once. `start-1` must not be left alone: a table that was cleaned
+    /// without a decision about its end leaves the same.
+    if (has_first_state)
+        unfinished->objects = {start_name, first_name};
+    unfinished->objects.emplace_back("table");
+
+    /// Nobody else knows the incarnation yet, so the order of these requests does not matter. But all of them have to be confirmed before the table
+    /// exists: whoever finds it relies on the objects. `start-1` of a table that has existed is never deleted. Whoever cleans up dropped tables relies
+    /// on that: `T/format` is gone by then, and only a table that has nothing but the object `table` is one without recovery.
+    const auto start = std::make_shared<GenerationStart>();
+    RecoveryIndex index;
+    {
+        ThreadPoolCallbackRunnerLocal<void> runner(getIOThreadPool().get(), ThreadName::REMOTE_FS_WRITE_THREAD_POOL);
+        runner.enqueueAndKeepTrack([write = definition.write_table_object, object] { write(object); });
+        if (has_first_state)
+        {
+            const auto objects = callbacks.get_recovery_objects(marker.incarnation);
+            const auto first_state = makeFirstState(
+                marker.incarnation, definition, SharedMergeTreeKeeper::makeFirstFormat(/*has_recovery=*/ true).features, recovery, entry);
+            runner.enqueueAndKeepTrack([objects, first_name, first_state] { objects.write(first_name, first_state); });
+            runner.enqueueAndKeepTrack([objects, first_name, start_name, start]
+            {
+                *start = objects.writeOnce(start_name, GenerationStart{first_name, {}});
+            });
+        }
+        /// In this thread, because it waits for other requests in the same pool.
+        index = read_index();
+        runner.waitForAllToFinishAndRethrowFirstError();
+    }
+    if (has_first_state && start->first != first_name)
+    {
+        unfinished->objects.clear();
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The object {} of the new table {} at {} names {}, but this statement has written {}",
+            start_name, marker.incarnation, identity.table_path, start->first, first_name);
+    }
+    if (!index.current.empty())
+        return index;
+    FailPointInjection::pauseFailPoint(FailPoints::smt_create_table_pause_before_request);
+
     /// An incarnation is sent to Keeper only once. The next attempt takes a new one.
     LOG_DEBUG(log, "Creating the table {} at {}", marker.incarnation, identity.table_path);
-    definition.write_table_object(object);
+    const UInt64 begin_ns = clock_gettime_ns();
     try
     {
-        table.createTable(keeper, entry, unfinished->creation);
+        table.createTable(*keeper, entry, unfinished->creation, has_first_state);
     }
     catch (const Coordination::Exception & e)
     {
         if (!Coordination::isUserError(e.code))
             throw;
         LOG_DEBUG(log, "The path {} has changed while the table was created, will look again: {}", identity.table_path, e.displayText());
-        return;
+        return index;
     }
     progress.created = marker.incarnation;
+    progress.confirmed = ConfirmedCreation{.keeper = keeper, .begin_ns = begin_ns};
     unfinished.reset();
+    return index;
 }
 
-/// `start-1` is written before any epoch can exist, so before the first part, and it is never deleted. Whoever cleans up dropped tables
-/// relies on that: `T/format` is gone by then, and only a table that has nothing but the object `table` is one without recovery.
 void SharedMergeTreeSession::startRecovery(
     zkutil::ZooKeeper & keeper, const Definition & definition, const OpenResult & opened, bool is_own) const
 {
@@ -746,17 +855,10 @@ void SharedMergeTreeSession::startRecovery(
             throw Exception(ErrorCodes::CORRUPTED_DATA, "The log entry {} has the id {}, but the recovery of the table starts with {}",
                 path, entry.id, *recovery.id);
 
-        TableState nothing;
-        nothing.incarnation = table.getMarker().incarnation;
-        /// Only a replica can add one, and nobody joins before recovery is on.
-        nothing.features = parseRecord<SharedMergeTree::Format>(format).features;
-        nothing.generation = recovery.generation;
-        nothing.definition = definition.create_query;
-        StateFold fold(std::move(nothing), definition.token_window);
-        fold.apply(recovery.position, entry);
-        const auto beginning = StateName{
-            .is_first = true, .generation = recovery.generation, .position = recovery.position, .id = randomID()}.toString();
-        objects.write(beginning, std::move(fold).finish().state);
+        const auto beginning = makeFirstStateName(recovery);
+        /// Only a replica can add a feature, and nobody joins before recovery is on.
+        objects.write(beginning, makeFirstState(
+            table.getMarker().incarnation, definition, parseRecord<SharedMergeTree::Format>(format).features, recovery, entry));
 
         fiu_do_on(FailPoints::smt_create_table_throw_before_recovery_starts,
         {
@@ -1290,7 +1392,8 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
                 identity.replica, identity.table_path)};
         /// The same as `CREATE` does when it finds the table without this name: after a restart nobody knows which table it was, but the
         /// definition has to fit. If the table was altered since it was created, the replica can have missed that.
-        callbacks.check_table(opened, opened.metadata_version == 0 ? StructureCheck::EqualUnlessRecovered : StructureCheck::Immutable);
+        callbacks.check_table(
+            opened, opened.metadata_version == 0 ? StructureCheck::EqualUnlessRecovered : StructureCheck::Immutable, /*start=*/ nullptr);
         if (auto problem = findRecoveryProblem(*keeper, *opened.table, opened.marker_czxid))
             return problem;
         Coordination::Stat marker;
@@ -1339,7 +1442,7 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
                 .ends_by_itself = true};
     }
 
-    callbacks.check_table(opened, StructureCheck::Immutable);
+    callbacks.check_table(opened, StructureCheck::Immutable, /*start=*/ nullptr);
     /// Before this server creates an epoch: if Keeper has lost entries, the table has to stay as it was found. Only an epoch that an earlier
     /// process of this server has left can be closed already.
     bool is_replaced = false;
@@ -1354,7 +1457,7 @@ std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::attach(c
 std::optional<SharedMergeTreeSession::Obstacle> SharedMergeTreeSession::findRecoveryProblem(
     zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, bool * is_replaced) const
 {
-    auto problem = callbacks.check_recovery(keeper, table, marker_czxid);
+    auto problem = callbacks.check_recovery(keeper, table, marker_czxid, /*start=*/ nullptr);
     if (!problem)
         return {};
     if (is_replaced)
@@ -2086,7 +2189,7 @@ void SharedMergeTreeSession::leave(const std::function<void()> & check_cancelled
             {
                 const auto problem = ask_object_storage([&]
                 {
-                    auto found = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid);
+                    auto found = callbacks.check_recovery(*keeper, *opened.table, opened.marker_czxid, /*start=*/ nullptr);
                     /// First, because the objects of a table that was dropped and cleaned before are gone, and only `end` is left.
                     if (found && (found->is_replaced || found->is_keeper_behind))
                         return found;

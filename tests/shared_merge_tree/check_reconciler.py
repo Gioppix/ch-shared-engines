@@ -1,5 +1,6 @@
 """Small offline regression cases for the audit. No Keeper or S3 service is used."""
 
+import itertools
 import re
 import struct
 import threading
@@ -2444,8 +2445,9 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(self.audit(), (0, ""))
         with patch.dict(self.objects, {TABLE: self.objects[TABLE].replace(EPOCH.encode(), b"c" * 32)}):
             self.assertIn("unexpected waiting", self.audit()[1])
-        with patch.dict(self.objects, {f"recovery/{INC}/start-0000000001": b"x"}):
-            self.assertIn("unexpected waiting", self.audit(gc_seconds=60)[1])
+        for name in ("generation-0000000001", "start-0000000001"):
+            with self.subTest(name=name), patch.dict(self.objects, {f"recovery/{INC}/{name}": b"x"}):
+                self.assertIn("unexpected waiting", self.audit(gc_seconds=60)[1])
         self.objects[BLOB] = b"data"
         self.assertIn("unexpected waiting", self.audit()[1])
         self.assertEqual(self.audit(allow_waiting=True), (0, ""))
@@ -2701,19 +2703,64 @@ class AuditTest(unittest.TestCase):
             "/t/log/log-0000000001": entry + "token: p_7\n",
             "/t/deduplication_hashes/p_7": f"name: p_1_1_1\nuid: {UID}\nblock: 1\n",
         }
-        schema = SCHEMA.decode().replace("\n", "\\n")
         self.objects |= {
             BLOB: archive,
             f"recovery_index/{zlib.crc32(b'/t'):08x}/{INC}": encode("path: /t\nend\n"),
             f"recovery/{INC}/start-0000000001": encode(f"first: {first}\n"),
-            f"recovery/{INC}/{first}": sealed(
-                encode(
-                    f"incarnation: {INC}\nfeature: recovery\ngeneration: 1\nposition: 0\nid: {CREATOR}-f0\nmetadata version: 0\n"
-                    f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\nepoch: {CREATOR}\tclosed\t0\nend\n"
-                )
-            ),
+            f"recovery/{INC}/{first}": self.first_state(INC),
         }
         return first
+
+    def first_state(self, inc):
+        schema = SCHEMA.decode().replace("\n", "\\n")
+        return sealed(
+            encode(
+                f"incarnation: {inc}\nfeature: recovery\ngeneration: 1\nposition: 0\nid: {CREATOR}-f0\nmetadata version: 0\n"
+                f"metadata: {schema}\ncolumns: a UInt64\nnext: 0\ntoken window: 10000\nepoch: {CREATOR}\tclosed\t0\nend\n"
+            )
+        )
+
+    def test_objects_of_a_killed_create(self):
+        """`CREATE` writes three objects at once, before the table exists. So any of them can be left, but nothing else."""
+        inc = "9" * 32
+        directory = f"recovery/{inc}/"
+        first = f"first-0000000001-{0:020d}-{'7' * 32}"
+        other = first.replace("7" * 32, "8" * 32)
+        table, start = directory + "table", directory + "start-0000000001"
+        objects = {
+            table: self.objects[TABLE].replace(INC.encode(), inc.encode()),
+            directory + first: self.first_state(inc),
+            start: encode(f"first: {first}\n"),
+        }
+        notice = f"unfinished CREATE {inc}\n"
+        for count in (1, 2, 3):
+            for names in itertools.combinations(objects, count):
+                with self.subTest(names=names), patch.dict(self.objects, {name: objects[name] for name in names}):
+                    # A table that was cleaned without writing `end` leaves only `start`.
+                    is_ambiguous = names == (start,)
+                    if is_ambiguous:
+                        self.assertIn(f"orphan {start}", self.audit()[1])
+                        self.assertNotIn(notice, self.output.getvalue())
+                    status, text = self.audit(allow_waiting=is_ambiguous)
+                    self.assertEqual(status, 0, text)
+                    self.assertIn(notice, self.output.getvalue())
+        for key, content in (
+            (directory + other, self.first_state(inc)),
+            (start, encode(f"first: {other}\n")),
+            (directory + first, self.first_state("8" * 32)),
+            (table, objects[table].replace(EPOCH.encode(), b"c" * 32)),
+            (f"{directory}delta-0000000001-{0:020d}", b"x"),
+            (f"{directory}base-0000000001-{1:020d}-{'8' * 32}", b"x"),
+            (f"{directory}generation-0000000001", b"x"),
+            (f"{directory}scratch-{'8' * 32}", b"first"),
+            (f"{directory}end", b"x"),
+            (f"recovery_index/{zlib.crc32(b'/t'):08x}/{inc}", encode("path: /t\nend\n")),
+            (f"00/{inc}/{EPOCH}/i0/0", b"x"),
+        ):
+            with self.subTest(key=key, content=content), patch.dict(self.objects, objects | {key: content}):
+                status, text = self.audit()
+                self.assertEqual(status, 1, text)
+                self.assertNotIn(notice, self.output.getvalue())
 
     def test_proof_of_a_killed_create(self):
         inc = "9" * 32

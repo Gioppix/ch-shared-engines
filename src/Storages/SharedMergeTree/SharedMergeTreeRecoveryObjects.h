@@ -8,6 +8,7 @@
 #include <Common/Logger_fwd.h>
 
 #include <ctime>
+#include <memory>
 #include <optional>
 
 
@@ -70,6 +71,16 @@ public:
     /// The names of all objects, in no particular order. More than one request can be needed, and what changes meanwhile can be missing.
     VectorWithMemoryTracking<String> list() const;
 
+    struct ExpectedRead
+    {
+        String name;
+        /// As in `tryRead`.
+        bool is_expected = false;
+    };
+    /// Sends the requests for these objects and for the list of names at once, in other threads. The first `tryRead` or `list` of the returned copy
+    /// takes what was read here, also if that is an exception, and each later one sends a request as usual.
+    SharedMergeTreeRecoveryObjects readAhead(const VectorWithMemoryTracking<ExpectedRead> & reads) const;
+
     struct ListedObject
     {
         String name;
@@ -113,6 +124,8 @@ private:
     void writeContent(const String & name, const String & content) const;
     String writeContentOnce(const String & name, const String & content) const;
     std::optional<String> tryReadContent(const String & name, bool is_expected) const;
+    std::optional<String> requestContent(const String & name, bool is_expected) const;
+    VectorWithMemoryTracking<String> requestList() const;
     /// Throws if the object exists, but also after any other error.
     void writeIfAbsent(const String & name, const String & content) const;
     void tryRemoveScratch(const String & name) const;
@@ -122,6 +135,9 @@ private:
     const ReadSettings read_settings;
     const WriteSettings write_settings;
     const LoggerPtr log;
+
+    class ReadAhead;
+    std::shared_ptr<ReadAhead> read_ahead;
 };
 
 }

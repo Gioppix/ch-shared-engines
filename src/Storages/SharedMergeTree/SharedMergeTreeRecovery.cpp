@@ -186,19 +186,38 @@ UInt64 SharedMergeTreeRecovery::getPeriodMs() const
 }
 
 std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::compare(
-    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, std::optional<Compared> & compared) const
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, std::optional<Compared> & compared,
+    const ComparisonStart * start) const
 {
-    const auto objects = storage.getRecoveryObjects(table.getMarker().incarnation);
+    if (start && !start->objects)
+    {
+        /// The statement has written the first state itself, and has created the table with it.
+        compared = {
+            .generation = start->recovery.generation,
+            .position = start->recovery.position,
+            .version = start->recovery_version,
+            .base_position = start->recovery.position,
+            .deltas_after_base = 0,
+            .look_ns = start->look_ns,
+            .damaged = {}};
+        return {};
+    }
+
     while (true)
     {
-        const auto read = table.readRecoveryLog(keeper, marker_czxid, /*max_bytes=*/ 0, /*last_entry=*/ 0);
+        /// What was read ahead only fits to this read of Keeper, so the next round begins without it.
+        const auto * ahead = std::exchange(start, nullptr);
+        const auto objects = ahead ? *ahead->objects : storage.getRecoveryObjects(table.getMarker().incarnation);
+        const auto read = ahead
+            ? SharedMergeTreeKeeper::RecoveryLog{.recovery = ahead->recovery, .version = ahead->recovery_version, .entries = {}}
+            : table.readRecoveryLog(keeper, marker_czxid, /*max_bytes=*/ 0, /*last_entry=*/ 0);
         if (read.is_replaced)
             return Problem{.reason = replaced_reason, .is_replaced = true};
         /// Nobody can join such a table, so the caller reports it.
         if (read.recovery.state != "on")
             return {};
 
-        const UInt64 now_ns = clock_gettime_ns();
+        const UInt64 now_ns = ahead ? ahead->look_ns : clock_gettime_ns();
         if (const auto end = objects.tryRead<GenerationEnd>(getGenerationEndName(read.recovery.generation)))
         {
             if (end->decision != "closed")
@@ -259,7 +278,7 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::compare
 }
 
 std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
-    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid)
+    zkutil::ZooKeeper & keeper, const SharedMergeTreeKeeper & table, Int64 marker_czxid, const ComparisonStart * start)
 {
     if (!table.hasRecovery())
     {
@@ -271,11 +290,12 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
     try
     {
         std::optional<Compared> compared;
-        result = compare(keeper, table, marker_czxid, compared);
+        result = compare(keeper, table, marker_czxid, compared, start);
         if (compared)
         {
             /// The table exists, and this replica has not committed anything yet.
-            writeIndexEntry(table);
+            if (!start)
+                writeIndexEntry(table.tablePath(), table.getMarker().incarnation);
 
             last_look_ns = compared->look_ns;
             last_look_for_end_ns = compared->look_ns;
@@ -325,12 +345,11 @@ std::optional<SharedMergeTreeRecovery::Problem> SharedMergeTreeRecovery::check(
     return result;
 }
 
-void SharedMergeTreeRecovery::writeIndexEntry(const SharedMergeTreeKeeper & table)
+void SharedMergeTreeRecovery::writeIndexEntry(const String & table_path, const String & incarnation)
 {
-    const auto & incarnation = table.getMarker().incarnation;
     if (indexed_incarnation == incarnation)
         return;
-    storage.getRecoveryIndex(table.tablePath()).write(incarnation, RecoveryIndexEntry{table.tablePath(), {}});
+    storage.getRecoveryIndex(table_path).write(incarnation, RecoveryIndexEntry{table_path, {}});
     indexed_incarnation = incarnation;
 }
 

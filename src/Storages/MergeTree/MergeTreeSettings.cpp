@@ -3252,7 +3252,7 @@ Queries always see a state that the table had, without gaps: inserts become visi
 )", 0, \
         {"27.1", 0, 1000, "New setting. Inserts of other servers become visible when their parts are in the filesystem cache."}) \
     DECLARE(UInt64, shared_merge_tree_recovery_period_seconds, 30, R"(
-For `SharedMergeTree` only. If it is not `0` when a table is created, the table writes its state to the object storage at least this
+For `SharedMergeTree` only. If it is not `0` when a table is created, the table writes its state to the object storage about this
 often, in seconds, so that it can be recovered if ClickHouse Keeper loses all of its data. The object storage has to support conditional
 writes (`If-None-Match`), otherwise the table is not created. Of two servers that write the same object at the same moment, only one may
 succeed. `CREATE` cannot find out whether a service guarantees this. AWS S3 was tested with many writers at the same time. Test any other
@@ -3267,8 +3267,8 @@ wait. If Keeper has lost entries that the object storage has, the table is reado
 
 `SYSTEM RESTORE REPLICA` recovers the table. `system.shared_merge_tree_recoverable` shows what it would find.
 
-The rows of inserts of about the last period before the loss are not in the recovered table, because nobody knows whether these inserts were
-confirmed. They become detached parts with the reason `unconfirmed`, `unconfirmed-closed` or `unconfirmed-duplicate` in
+The rows of inserts of up to about the last three periods before the loss are not in the recovered table, because nobody knows whether these
+inserts were confirmed. They become detached parts with the reason `unconfirmed`, `unconfirmed-closed` or `unconfirmed-duplicate` in
 `system.detached_parts`. For the last one, the table knows the deduplication tokens, so it probably has the rows already.
 `ALTER TABLE ... ATTACH PART` with the query setting `allow_attach_unconfirmed_parts` brings one back. Look for rows that are
 there twice after that, because the client can have repeated the insert since.
