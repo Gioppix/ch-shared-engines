@@ -4,3 +4,9 @@
 10	55
 -- the merges of the server are at their memory limit
 10	55
+-- a mutation has to wait until more slots are free
+done	0
+1	1
+-- a merge is too large until more slots are free
+parts	6
+6	21
