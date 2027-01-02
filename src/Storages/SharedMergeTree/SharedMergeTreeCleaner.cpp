@@ -312,12 +312,17 @@ void SharedMergeTreeCleaner::scheduleRun(UInt64 next_ms, NextRun kind)
     /// A lost epoch is closed as soon as its time is over.
     for (const auto & [_, observed] : observed_epochs)
         next_ms = std::min(next_ms, observed.wait_ms - std::min(observed.wait_ms, observed.watch.elapsedMilliseconds()));
+    UInt64 min_ms = getPeriodMs();
     if (const auto sweep_delay_ms = getSweepDelayMs())
+    {
         next_ms = std::min(next_ms, *sweep_delay_ms);
-    const UInt64 period_ms = getPeriodMs();
-    if (next_ms <= period_ms)
+        /// The period can be long. After an error, a sweep that somebody has asked for does not wait for it.
+        if (is_sweep_requested_now && sweep_wait_ms)
+            min_ms = std::min(min_ms, *sweep_delay_ms);
+    }
+    if (next_ms <= min_ms)
         kind = NextRun::Soon;
-    next_ms = std::max(next_ms, period_ms) + getRandomDelayMs();
+    next_ms = std::max(next_ms, min_ms) + getRandomDelayMs();
     std::lock_guard lock(schedule_mutex);
     /// Not if a new entry has scheduled a run already.
     if (task->scheduleAfter(next_ms, /*overwrite=*/ false))
@@ -553,7 +558,8 @@ void SharedMergeTreeCleaner::run()
     {
         std::lock_guard lock(mutex);
         seen_events = due_events;
-        is_sweep_requested_now |= std::exchange(is_sweep_requested, false);
+        if (std::exchange(is_sweep_requested, false))
+            acceptSweepRequest();
     }
     if (current->epoch.epoch != last_epoch)
     {

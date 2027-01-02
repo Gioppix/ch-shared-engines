@@ -207,6 +207,9 @@ private:
     /// Nothing if there are no sweeps.
     std::optional<UInt64> getSweepDelayMs() const;
     void delaySweep(Int64 seconds);
+    void delaySweepAfterError();
+    /// The next sweep begins at once.
+    void acceptSweepRequest();
 
     /// Returns false if old tokens can be left.
     bool removeOldTokens(const Joined & current);
@@ -354,7 +357,12 @@ private:
     /// The next sweep, or the next part of this one, begins that long after `sweep_watch` was started.
     UInt64 sweep_wait_ms = 0;
     Stopwatch sweep_watch;
+    /// Until a sweep has ended that began after the request. An error, a new epoch, or an obstacle does not end it.
     bool is_sweep_requested_now = false;
+    /// The request came while `current_sweep` was running.
+    bool must_sweep_again = false;
+    /// How long a sweep that somebody has asked for waits after the next error.
+    Int64 next_retry_seconds = 0;
     bool has_sweep_failed = false;
     /// Then nothing of the table may be deleted any more.
     bool has_lost_writes = false;
