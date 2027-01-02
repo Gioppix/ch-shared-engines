@@ -517,8 +517,10 @@ void SharedMergeTreeCleaner::finishSweep(Int64 started, String error)
     round_sweep = SharedMergeTreeKeeper::Sweep{started, std::move(error)};
     delaySweep(getSweepPeriod());
     is_sweep_requested_now = std::exchange(must_sweep_again, false);
+    /// With a wait, see `scheduleRequestedSweep`. Otherwise it would begin with the next round, and a new entry can have scheduled that one for a
+    /// whole period later.
     if (is_sweep_requested_now)
-        sweep_wait_ms = 0;
+        delaySweep(1);
 }
 
 }
