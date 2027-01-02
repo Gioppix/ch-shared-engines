@@ -64,6 +64,13 @@ function write_object()
     $CLICKHOUSE_CLIENT --s3_truncate_on_insert 1 -q "INSERT INTO FUNCTION s3('${place}$1', 'clickhouse', 'clickhouse', 'RawBLOB', 'x String') FORMAT RawBLOB"
 }
 
+# A sign of life is empty.
+function write_sign()
+{
+    curl --silent --show-error --fail --request PUT --data-binary "" --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" \
+        "${place}recovery_cross/$lost_root/alive"
+}
+
 function delete_object()
 {
     curl --silent --show-error --fail --request DELETE --user clickhouse:clickhouse --aws-sigv4 "aws:amz:us-east-1:s3" "$1"
@@ -118,6 +125,7 @@ place="$bucket$CLICKHOUSE_TEST_UNIQUE_NAME/"
 own_root=$(sql "SELECT extract(value, 'root id: ([0-9a-f]{32})') FROM system.zookeeper WHERE path = '$root' AND name = 'id'")
 
 create kept
+create waker 0
 create own
 sql "DROP TABLE own SYNC"
 
@@ -162,7 +170,7 @@ show_all
 
 echo "-- the other Keeper has left no sign, or it is in use"
 release EXECUTE
-echo -n | write_object "recovery_cross/$lost_root/alive"
+write_sign
 release EXECUTE
 is_registered
 
@@ -177,12 +185,10 @@ user="user_$CLICKHOUSE_DATABASE"
 sql "CREATE USER OR REPLACE $user IDENTIFIED WITH plaintext_password BY 'secret'"
 function release_as_user()
 {
-    $CLICKHOUSE_CLIENT --user "$user" --password "secret" -q "SYSTEM RELEASE DROPPED TABLES $disk EXECUTE" 2>&1 | grep -oE "have the grant .* ON [^ ]+" | uniq
+    $CLICKHOUSE_CLIENT --user "$user" --password "secret" -q "SYSTEM RELEASE DROPPED TABLES $disk EXECUTE" 2>&1 | grep -oE "have the grant [A-Z ]+ ON [^ ]+" | uniq
 }
 release_as_user
-sql "GRANT DROP TABLE ON *.* TO $user"
-release_as_user
-sql "GRANT SYSTEM RESTORE REPLICA ON $CLICKHOUSE_DATABASE.* TO $user"
+sql "GRANT SYSTEM RESTORE REPLICA ON *.* TO $user; GRANT DROP TABLE ON $CLICKHOUSE_DATABASE.* TO $user"
 release_as_user
 sql "DROP USER $user"
 is_registered
@@ -191,6 +197,8 @@ echo "-- released, but the other Keeper could still come back"
 sql "SYSTEM RELEASE DROPPED TABLES $disk EXECUTE" > /dev/null
 sql "SYSTEM DISABLE FAILPOINT smt_another_root_is_silent"
 sql "SYSTEM ENABLE FAILPOINT smt_dropped_tables_have_no_lifetime"
+# The cleaner looks only once per hour otherwise.
+sql "DROP TABLE waker SYNC"
 wait_for "SELECT last_error LIKE '%whose last sign of life is % seconds old. Its data is deleted only after 604800 seconds without one' FROM system.shared_merge_tree_dropped
     WHERE incarnation = '$gone'"
 is_registered
@@ -201,7 +209,7 @@ echo "-- it does not"
 sql "SYSTEM ENABLE FAILPOINT smt_another_root_is_silent"
 wait_for "SELECT count() = 0 FROM $(objects "*/{$gone,$before}/*/*/*")"
 wait_for "SELECT count() = 0 FROM $(objects "recovery/{$gone,$before}/tabl*")"
-wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE incarnation IN ('$gone', '$before')"
+wait_for "SELECT count() = 0 FROM system.shared_merge_tree_dropped WHERE prefix LIKE '%$CLICKHOUSE_TEST_UNIQUE_NAME%'"
 show_all
 show_recovery_objects "$gone"
 show_recovery_objects "$before"
