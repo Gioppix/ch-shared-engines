@@ -38,7 +38,8 @@ sql "SYSTEM START MERGES t"
 wait_for "SELECT count() FROM system.background_schedule_pool WHERE database = currentDatabase() AND table = 't'
     AND log_name = 'BackgroundJobsAssignee:DataProcessing' AND delayed AND NOT scheduled AND NOT executing"
 sql "SYSTEM FLUSH LOGS text_log"
-sql "SELECT 'refused', count() FROM system.text_log WHERE event_date >= yesterday() AND logger_name LIKE '%$CLICKHOUSE_DATABASE.t%'
+sql "SELECT 'refused', count() FROM system.text_log WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE
+    AND logger_name LIKE '%$CLICKHOUSE_DATABASE.t%'
     AND message LIKE 'Nothing to merge in the partition%'"
 
 echo "-- those of one kind are merged as soon as there are enough"
