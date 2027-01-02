@@ -32,6 +32,7 @@ namespace ErrorCodes
     extern const int LIMIT_EXCEEDED;
     extern const int LOGICAL_ERROR;
     extern const int METADATA_MISMATCH;
+    extern const int TABLE_IS_READ_ONLY;
     extern const int UNKNOWN_STATUS_OF_TRANSACTION;
 }
 
@@ -181,16 +182,39 @@ void SharedMergeTreeSinkPatch::onFinish()
 
     auto component_guard = Coordination::setCurrentComponent("SharedMergeTreeSinkPatch::onFinish");
     const auto sequence = commit();
-    /// Before the wait below, and before the next try, which takes the same lock.
+    /// Before the waits below, and before the next try, which takes the same lock.
     holder.release();
     if (!sequence)
     {
-        begin_again();
+        try
+        {
+            begin_again();
+        }
+        catch (...)
+        {
+            if (!is_reply_lost || !storage.hasRecovery())
+                throw;
+            /// A session can only say what its Keeper knows. If that has started with an older copy of its data, a recovery can still find the
+            /// first try in the object storage.
+            throw Exception(ErrorCodes::UNKNOWN_STATUS_OF_TRANSACTION,
+                "Unknown whether the lightweight UPDATE was committed. The reply of Keeper was lost, and the next session did not find the UPDATE. "
+                "It has changed nothing, unless Keeper has lost data and the table is recovered. So look at the rows before you repeat it. "
+                "The next try has failed: {}", getCurrentExceptionMessage(/*with_stacktrace=*/ false));
+        }
         return;
     }
-    /// Then the next statement on this server sees the update.
-    storage.updater->waitForEntry(*sequence, [&] { checkCancelled(); });
-    storage.waitForRecovery(*sequence);
+    try
+    {
+        /// Then the next statement on this server sees the update.
+        storage.updater->waitForEntry(*sequence, [&] { checkCancelled(); });
+        storage.waitForRecovery(*sequence);
+    }
+    catch (Exception & e)
+    {
+        /// With `UPDATE ... SET v = v + 1`, a client that repeats the statement would add 2.
+        e.addMessage("The lightweight UPDATE was committed nevertheless, as the log entry {}", *sequence);
+        throw;
+    }
 }
 
 std::optional<Int64> SharedMergeTreeSinkPatch::commit()
@@ -245,7 +269,8 @@ std::optional<Int64> SharedMergeTreeSinkPatch::commit()
     auto committed_parts = std::exchange(new_parts, {});
     for (auto & new_part : committed_parts)
         new_part.attempt->setCommitted();
-    storage.updater->acknowledge(*sequence, entry.id);
+    /// `onFinish` waits for the object storage, without the lock.
+    storage.updater->acknowledge(*sequence, entry.id, SharedMergeTreePartsUpdater::Durability::Keeper);
     LOG_DEBUG(storage.log, "The update {} is committed with the log entry {} and {} patch parts", entry.id, *sequence, committed_parts.size());
     for (auto & new_part : committed_parts)
     {
@@ -293,8 +318,11 @@ std::optional<Int64> SharedMergeTreeSinkPatch::send(LogEntry & entry)
                 auto resolve = [&](auto & keeper)
                 {
                     if (!update.wasSentIn(keeper))
+                    {
+                        is_reply_lost = true;
                         for (auto & new_part : new_parts)
                             new_part.attempt->setReplyLost();
+                    }
                     return update.resolve(keeper);
                 };
                 return storage.waitForOutcome(joined, entry.type, unknown->error, resolve, [&] { checkCancelled(); });
@@ -333,7 +361,19 @@ std::optional<Int64> SharedMergeTreeSinkPatch::send(LogEntry & entry)
                 storage.recovery->throwReplaced();
             case Refused::Reason::Metadata:
             {
-                const auto changed = storage.getChangedStructure(holder.joined, *holder.metadata_snapshot, [&] { checkCancelled(); });
+                StorageSharedMergeTree::ChangedStructure changed;
+                try
+                {
+                    changed = storage.getChangedStructure(holder.joined, *holder.metadata_snapshot, [&] { checkCancelled(); });
+                }
+                catch (const Exception & e)
+                {
+                    /// The session was lost, or the epoch was closed. Keeper has refused the update, so it can begin again in the next session.
+                    if (e.code() != ErrorCodes::TABLE_IS_READ_ONLY)
+                        throw;
+                    LOG_DEBUG(storage.log, "Cannot look for the new structure of the table for the update {}: {}", holder.id, e.message());
+                    return {};
+                }
                 /// Also if the list is empty, then only the TTL has changed. An insert converts its rows and writes them again. This sink does not:
                 /// its patch parts keep the names of the old columns, and the UPDATE was checked with the old TTL.
                 if (changed.alters)

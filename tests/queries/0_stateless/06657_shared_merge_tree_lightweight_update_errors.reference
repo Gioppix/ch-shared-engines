@@ -1,0 +1,7 @@
+-- after the commit, while the update waits until this server has applied it
+The lightweight UPDATE was committed nevertheless, as the log entry
+1	2
+2	2
+-- Keeper has refused the commit because of an ALTER, and the update looks at what has changed
+1	3	0
+2	2	0

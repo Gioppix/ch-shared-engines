@@ -75,6 +75,8 @@ private:
     const ContextPtr context;
     const std::function<void()> begin_again;
     SharedMergeTreeUpdateHolder holder;
+    /// Another session has decided that nothing was committed.
+    bool is_reply_lost = false;
     /// `std::list`, because the counters cannot be moved.
     std::list<NewPart> new_parts;
     /// Of the records and small files, which the log entry repeats.
