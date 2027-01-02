@@ -68,10 +68,11 @@ for _ in {1..20}; do
     insert
     wait_for_rows "single" || break
 done
-sql "SYSTEM FLUSH LOGS aggregated_zookeeper_log"
-# Without the watch in the other request, there is one of these for each entry and replica, so 40.
-sql "SELECT if(sum(count) < 20, 'few requests for a watch alone', 'requests for a watch alone: ' || sum(count)) FROM system.aggregated_zookeeper_log
-    WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND parent_path = '$path/log' AND operation = 'Exists' AND NOT is_subrequest"
+sql "SYSTEM FLUSH LOGS zookeeper_log"
+# Without the watch in the other request, there is one of these for each entry and replica, so 40. An item of a multi request has another `request_idx`.
+sql "SELECT if(count() < 20, 'few requests for a watch alone', 'requests for a watch alone: ' || count()) FROM system.zookeeper_log
+    WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND type = 'Request' AND op_num = 'Exists' AND request_idx = 0
+        AND startsWith(path, '$path/log/')"
 
 echo "-- the first entry after the table was attached again"
 for _ in 1 2 3; do
