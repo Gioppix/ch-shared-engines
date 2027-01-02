@@ -63,6 +63,9 @@ MARK_KEY = rf"recovery_cross/({HEX})/mark-([0-9]{{20}})"
 ELSEWHERE = rf"(?:.+/)?(?:{ALIVE_KEY}|{MARK_KEY})"
 # Of the objects below `recovery/<incarnation>/`, these are never deleted.
 PERMANENT_NAME = rf"end|after-drop|predecessors|attempt-{HEX}|(?:start|generation)-0{{9}}1"
+# The objects that a `CREATE` writes before the table exists, all at once.
+FIRST_NAME = rf"first-0{{9}}1-0{{20}}-{HEX}"
+START_NAME = "start-0000000001"
 
 # Merges of an ordinary, aggregating, replacing, graphite or coalescing table keep at least one row.
 # Those of a collapsing or summing one, or with one of the `REMOVING_KEYS`, can remove them all.
@@ -438,6 +441,8 @@ class Audit:
         # The objects of tables that have no node any more.
         self.removed = defaultdict(dict)
         self.proofs = defaultdict(list)
+        # Incarnations that Keeper has never had, each with the objects of its `CREATE`.
+        self.unfinished = {}
         self.log_texts = defaultdict(dict)
         self.insert_tokens = {}
         self.errors = Findings()
@@ -2068,11 +2073,44 @@ class Audit:
                 if not any(re.fullmatch(TABLE_MARKER, name) for name in self.k.children(table)):
                     self.errors.append(f"format without table marker in {table}")
 
+    def find_unfinished(self):
+        """What a `CREATE` has left that was killed before its request to Keeper: any of the three objects that it writes at once.
+
+        A late request can also bring back one of them after they were deleted. Nobody has ever known such an incarnation, so nothing else in
+        the bucket has its id. An entry in the index by path would block the path for ever.
+        """
+        names = defaultdict(dict)
+        others = set()
+        for path in self.objects:
+            key = path.removeprefix(self.prefix)
+            found = re.fullmatch(rf"recovery/({HEX})/(table|{FIRST_NAME}|{START_NAME})", key)
+            if path.startswith(self.prefix) and found:
+                names[found[1]][found[2]] = path
+            others.update(inc for inc in re.findall(HEX, path) if not found or inc != found[1])
+        known = self.tables.keys() | self.dropped.keys() | self.released.keys() | self.lost.keys() | self.attempts
+        for inc, paths in names.items():
+            firsts = [name for name in paths if name.startswith("first-")]
+            if inc in known or inc in others or len(firsts) > 1:
+                continue
+            if "table" in paths and self.root_ids.get(inc) != self.root_id:
+                continue
+            if START_NAME in paths:
+                named = re.fullmatch(rf"format version: 1\nfirst: ({FIRST_NAME})\n", self.bucket.read(paths[START_NAME]).decode())
+                if not named or firsts and firsts != [named[1]]:
+                    continue
+            if firsts:
+                state = self.bucket.read(paths[firsts[0]])
+                # The first state of a recovery also says when and by whom it was written.
+                if f"\nincarnation: {inc}\n".encode() not in state or b"\ncreated: " in state:
+                    continue
+            self.unfinished[inc] = set(paths.values())
+
     def check_keys(self, uploads):
         present = defaultdict(set)
         sizes = defaultdict(int)
         data = set()
-        other_objects = set()
+        self.find_unfinished()
+        unfinished = set().union(*self.unfinished.values())
         refs = {owner for owner, _ in self.refs}
         live_epochs = set().union(*self.epochs.values()) if self.retained else set()
         for path, (size, modified, _) in self.objects.items():
@@ -2083,7 +2121,7 @@ class Audit:
                 self.signs_elsewhere.add(path)
                 continue
             if path.startswith(self.prefix):
-                if re.fullmatch(rf"recovery/{HEX}/table", key):
+                if re.fullmatch(rf"recovery/{HEX}/table", key) or path in unfinished:
                     continue
                 recovery = re.fullmatch(
                     rf"recovery/({HEX})/((?:start-|first-|scratch-|delta-|generation-|base-|segment-|attempt-).+|end|after-drop|predecessors)",
@@ -2110,11 +2148,6 @@ class Audit:
                     if indexed[2] in self.retained:
                         self.retained[indexed[2]].append(path)
                     continue
-                # Count even an unexpected object below an incarnation.
-                # A lone table marker can precede an interrupted `CREATE`.
-                path_parts = key.split("/", 2)
-                if len(path_parts) == 3:
-                    other_objects.add(path_parts[1])
                 if re.fullmatch(KEY, key):
                     inc, uid, index, shard = owner_of(key)
                     data.add(inc)
@@ -2159,13 +2192,12 @@ class Audit:
                 self.errors.append(
                     f"{source}/{owner} of a lost table has {len(blobs)} of {count} blobs, {total} of {size} bytes"
                 )
-        for inc in sorted(self.unregistered):
-            if inc not in other_objects and self.root_ids[inc] == self.root_id:
-                print(f"unfinished CREATE {inc}")
-            else:
-                print(f"waiting {inc} for recovery or release")
-                if not self.allow_waiting:
-                    self.errors.append(f"unexpected waiting incarnation {inc}")
+        for inc in sorted(self.unfinished):
+            print(f"unfinished CREATE {inc}")
+        for inc in sorted(self.unregistered - self.unfinished.keys()):
+            print(f"waiting {inc} for recovery or release")
+            if not self.allow_waiting:
+                self.errors.append(f"unexpected waiting incarnation {inc}")
         for inc in self.dropped.keys() | self.released.keys() | self.lost.keys():
             self.errors.about = inc
             if inc in data and f"{self.prefix}recovery/{inc}/table" not in self.objects:
