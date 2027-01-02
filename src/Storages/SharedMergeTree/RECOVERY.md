@@ -27,7 +27,7 @@ Keeper with three nodes survives the loss of one. This document is about losing 
 |---|---|
 | Insert of a part with one object, the normal case of packed storage | none |
 | Insert of a part with several objects, for example with projections | 1 `PUT` for a manifest, unless the part has one anyway |
-| `CREATE` of the first replica | 3 `PUT`, 3 `GET`, 2 `HEAD` and 2 `LIST`, nearly all one after the other. The first such table of a server process in each bucket also tests conditional writes, with 5 requests more |
+| `CREATE` of the first replica | 3 `PUT`, 3 `GET`, 1 `HEAD` and 2 `LIST`, nearly all one after the other. The first such table of a server process in each bucket also tests conditional writes, with 5 requests more |
 | `DROP` of the last replica | 2 `PUT`, 4 `GET`, 4 `HEAD` and 2 `LIST` |
 | A statement of the third row | 1 `PUT` and 1 `HEAD` before it returns, and the same again if it has waited for a mutation (`mutations_sync`, `alter_sync`, `lightweight_deletes_sync`) |
 | A move between two tables | up to 2 deltas, 1 `op` object and 1 `GET` |
