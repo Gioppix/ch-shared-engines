@@ -275,7 +275,12 @@ StorageSharedMergeTree::StorageSharedMergeTree(
             .load = [this](const auto & joined) { return updater->load(joined); },
             .activate = [this](const auto & joined) { updater->activate(joined); },
             .resume = [this](const auto & joined) { return updater->resume(joined); },
-            .wake = [this] { mutations_task->schedule(); },
+            .wake = [this]
+            {
+                mutations_task->schedule();
+                /// While there is no session, a table waits longer and longer between two looks for a merge, up to 10 minutes.
+                background_operations_assignee.trigger();
+            },
             .get_max_log_entries = [this] { return getMaxLogEntries(); },
             .find_lost_entries = [this](auto & keeper, const auto & table) { return updater->findLostEntries(keeper, table); },
             .deactivate = [this](bool can_read) { updater->deactivate(can_read); },
