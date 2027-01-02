@@ -43,7 +43,8 @@ function count_requests_again()
     sql "$(create "$table" "${settings[$2]}") SELECT count() FROM ${table}_2 FORMAT Null"
     loaded=$(event SharedMergeTreeNewPartsLoaded)
     gets=$(event DiskS3GetObject)
-    sql "$(insert "$table" 0); SYSTEM SYNC REPLICA ${table}_2"
+    # Fewer rows, because the last check below looks for the largest new file in the cache.
+    sql "$(insert "$table" 0 3000); SYSTEM SYNC REPLICA ${table}_2"
     for _ in {1..600}; do
         (( $(event SharedMergeTreeNewPartsLoaded) - loaded >= 1 )) && break
         sleep 0.1
@@ -85,7 +86,7 @@ function measure()
 
 function insert()
 {
-    echo "INSERT INTO ${1}_1 SELECT number, hex(sipHash128(number)) FROM numbers($2, 5000)"
+    echo "INSERT INTO ${1}_1 SELECT number, hex(sipHash128(number)) FROM numbers($2, ${3:-5000})"
 }
 
 declare -A settings=(
