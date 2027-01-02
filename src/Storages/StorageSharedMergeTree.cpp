@@ -73,7 +73,6 @@
 #include <base/getFQDNOrHostName.h>
 
 
-
 namespace ProfileEvents
 {
     extern const Event SharedMergeTreeSmallFilesLeftOutOfLongLog;
