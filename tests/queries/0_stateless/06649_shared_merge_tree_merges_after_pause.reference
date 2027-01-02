@@ -2,3 +2,5 @@
 10	55
 -- Keeper has refused a request of another table for lack of memory
 10	55
+-- the merges of the server are at their memory limit
+10	55

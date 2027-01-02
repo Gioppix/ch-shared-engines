@@ -8,7 +8,7 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 # A table that has found nothing to merge for a long time looks for a merge only every 10 minutes. It must not wait for so long if the only
-# reason was that it had no session in Keeper, or that Keeper takes no requests for a while.
+# reason was that it had no session in Keeper, that Keeper takes no requests for a while, or that merges have no memory.
 
 path="/clickhouse/tables/$CLICKHOUSE_DATABASE"
 
@@ -19,7 +19,7 @@ function sql()
 
 function disable_failpoints()
 {
-    for name in smt_merges_long_idle smt_join_out_of_memory; do
+    for name in smt_merges_long_idle smt_join_out_of_memory smt_merges_no_memory; do
         sql "SYSTEM DISABLE FAILPOINT $name"
     done
 }
@@ -84,3 +84,11 @@ wait_for_look
 sql "SYSTEM DISABLE FAILPOINT smt_join_out_of_memory"
 wait_for "SELECT countIf(NOT is_readonly) = 2 FROM system.replicas WHERE database = currentDatabase()"
 show 2
+
+echo "-- the merges of the server are at their memory limit"
+insert 3
+sql "SYSTEM ENABLE FAILPOINT smt_merges_no_memory"
+sql "SYSTEM START MERGES t"
+wait_for_look
+sql "SYSTEM DISABLE FAILPOINT smt_merges_no_memory"
+show 3

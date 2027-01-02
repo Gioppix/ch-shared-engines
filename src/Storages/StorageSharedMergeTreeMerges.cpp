@@ -89,6 +89,7 @@ namespace FailPoints
     extern const char smt_assignment_pause_before_slot[];
     extern const char smt_merge_predicate_pause_before_log[];
     extern const char smt_merges_long_idle[];
+    extern const char smt_merges_no_memory[];
 }
 
 namespace Setting
@@ -105,8 +106,8 @@ namespace
 /// Each one costs requests to Keeper, although memory says that there is something to merge.
 constexpr size_t max_partitions_in_round = 3;
 
-/// How long a table waits at most until it looks again whether there is a free slot, or whether Keeper takes requests. Such a look reads only
-/// the memory of this server.
+/// How long a table waits at most until it looks again whether there is a free slot, or memory for a merge, or whether Keeper takes requests.
+/// Such a look reads only the memory of this server.
 constexpr double max_wait_seconds = 10;
 
 /// A merge takes its slot of the pool only when its job exists in Keeper. Until then the assignment holds a place here, for all tables of the
@@ -940,9 +941,6 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     if (shutdown_called || merger_mutator.merges_blocker.isCancelled() || areMergesDelayedAfterStartup()
         || (*getSettings())[MergeTreeSetting::shared_merge_tree_disable_merges_and_mutations_assignment])
         return false;
-    /// The merge would be refused by the memory limit, and then its parts would have to wait.
-    if (!canEnqueueBackgroundTask())
-        return false;
     /// After `return false`, a table waits longer each time, up to 10 minutes, as if it had no work. After a long load it would let the free
     /// slots wait for about a tenth of the time that the load took.
     auto look_again_soon = [&]
@@ -950,6 +948,11 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
         assignee.postpone(/*refused_by_executor=*/ false, max_wait_seconds);
         return true;
     };
+    /// The merge would be refused by the memory limit, and then its parts would have to wait.
+    bool has_memory = canEnqueueBackgroundTask();
+    fiu_do_on(FailPoints::smt_merges_no_memory, { has_memory = false; });
+    if (!has_memory)
+        return look_again_soon();
     /// Without a free slot the merge could not be started, and until its job is given up, no other replica could take the parts.
     if (CurrentMetrics::get(CurrentMetrics::BackgroundMergesAndMutationsPoolTask)
         >= static_cast<CurrentMetrics::Value>(getContext()->getMergeMutateExecutor()->getMaxTasksCount()))
