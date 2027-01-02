@@ -33,7 +33,8 @@ struct IncarnationDecision
 std::optional<IncarnationDecision> readDecision(const String & incarnation, const SharedMergeTreeRecoveryObjects & objects);
 
 /// Who may delete the objects of an incarnation and release the references to them, see "Who may delete" in `RECOVERY.md`. At any time this
-/// is one root at most. Only objects that are never deleted decide, so the answer does not depend on what was cleaned up already.
+/// is one root at most, until nobody can need them any more: then it is every root. Only objects that are never deleted decide, so the answer
+/// does not depend on what was cleaned up already.
 struct RecoveryRight
 {
     /// Why this root may not. Empty if it may.
@@ -48,6 +49,13 @@ struct RecoveryRight
     /// Its objects can only go if Keeper knows this one: a Keeper that has started with an older copy of its data has the same `root id`,
     /// but not the references of the tables that are newer.
     std::optional<String> last_incarnation;
+    /// The side that has made the last decision about this incarnation or about its successors. Empty without a decision.
+    String owner;
+    /// The last one was dropped.
+    bool is_last_dropped = false;
+    /// Another root has dropped this incarnation, and it can still come back. So this root may not delete anything. But if the other one is gone,
+    /// this one may decide in its place that nobody brings the table back.
+    bool is_dropped_by_another_root = false;
 };
 
 /// Has to be called after the last read from Keeper that decides what is deleted. Throws if anything does not fit together.

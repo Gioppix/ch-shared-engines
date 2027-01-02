@@ -2,7 +2,13 @@
 #include <Interpreters/SystemCommands/SystemCommandsReplication.h>
 
 #include <Access/ContextAccess.h>
+#include <Core/Block.h>
 #include <Core/Settings.h>
+#include <DataTypes/DataTypeDateTime.h>
+#include <DataTypes/DataTypeEnum.h>
+#include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypeString.h>
+#include <DataTypes/DataTypesNumber.h>
 #include <Databases/DatabaseReplicated.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DDLTask.h>
@@ -11,7 +17,10 @@
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/TransactionManager.h>
 #include <Parsers/ASTCreateQuery.h>
+#include <Processors/Sources/SourceFromSingleChunk.h>
+#include <QueryPipeline/QueryPipeline.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/SharedMergeTree/releaseDroppedTables.h>
 #include <Storages/StorageFactory.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Storages/StorageProxy.h>
@@ -95,6 +104,7 @@ public:
     void syncTransactionLog();
     void restoreReplica(bool is_forced);
     void releaseLostTable();
+    BlockIO releaseDroppedTables(const ASTSystemQuery & query);
     void restoreDatabaseReplica(ASTSystemQuery & query);
     void stopReplicatedDDLQueries();
     void startReplicatedDDLQueries();
@@ -139,6 +149,15 @@ AccessRightsElements getAccessForReleaseLostTable(const String & database, const
     return result;
 }
 
+/// The same for all tables.
+AccessRightsElements getAccessForReleaseDroppedTables()
+{
+    AccessRightsElements result;
+    result.emplace_back(AccessType::SYSTEM_RESTORE_REPLICA);
+    result.emplace_back(AccessType::DROP_TABLE);
+    return result;
+}
+
 void ReplicationCommands::releaseLostTable()
 {
     try
@@ -156,6 +175,49 @@ void ReplicationCommands::releaseLostTable()
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "SYSTEM RELEASE LOST TABLE is only for SharedMergeTree tables");
     getContext()->onQueryExecutionStarted();
     shared->releaseLostTables();
+}
+
+BlockIO ReplicationCommands::releaseDroppedTables(const ASTSystemQuery & query)
+{
+    /// Also to look: the tables do not belong to a database any more.
+    getContext()->checkAccess(getAccessForReleaseDroppedTables());
+
+    using State = DroppedTableInObjectStorage::State;
+    const auto state_type = make_intrusive<DataTypeEnum8>(DataTypeEnum8::Values{
+        {"stays", static_cast<Int8>(State::Stays)},
+        {"can be released", static_cast<Int8>(State::CanBeReleased)},
+        {"released", static_cast<Int8>(State::Released)}});
+    const auto string = make_intrusive<DataTypeString>();
+    const auto time = makeNullable(make_intrusive<DataTypeDateTime>());
+    const auto number = makeNullable(make_intrusive<DataTypeUInt64>());
+    Block header;
+    for (const auto & [name, type] : std::initializer_list<std::pair<const char *, DataTypePtr>>{
+             {"path", string}, {"incarnation", string}, {"root_id", string}, {"drop_time", time}, {"last_sign_time", time},
+             {"rows", number}, {"bytes", number}, {"state", state_type}, {"reason", string}})
+        header.insert({type->createColumn(), type, name});
+
+    getContext()->onQueryExecutionStarted();
+    const auto tables = DB::releaseDroppedTables(getContext(), query.disk, /*only_show=*/ !query.is_release_executed);
+    auto columns = header.cloneEmptyColumns();
+    for (const auto & table : tables)
+    {
+        auto as_field = [](const auto & value) { return value ? Field(static_cast<UInt64>(*value)) : Field(); };
+        size_t i = 0;
+        columns[i++]->insert(table.path);
+        columns[i++]->insert(table.incarnation);
+        columns[i++]->insert(table.root_id);
+        columns[i++]->insert(as_field(table.drop_time));
+        columns[i++]->insert(as_field(table.last_sign_time));
+        columns[i++]->insert(as_field(table.rows));
+        columns[i++]->insert(as_field(table.bytes));
+        columns[i++]->insert(static_cast<Int8>(table.state));
+        columns[i++]->insert(table.reason);
+    }
+
+    BlockIO result;
+    result.pipeline = QueryPipeline(std::make_shared<SourceFromSingleChunk>(
+        std::make_shared<const Block>(std::move(header)), Chunk(std::move(columns), tables.size())));
+    return result;
 }
 
 void ReplicationCommands::restoreDatabaseReplica(ASTSystemQuery & query)
@@ -719,6 +781,11 @@ void registerSystemCommandsReplication(SystemCommandFactory & factory)
     {
         commands.releaseLostTable();
     });
+
+    factory.registerCommand(
+        Type::RELEASE_DROPPED_TABLES,
+        [](const ASTSystemQuery &) { return getAccessForReleaseDroppedTables(); },
+        [](ASTSystemQuery & query, SystemCommandContext & context) { return ReplicationCommands(context).releaseDroppedTables(query); });
 
     register_command(Type::RESTORE_DATABASE_REPLICA, databaseAccessOnCluster(AccessType::SYSTEM_RESTORE_DATABASE_REPLICA), [](ASTSystemQuery & query, ReplicationCommands & commands)
     {

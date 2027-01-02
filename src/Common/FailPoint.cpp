@@ -162,6 +162,7 @@ namespace DB
     PAUSEABLE_ONCE(smt_sweep_pause_before_delete) \
     PAUSEABLE_ONCE(smt_dropped_table_pause_before_delete) \
     REGULAR(smt_dropped_tables_have_no_lifetime) \
+    REGULAR(smt_another_root_is_silent) \
     REGULAR(smt_orphans_have_no_lifetime) \
     REGULAR(smt_dropped_table_throw_after_index) \
     REGULAR(smt_dropped_table_throw_after_chain) \

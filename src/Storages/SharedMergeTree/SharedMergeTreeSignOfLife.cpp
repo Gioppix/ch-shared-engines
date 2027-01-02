@@ -16,6 +16,8 @@
 #include <Common/ZooKeeper/ZooKeeperPathUtils.h>
 #include <Common/logger_useful.h>
 
+#include <algorithm>
+
 
 namespace DB
 {
@@ -24,6 +26,7 @@ namespace ErrorCodes
 {
     extern const int ABORTED;
     extern const int CORRUPTED_DATA;
+    extern const int SUPPORT_IS_DISABLED;
 }
 
 namespace
@@ -33,6 +36,7 @@ namespace
 constexpr UInt64 period_ms = 30'000;
 constexpr size_t looks_to_skip_after_error = 2;
 constexpr UInt64 period_of_old_marks_ms = 5 * 60 * 1000;
+constexpr auto sign_name = "alive";
 
 }
 
@@ -82,6 +86,20 @@ void SharedMergeTreeSignOfLife::Turn::look(zkutil::ZooKeeper & keeper, const std
         looks_to_skip = looks_to_skip_after_error;
         throw;
     }
+}
+
+std::optional<time_t> SharedMergeTreeSignOfLife::findLastSign(const SharedMergeTreeRecoveryObjects & objects)
+{
+    std::optional<time_t> result;
+    for (const auto & object : objects.listWithTimes())
+    {
+        if (object.name != sign_name && !SharedMergeTree::tryParseMarkName(object.name))
+            continue;
+        if (!object.last_modified)
+            throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The object storage does not say when the object {} was written", object.name);
+        result = std::max(result.value_or(0), object.last_modified);
+    }
+    return result;
 }
 
 SharedMergeTreeSignOfLife::SharedMergeTreeSignOfLife(
@@ -134,7 +152,7 @@ void SharedMergeTreeSignOfLife::run()
             const auto root_id = SharedMergeTree::parseRecord<SharedMergeTree::RootID>(keeper->get(root + "/id")).root_id;
             const SharedMergeTreeRecoveryObjects objects(
                 storage, fmt::format("{}recovery_cross/{}/", prefix, root_id), context->getReadSettings(), context->getWriteSettings());
-            objects.touch("alive");
+            objects.touch(sign_name);
             if (const auto evidence = marks->write(keeper, objects))
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "{}", *evidence);
             if (since_old_marks_are_removed && since_old_marks_are_removed->elapsedMilliseconds() < period_of_old_marks_ms)

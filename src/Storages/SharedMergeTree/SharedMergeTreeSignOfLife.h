@@ -11,6 +11,7 @@
 #include <boost/noncopyable.hpp>
 
 #include <atomic>
+#include <ctime>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -46,6 +47,10 @@ public:
     /// Does not wait. The request that is under way is the last one.
     void beginToStop() { stopped = true; }
     void stop();
+
+    /// When a root has shown for the last time that it is in use, by the clock of the object storage. Nothing if it has left no sign, and then
+    /// nobody knows. `objects` are the ones of this root, below `recovery_cross/<root id>/`.
+    static std::optional<time_t> findLastSign(const SharedMergeTreeRecoveryObjects & objects);
 
     /// Whose turn it is. Every server looks once in a period.
     class Turn

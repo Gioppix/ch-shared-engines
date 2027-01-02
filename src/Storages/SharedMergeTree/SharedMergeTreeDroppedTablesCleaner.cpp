@@ -41,6 +41,7 @@ namespace ErrorCodes
 
 namespace FailPoints
 {
+    extern const char smt_another_root_is_silent[];
     extern const char smt_drop_table_throw_before_cleanup[];
     extern const char smt_dropped_table_pause_before_delete[];
     extern const char smt_dropped_table_throw_after_chain[];
@@ -71,6 +72,9 @@ constexpr UInt64 min_wait_after_look_ms = 3600 * 1000;
 constexpr UInt64 renew_lease_ms = 60 * 1000;
 /// The next one is written in so much time, after a new session begins.
 constexpr UInt64 wait_for_mark_ms = 30 * 1000;
+/// Only then a table that another root has dropped is deleted for good in its place. Nothing depends on this time, because nobody can use the
+/// objects of a dropped table. It gives the other side the chance to come back and to stop its own deletion.
+constexpr UInt64 min_silence_of_another_root_ms = 7ULL * 24 * 3600 * 1000;
 /// Not more than one request can delete.
 constexpr size_t objects_in_one_step = 1000;
 
@@ -131,20 +135,24 @@ private:
         UInt64 quiet_ms;
         UInt64 wait_after_look_ms;
         UInt64 period_ms;
+        UInt64 silence_ms;
 
         bool operator==(const Times &) const = default;
     };
 
     static Times getTimes()
     {
-        constexpr Times without_waiting{.lifetime_ms = 0, .quiet_ms = 0, .wait_after_look_ms = 0, .period_ms = 1000};
+        UInt64 silence_ms = min_silence_of_another_root_ms;
+        fiu_do_on(FailPoints::smt_another_root_is_silent, { silence_ms = 0; });
+        const Times without_waiting{.lifetime_ms = 0, .quiet_ms = 0, .wait_after_look_ms = 0, .period_ms = 1000, .silence_ms = silence_ms};
         fiu_do_on(FailPoints::smt_dropped_tables_have_no_lifetime, { return without_waiting; });
         const UInt64 lifetime_ms = 1000 * SharedMergeTreeDroppedTablesCleaner::getLifetime();
         return {
             .lifetime_ms = lifetime_ms,
             .quiet_ms = std::max(quiet_lifetimes * lifetime_ms, min_quiet_ms),
             .wait_after_look_ms = std::max(lifetime_ms, min_wait_after_look_ms),
-            .period_ms = std::clamp(lifetime_ms / 24, min_period_ms, max_period_ms)};
+            .period_ms = std::clamp(lifetime_ms / 24, min_period_ms, max_period_ms),
+            .silence_ms = silence_ms};
     }
 
     struct Recovery
@@ -223,7 +231,7 @@ private:
                 String error;
                 try
                 {
-                    process(*keeper, incarnation);
+                    error = process(*keeper, incarnation);
                 }
                 catch (...)
                 {
@@ -268,22 +276,40 @@ private:
             throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "{}", *obstacle);
     }
 
-    void process(zkutil::ZooKeeper & keeper, const String & incarnation)
+    /// Why the objects of a table that another root has dropped have to stay for now.
+    std::optional<String> findSignOfAnotherRoot(const String & incarnation, const String & other_root_id, const Times & times) const
+    {
+        if (!times.silence_ms)
+            return {};
+        const auto last_sign = SharedMergeTreeSignOfLife::findLastSign(getObjects(fmt::format("recovery_cross/{}/", other_root_id)));
+        if (!last_sign)
+            return fmt::format("The table was dropped under the root with the id {}, which has left no sign of life in the object storage. "
+                "So nobody knows whether it is still there, and the data stays", other_root_id);
+        const Int64 silence_s = getRecoveryObjects(incarnation).getStorageTime() - *last_sign;
+        const Int64 min_silence_s = static_cast<Int64>(times.silence_ms / 1000);
+        if (silence_s >= min_silence_s)
+            return {};
+        return fmt::format("The table was dropped under the root with the id {}, whose last sign of life is {} seconds old. "
+            "Its data is deleted only after {} seconds without one", other_root_id, silence_s, min_silence_s);
+    }
+
+    /// Returns why the objects stay, if that is no error.
+    String process(zkutil::ZooKeeper & keeper, const String & incarnation)
     {
         String data;
         Coordination::Stat stat;
         if (!keeper.tryGet(SharedMergeTreeDroppedTable::listPath(location.root) + "/" + incarnation, data, &stat))
-            return;
+            return {};
         const auto registry = parseRecord<RegistryEntry>(data);
         /// Its objects are somewhere else, so this is the matter of the servers that have such a disk.
         if (registry.endpoint != location.endpoint || registry.bucket != location.bucket || registry.prefix != location.prefix)
-            return;
+            return {};
 
         const auto root_id = parseRecord<RootID>(keeper.get(location.root + "/id")).root_id;
         const SharedMergeTreeDroppedTable table(location.root, root_id, incarnation, registry, stat);
         const auto lease = table.takeLease(keeper, holder);
         if (!lease || !lease->is_own)
-            return;
+            return {};
         HeldLease held{*lease};
         bool is_removed = false;
         SCOPE_EXIT({
@@ -309,24 +335,37 @@ private:
         {
             /// The next round looks again.
             if (age_ms < std::min(max_wait_for_records_ms, lifetime_ms))
-                return;
+                return {};
             finishDrop(keeper, table, root_id);
         }
         if (age_ms < lifetime_ms)
         {
             wait(static_cast<UInt64>(std::min(lifetime_ms - age_ms, lifetime_ms)));
-            return;
+            return {};
         }
 
         /// Also if there is nothing to delete, so that `last_error` has the reason why the table stays.
-        auto recovery = checkRecovery(registry, root_id);
+        auto recovery = checkRecovery(registry, root_id, /*can_decide=*/ registry.foreign.has_value());
         checkMarks(root_id, recovery.has_recovery);
         if (recovery.has_recovery && !recovery.right.is_deleted && !recovery.right.successor && !recovery.right.is_lost_attempt)
         {
             /// From here on nobody can bring the table back.
             checkDeletionIsEnabled();
-            getRecoveryObjects(incarnation).writeOnce(
-                after_drop_name, AfterDrop{.decision = "deleted", .root_id = root_id, .successor = {}, .extensions = {}});
+            AfterDrop decision{.decision = "deleted", .root_id = recovery.right.owner, .successor = {}, .extensions = {}};
+            if (recovery.right.is_dropped_by_another_root)
+            {
+                /// Directly before the decision.
+                if (auto reason = findSignOfAnotherRoot(incarnation, recovery.right.owner, times))
+                {
+                    wait(max_period_ms);
+                    return std::move(*reason);
+                }
+                LOG_INFO(log, "Nobody can bring back the table {} at {} any more, which was dropped under the root with the id {}",
+                    incarnation, registry.table_path, recovery.right.owner);
+                /// Every version reads the other key and expects there the root that has dropped the table. This one is for whoever looks for lost data.
+                decision.extensions.push_back("x-written by: " + root_id);
+            }
+            getRecoveryObjects(incarnation).writeOnce(after_drop_name, decision);
             /// Somebody can have brought it back a moment ago.
             recovery = checkRecovery(registry, root_id);
         }
@@ -337,7 +376,7 @@ private:
         if (deleteObjects(keeper, table, root_id, recovery, held) || has_attempts || age_ms < lifetime_ms + static_cast<Int64>(times.quiet_ms))
         {
             wait(times.wait_after_look_ms);
-            return;
+            return {};
         }
         /// Nothing is left. The registration goes last: without it nobody would look for the other objects any more.
         checkDeletionIsEnabled();
@@ -348,6 +387,7 @@ private:
         is_removed = table.remove(keeper, held.lease);
         if (is_removed)
             LOG_INFO(log, "All objects of the dropped table {} at {} are deleted", incarnation, registry.table_path);
+        return {};
     }
 
     /// The server that has dropped the table does this itself, unless it has stopped in the middle.
@@ -543,7 +583,8 @@ private:
 
     /// Whether this side may delete the data and the records of the dropped table, or somebody else may need them. Throws if it may not.
     /// Keeper itself cannot tell: `T/format` is gone, and the table can have been recovered under another Keeper.
-    Recovery checkRecovery(const RegistryEntry & registry, const String & root_id) const
+    /// `can_decide`: does not throw if another root has dropped the table, and nobody has decided yet whether it comes back.
+    Recovery checkRecovery(const RegistryEntry & registry, const String & root_id, bool can_decide = false) const
     {
         Recovery result;
         /// In this order. Whoever recovers the table writes `attempt-...` first and then looks for `end`. So either they find it and stop,
@@ -566,7 +607,7 @@ private:
                 throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
                     "The dropped table {} has the object {}, which this version does not know, so its data stays", registry.incarnation, name);
         }
-        if (result.has_recovery)
+        if (result.has_recovery && !(can_decide && result.right.is_dropped_by_another_root))
             throwIfNotAllowed(result.right);
         return result;
     }

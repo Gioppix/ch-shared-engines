@@ -47,6 +47,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeSink.h>
 #include <Storages/SharedMergeTree/getAttachQuery.h>
 #include <Storages/SharedMergeTree/getTTLHashes.h>
+#include <Storages/SharedMergeTree/getRegistryLocation.h>
 #include <Storages/SharedMergeTree/releaseLostTables.h>
 #include <Storages/SharedMergeTree/removeObjects.h>
 #include <Storages/SharedMergeTree/SharedMergeTreeDroppedTable.h>
@@ -69,10 +70,8 @@
 #include <Common/logger_useful.h>
 #include <Common/scope_guard_safe.h>
 #include <Common/threadPoolCallbackRunner.h>
-#include <base/EnumReflection.h>
 #include <base/getFQDNOrHostName.h>
 
-#include <boost/algorithm/string/case_conv.hpp>
 
 
 namespace ProfileEvents
@@ -448,10 +447,7 @@ SharedMergeTreeSession::Definition StorageSharedMergeTree::getDefinition() const
     const auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
 
     SharedMergeTreeSession::Definition definition;
-    definition.location.object_storage = boost::algorithm::to_lower_copy(String(magic_enum::enum_name(storage->getType())));
-    definition.location.endpoint = storage->getDescription();
-    definition.location.bucket = storage->getObjectsNamespace();
-    definition.location.prefix = storage->getCommonKeyPrefix();
+    definition.location = SharedMergeTree::getRegistryLocation(*storage);
     definition.shards = shards_of_new_table;
     definition.metadata = ReplicatedMergeTreeTableMetadata(*this, metadata_snapshot).toString();
     definition.columns = metadata_snapshot->getColumns().toString(/*include_comments=*/ true);

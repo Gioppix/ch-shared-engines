@@ -482,4 +482,20 @@ FoldedState StateFold::finish() &&
     return result;
 }
 
+StateSize getSizeOfActiveParts(const FoldedState & state)
+{
+    UnorderedSetWithMemoryTracking<String> detached;
+    for (const auto & part : state.state.detached)
+        detached.emplace(part.uid);
+    StateSize size;
+    for (const auto & record : state.records)
+    {
+        if (detached.contains(record.uid))
+            continue;
+        size.rows += record.rows;
+        size.bytes += record.bytes;
+    }
+    return size;
+}
+
 }
