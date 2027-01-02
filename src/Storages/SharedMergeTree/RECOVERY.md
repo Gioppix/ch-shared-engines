@@ -5,7 +5,6 @@ This document extends `ARCHITECTURE.md` in the same directory. "Section" followe
 **Status on 2026-12-31:** built for tables that are created with it, R1 to R6b and R9 in "Order of the work". New tables have it by default, and its format is frozen. This document also describes what does not exist:
 
 - turning recovery on or off for a table that exists, and a move of parts between two tables if one of them has recovery. Both are refused and not planned, see "Interaction with garbage collection"
-- lightweight updates, which the first table below names. They are refused
 - joining from `segment` objects, see "Joining with many parts"
 - `SYSTEM RESTORE REPLICA ... FROM DROPPED`, the way back after a `DROP TABLE` by mistake
 
@@ -248,7 +247,7 @@ Otherwise start at the beginning:
 8. **Decide:** write `end` of the source with the new incarnation as `successor` and the own `root id`. If the object exists, compare **all** of it:
    - It is equal: the write had succeeded, by this process or another one. Go on.
    - It is different: this attempt is lost. **Give up** (see below) and throw with the content of `end`.
-9. **Publish:** one multi replaces `recovering-<...>` with `table-<...>`, sets `T/format` to the features of the first state and adds the table to `<root>/tables`. So nobody can open the table before it has all its features. If Keeper has lost only the nodes of this table, `<root>/tables` still has the source, and the same multi removes it. The references of the source in `<root>/refs` stay until R6b. They only keep objects longer. It closes no epoch, because those of the workers were never open.
+9. **Publish:** one multi replaces `recovering-<...>` with `table-<...>`, sets `T/format` to the features of the first state and adds the table to `<root>/tables`. So nobody can open the table before it has all its features. For `lightweight updates`, step 7 has also built the nodes for the locks of the updates. If Keeper has lost only the nodes of this table, `<root>/tables` still has the source, and the same multi removes it. The references of the source in `<root>/refs` stay until R6b. They only keep objects longer. It closes no epoch, because those of the workers were never open.
 
 **Uncertain inserts.** A uid of kind `i` with blobs that is newer than the state becomes a detached part with the reason `unconfirmed` if its counter is at or above the **resolved mark** of its epoch in the state, and the state does not list it as committed. Whether that epoch is open, closed or unknown does not matter. One that the state does not know began after its position. In a closed one, such an insert has usually failed in a crash. But it can also be an insert that a returned old Keeper had forgotten when it closed the epoch, and nobody could tell the difference. So its reason is `unconfirmed-closed`, with the time of its newest object, and the operator decides. **The client can have repeated it long ago.** Its tokens show this only as long as they are in the window, so the documentation says that rows can appear twice if an old one is attached. A blob may also belong to an insert that failed, also if the client was told so: if the reply to its commit was lost together with the session, its blobs stay (section 6 of `ARCHITECTURE.md`). They are offered until a later entry of the same epoch has a resolved mark above them. Blobs of other kinds are never offered. They do not have to be: every statement that writes them waits for the recovery position before it returns. A `RESTORE` waits once at its end, not for each part.
 
@@ -536,7 +535,7 @@ A later version could still recover such a table if the operator asks for it exp
 | Key | Content |
 |---|---|
 | `incarnation`, `generation`, `position` | where the state belongs to |
-| `feature` | repeated: all features of `T/format`, at least `recovery`. The recovered table gets this list. A reader checks it before all other keys, in the same way as `T/format`, and throws `UNKNOWN_FORMAT_VERSION` for one that it does not know. **An entry whose commit adds a feature has to show that,** by its type or by a key, so that the fold adds the feature to the list. A new type is better: a version that does not know it says so, and takes an unknown key for damage |
+| `feature` | repeated: all features of `T/format`, at least `recovery`. The recovered table gets this list. A reader checks it before all other keys, in the same way as `T/format`, and throws `UNKNOWN_FORMAT_VERSION` for one that it does not know. **An entry whose commit adds a feature has to show that,** by its type or by a key, so that the fold adds the feature to the list. A new type is better: a version that does not know it says so, and takes an unknown key for damage. The type `update` does this for `lightweight updates`. `T/format` can have that one although the state does not, if the first update has failed after it |
 | `id` | the id of the entry at `position` |
 | `metadata version`, `metadata`, `columns` | the schema, as in the last entry that has one |
 | `definition` | optional, a proposal for the operator: the `CREATE` statement of the replica that has written the state, with hidden secrets |

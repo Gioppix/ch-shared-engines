@@ -356,8 +356,10 @@ std::optional<String> SharedMergeTreeKeeper::findFeatureWithoutSweep(const Forma
     ///   (`compareBeforeSweep`). And the parts of a table that was recovered in another Keeper use the objects of this one. That shows in
     ///   `T/replaced` and in the object storage (`lookBeforeDeletion`). An uncertain insert that this table has got from a recovery is a
     ///   detached part with its own objects. A copy of one from a server that has lost the race for the recovery belongs to nobody.
+    /// - Lightweight updates. No further place: a patch part has a record like every other part, in `T/parts`, in the log and in `T/retired`, and its
+    ///   `UPDATE` has an attempt like an insert.
     /// A feature that is not here stops the sweep, also if this server knows it.
-    static constexpr std::array features_with_sweep{Format::recovery};
+    static constexpr std::array features_with_sweep{Format::recovery, Format::lightweight_updates};
     for (const auto & feature : format.features)
         if (!std::ranges::contains(features_with_sweep, feature))
             return feature;

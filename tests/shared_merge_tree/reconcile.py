@@ -694,7 +694,7 @@ class Audit:
     def read_recovery(self, inc, table, features, closed, registered, entries):
         path = f"{table}/recovery"
         fields = self.k.fields(path, {"generation": 1, "state": 1, "position": 1}, {"id": 1})
-        if not features:
+        if "recovery" not in features:
             require(
                 fields == {"generation": "0", "state": "off", "position": "0"},
                 f"unsupported recovery mode {table}",
@@ -1016,7 +1016,10 @@ class Audit:
         layout = self.k.fields(f"{table}/format", {"layout version": 1}, repeated={"feature": 1})
         features = [name for (name,) in layout["feature"]]
         require(
-            layout["layout version"] == "1" and features in ([], ["recovery"]), f"unsupported table format {table}"
+            layout["layout version"] == "1"
+            and len(set(features)) == len(features)
+            and set(features) <= {"recovery", "lightweight updates"},
+            f"unsupported table format {table}",
         )
         cleaning = self.k.fields(f"{table}/cleaning", {}, repeated={"uid": 1})
         for (uid,) in cleaning["uid"]:
@@ -1062,6 +1065,9 @@ class Audit:
         partitions = self.k.children(f"{table}/block_numbers")
         self.jobs(table, partitions)
         require(ranges.keys() <= set(partitions), f"missing partition parents in {table}")
+        # A server that does not know the feature would read the rows without the patches.
+        if "lightweight updates" not in features and any(name.startswith("patch-") for name in partitions):
+            self.errors.append(f"patch partitions without the feature in {table}")
         for partition in partitions:
             path = f"{table}/block_numbers/{partition}"
             fields = self.k.fields(path, {"base": 1}, repeated={"void": 2})
@@ -1767,6 +1773,9 @@ class Audit:
                     else "different"
                 )
                 self.errors.append(f"{uid} of {inc} is {where}, compared with the chain of its recovery")
+        # The first update adds it before it commits, and can fail then.
+        if "lightweight updates" in table["features"] and "lightweight updates" not in schema["features"]:
+            schema["features"].append("lightweight updates")
         for key, value in {**schema, **mutations}.items():
             if value != table[key]:
                 self.errors.append(f"other {key} of {inc} in Keeper than in the chain of its recovery")
@@ -1786,6 +1795,9 @@ class Audit:
         for seq, entry in sorted(entries.items()):
             if entry.schema:
                 schema |= dict(zip(keys, entry.schema, strict=True))
+            # Only an update adds such a part.
+            if any(part.uid[33] == "u" for part in entry.additions) and "lightweight updates" not in schema["features"]:
+                schema["features"].append("lightweight updates")
             if entry.mutation:
                 name, text = entry.mutation
                 pending[name] = text

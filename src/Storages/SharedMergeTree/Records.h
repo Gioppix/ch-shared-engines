@@ -105,10 +105,12 @@ struct Format
     /// While these formats were not complete, the name was `recovery draft`. This version refuses such a table, and versions from that time
     /// refuse this name.
     static constexpr std::string_view recovery = "recovery";
+    /// The table can have patch parts. The first lightweight `UPDATE` adds this, see `SharedMergeTreeKeeper::enableLightweightUpdates`.
+    static constexpr std::string_view lightweight_updates = "lightweight updates";
 
     /// All features that this version knows. Every epoch names them: a feature can be added to a table that exists only if all its open epochs
     /// have it. An epoch without a feature, for example of an older version, does not support it.
-    static constexpr std::array<std::string_view, 1> known_features{recovery};
+    static constexpr std::array<std::string_view, 2> known_features{recovery, lightweight_updates};
 
     UInt64 layout_version = 1;
     /// A server that does not know one of them must not use the table.

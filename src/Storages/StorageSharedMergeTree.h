@@ -126,7 +126,9 @@ public:
     StorageSnapshotPtr getStorageSnapshot(const StorageMetadataPtr & metadata_snapshot, ContextPtr query_context) const override;
 
     bool hasBoundsOfCurrentTTL(const IMergeTreeDataPart & part, const StorageInMemoryMetadata & metadata, DataTTLKind kind) const override;
+    bool haveInputsOfTTL(const DataPartsVector & patches, const StorageInMemoryMetadata & metadata) const override;
     bool isTTLHeldBack(const MergeTreePartInfo & info, const StorageInMemoryMetadata & metadata) const override;
+    std::expected<void, PreformattedMessage> supportsLightweightUpdate() const override;
     UInt64 getQueryConditionCacheSalt(const StorageInMemoryMetadata & metadata) const override;
     bool keepsDerivedDataExact() const override { return true; }
 
@@ -137,7 +139,8 @@ public:
     bool supportsCopyInsteadOfHardlinks() const override { return false; }
 
     /// Waits for the inserts that were acknowledged on this replica and for the parts that are not open yet.
-    std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr> getPartsForStorageSnapshot(ContextPtr local_context) const override;
+    std::tuple<RangesInDataPartsPtr, DataPartsVectorPtr, SharedMergeTreeMutationsPtr, DataPartsVectorPtr>
+    getPartsForStorageSnapshot(ContextPtr local_context) const override;
     /// Waits for the same.
     DataPartsVector getDataPartsVectorForIntrospection(DataPartsKinds kinds, ContextPtr local_context) const override;
 
@@ -185,7 +188,6 @@ public:
         ContextPtr query_context) const override;
 
     void mutate(const MutationCommands & commands, ContextPtr query_context) override;
-    std::expected<void, PreformattedMessage> supportsLightweightUpdate() const override;
     QueryPipeline updateLightweight(const MutationCommands & commands, ContextPtr query_context) override;
 
     CancellationCode killMutation(const String & mutation_id) override;
@@ -279,6 +281,7 @@ private:
     friend class SharedMergeTreePartsUpdater;
     friend class SharedMergeTreeRecovery;
     friend class SharedMergeTreeSink;
+    friend class SharedMergeTreeSinkPatch;
 
     void initializeOverlay(const String & relative_data_path_);
     void checkDefinition(const StorageInMemoryMetadata & metadata_, const MergeTreeSettings & settings) const;
@@ -378,7 +381,17 @@ private:
     };
     /// The partitions in which the commands can change something. The others of `view` get no block number.
     Strings getPartitionsToMutate(
-        const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context) const;
+        const SharedMergeTreeKeeper::MutationsView & view, const MutationCommands & commands, const ContextPtr & query_context,
+        bool commands_run_in_background) const;
+    /// Builds the pipeline of a lightweight `UPDATE`. Its sink calls this again after a try that was in vain.
+    QueryPipeline startLightweightUpdate(const MutationCommands & commands, const ContextPtr & query_context, size_t failed_tries);
+    /// Returns nothing if the table was altered in between. An empty pipeline means that no row can change.
+    std::optional<QueryPipeline> tryStartLightweightUpdate(
+        const SharedMergeTreeSession::JoinedPtr & joined, const MutationCommands & commands, const ContextPtr & query_context, size_t failed_tries,
+        const CheckCancelled & check_cancelled);
+    static void checkTTLsReadNoUpdatedColumn(const StorageInMemoryMetadata & metadata, const NameSet & updated_columns);
+    std::expected<void, PreformattedMessage> checkMergesJoinNoRows(const StorageInMemoryMetadata & metadata) const;
+    void checkMergesReadNoUpdatedColumn(const StorageInMemoryMetadata & metadata, const NameSet & updated_columns) const;
     /// Waits for the mutations that this replica knows, or throws because of them. Returns false if there was nothing to wait for.
     using WaitForMutations = std::function<bool()>;
     /// Commits the mutation and returns the number of its log entry. With `schema`, it is the mutation of an `ALTER`, and the same entry
@@ -540,6 +553,10 @@ private:
     MergeCandidates readMergeCandidates(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
         bool in_schedule_pool, bool for_mutations = false) const;
+    /// The patch parts that a merge of these parts applies. Not all that are there, but all up to the version that its result gets, and all up
+    /// to `required_version`. Without a value if one of them cannot be applied yet.
+    std::expected<DataPartsVector, PreformattedMessage> choosePatchesForMerge(
+        const MergeCandidates & candidates, const PartsRange & range, Int64 required_version) const;
     /// The structure can be newer than the mutations of the predicate.
     MergeCandidates tryReadMergeCandidates(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
@@ -549,11 +566,15 @@ private:
         const MergeCandidates & candidates, const String & partition_id, const SharedMergeTree::Job & job) const;
 
     using ChooseParts = std::function<std::expected<MergeSelectorChoices, SelectMergeFailure>(const MergeCandidates & candidates)>;
+    /// For a merge with `DEDUPLICATE` or `CLEANUP`: the newest version of the patch parts that it cannot leave out. It removes rows because of
+    /// their values, so with old values a row would go that is not a duplicate, or not deleted, any more. `is_final`: it merges the whole
+    /// partition.
+    using GetRequiredPatchVersion = std::function<Int64(const MergeCandidates & candidates, bool is_final)>;
     /// Assigns a merge of the chosen parts to this replica. The result has no assignment if another job was assigned in the
     /// partition at the same moment. Then the parts have to be selected again.
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selectMerge(
         const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
-        const CheckCancelled & check_cancelled, bool in_schedule_pool);
+        const CheckCancelled & check_cancelled, bool in_schedule_pool, const GetRequiredPatchVersion & get_required_patch_version = {});
     /// What `OPTIMIZE` asks for.
     struct OptimizeOptions
     {
@@ -640,6 +661,10 @@ private:
 
     void dropPartsNoWaitNoThrow(const Strings & part_names) override;
     void dropPart(const String & part_name, bool detach, ContextPtr query_context) override;
+    /// The patch parts that all live parts have applied. Once a patch is one of them, it stays so.
+    VectorWithMemoryTracking<std::shared_ptr<const SharedMergeTree::PartRecord>> getUnusedPatches() const;
+    /// Returns false if some of them can be left.
+    bool removeUnusedPatches();
     void dropPartition(const ASTPtr & partition, bool detach, ContextPtr query_context) override;
     /// These are in `StorageSharedMergeTreePartitions.cpp`. Without an id all partitions, one after the other.
     void dropPartitions(const std::optional<String> & partition_id, bool detach, const ContextPtr & query_context);
@@ -802,6 +827,7 @@ private:
     mutable std::mutex ttl_holders_mutex;
     mutable Int32 ttl_holders_version = -1;
     mutable SharedMergeTreeMutationsPtr ttl_holders_mutations;
+    mutable UInt64 ttl_holders_patches = 0;
     mutable UnorderedMapWithMemoryTracking<String, Int64> ttl_holders;
 
     std::mutex shutdown_mutex;

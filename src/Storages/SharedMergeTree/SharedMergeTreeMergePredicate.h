@@ -47,11 +47,16 @@ public:
         /// The live parts of the partitions. Parts that are not opened yet have to be included, because they fill gaps.
         ActiveDataPartSet parts;
         SharedMergeTreeMutationsPtr mutations;
+        /// The patch parts for the rows of these partitions.
+        std::vector<MergeTreePartInfo> patches = {};
+        /// Only for merges of patch parts: the metadata versions of these, by name.
+        UnorderedMapWithMemoryTracking<String, Int32> metadata_versions_of_patches = {};
     };
 
     /// Applies the log up to its end, as this session sees it, and returns the state at that position.
     using ApplyLog = std::function<State(zkutil::ZooKeeper & keeper, const Strings & partitions)>;
 
+    /// To merge patch parts, `partitions` also has to contain their original partition, and `State::parts` both kinds of parts.
     /// `before_` is the state at any position that this session is known to have reached. It is not enough that the
     /// replica has them: after a reconnect, the Keeper node can lag behind, and the open blocks would be older than
     /// `before_`. So `keeper` has to be the session of a joined replica, which has written in it, and never a new one.
@@ -66,6 +71,8 @@ public:
     /// The base class has pointers to the members below.
     SharedMergeTreeMergePredicate(const SharedMergeTreeMergePredicate &) = delete;
     SharedMergeTreeMergePredicate & operator=(const SharedMergeTreeMergePredicate &) = delete;
+
+    [[nodiscard]] std::expected<void, PreformattedMessage> canMergeParts(const PartProperties & left, const PartProperties & right) const override;
 
     /// For the assignment of a job. Throws if the partition was not read.
     const SharedMergeTreeJobs::PartitionState & getPartition(const String & partition) const;
@@ -93,6 +100,7 @@ private:
     CommittingBlocks committing_blocks;
     SharedMergeTreeMutationsPtr before_mutations;
     SharedMergeTreeMutationsPtr now_mutations;
+    UnorderedMapWithMemoryTracking<String, Int32> metadata_versions_of_patches;
     const bool for_mutations;
 };
 

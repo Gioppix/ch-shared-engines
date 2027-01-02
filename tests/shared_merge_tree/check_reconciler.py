@@ -1259,6 +1259,19 @@ class AuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate closure"):
             self.audit()
 
+    def test_features(self):
+        layout = self.nodes["/t/format"]
+        updates = {"/t/format": layout + "feature: lightweight updates\n"}
+        partition = {"/t/block_numbers/patch-a-p": "base: 0\n", "/t/jobs/patch-a-p": b""}
+        for nodes in (updates, updates | partition):
+            with self.subTest(nodes=nodes), patch.dict(self.nodes, nodes):
+                self.assertEqual(self.audit(), (0, ""))
+        with patch.dict(self.nodes, partition):
+            self.assertEqual(self.audit(), (1, "patch partitions without the feature in /t"))
+        with patch.dict(self.nodes, {"/t/format": layout + "feature: future\n"}):
+            with self.assertRaisesRegex(ValueError, "unsupported table format"):
+                self.audit()
+
     def test_position_changes_while_log_is_read(self):
         """A server does not need an entry any more and writes this, and then a cleaner removes the entry. All is well."""
         position = f"/t/epochs/{EPOCH}/position"
@@ -1347,7 +1360,12 @@ class AuditTest(unittest.TestCase):
         for path in ("/t/metadata", "/t/mutations"):
             with self.subTest(path=path):
                 self.assertEqual(self.audit(late_join=newer, rewritten=path), (0, ""))
-        with patch.dict(self.nodes, {"/t/block_numbers/patch-a-p": "base: 0\n", "/t/jobs/patch-a-p": b""}):
+        updated = {
+            "/t/format": self.nodes["/t/format"] + "feature: lightweight updates\n",
+            "/t/block_numbers/patch-a-p": "base: 0\n",
+            "/t/jobs/patch-a-p": b"",
+        }
+        with patch.dict(self.nodes, updated):
             self.assertEqual(self.audit(late_join=newer), (0, ""))
         self.nodes["/t/block_numbers/p"] += "void: 0\t0\n"
         self.assertEqual(self.audit(late_join=newer), (0, ""))
@@ -1929,6 +1947,7 @@ class AuditTest(unittest.TestCase):
                 run(*args)
 
     def test_patch_parents(self):
+        self.nodes["/t/format"] += "feature: lightweight updates\n"
         partition = f"patch-{'e' * 32}-p"
         name = f"{partition}_0_0_0_2"
         uid = EPOCH + "-u0"
@@ -3587,6 +3606,50 @@ class AuditTest(unittest.TestCase):
                 self.objects.pop(path)
                 self.put_delta(last_id, {seq: encode(self.nodes[f"{log}{seq}"]) for seq in entries})
                 self.assertIn("entry 6 removes the mutation 0000000007", self.audit()[1])
+
+    def test_recovery_features(self):
+        """The first lightweight update adds its feature to Keeper, and then its entry adds it to what a recovery restores."""
+        self.write_deltas()
+        with_updates = self.nodes["/t/format"] + "feature: lightweight updates\n"
+        # An update that has failed after the first step.
+        with patch.dict(self.nodes, {"/t/format": with_updates}):
+            self.assertEqual(self.audit(), (0, ""))
+
+        partition = f"patch-{'e' * 32}-p"
+        name, uid, key = f"{partition}_0_0_0_3", EPOCH + "-u0", BLOB.replace("/i0/", "/u0/")
+        part = PART.replace("p_1_1_1", name).replace(UID, uid).replace(BLOB, key)
+        self.objects[key] = b"data"
+        self.nodes |= {
+            f"/t/jobs/{partition}": b"",
+            f"/t/block_numbers/{partition}": "base: 0\n",
+            f"/t/parts/{name}": part,
+            "/t/log/log-0000000004": (
+                f"type: update\nepoch: {EPOCH}\nid: {EPOCH}-f4\nresolved: 1\t0\t0\t0\nreplica: r\ncreated: 2\n"
+                f"add: {name}\n{part}\n"
+            ),
+        }
+        with patch.dict(self.nodes, {"/t/format": with_updates}):
+            self.assertEqual(self.audit(), (0, ""))
+        message = self.audit()[1]
+        self.assertIn("patch partitions without the feature", message)
+        self.assertIn(f"other features of {INC}", message)
+
+        # A recovery from a state without the feature would let older servers read the rows without their updates.
+        self.nodes |= {
+            "/t/format": with_updates,
+            "/t/recovery": f"generation: 1\nstate: on\nposition: 4\nid: {EPOCH}-f4\n",
+        }
+        parts = [("part", text.removeprefix("format version: 1\n")) for text in (self.nodes["/t/parts/p_2_2_1"], part)]
+        # The older state and the deltas have to lead to the base, too, with the same features.
+        self.put_delta(UID.replace("-i0", "-i1"), {4: encode(self.nodes["/t/log/log-0000000004"])})
+        feature = "feature: recovery\n"
+        with patch.dict(self.objects):
+            self.put_base(4, f"{EPOCH}-f4", parts, change=lambda text: text.replace(feature, feature + "feature: lightweight updates\n"))
+            self.assertEqual(self.audit(), (0, ""))
+        with patch.dict(self.objects):
+            self.put_base(4, f"{EPOCH}-f4", parts)
+            with self.assertRaisesRegex(ValueError, "without the feature"):
+                self.audit()
 
     def test_recovery_of_dropped_tables(self):
         """What the chain says about a dropped table has to be the whole table, and its blobs have to be there."""

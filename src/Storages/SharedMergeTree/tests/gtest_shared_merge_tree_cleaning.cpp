@@ -1314,6 +1314,14 @@ TEST_F(SharedMergeTreeCleaningTest, FeatureStopsSweep)
     zk->remove("/t/replaced");
     EXPECT_EQ(find_orphans().size(), 1);
 
+    /// The records of patch parts are where all the others are.
+    for (const auto * features : {"feature: lightweight updates\n", "feature: lightweight updates\nfeature: recovery\n"})
+    {
+        zk->set("/t/format", format + features);
+        EXPECT_EQ(find_orphans().size(), 1);
+        EXPECT_FALSE(table.readSweepTimes(*zk, first.joined).feature_without_sweep);
+    }
+
     /// A newer server can keep objects for reasons that this one does not know.
     zk->set("/t/format", format + "feature: future\n");
     EXPECT_NE(errorOf([&] { find_orphans(); }), 0);

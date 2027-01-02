@@ -51,6 +51,7 @@ private:
   * - Old deduplication tokens. Every replica learns the new ones from the log. It reads the others from Keeper once in each epoch, as
   *   soon as there is a new one or `SYSTEM START CLEANUP` asks for it.
   * - Void ranges of blocks that no token has any more.
+  * - Patch parts of lightweight updates that all parts have applied. They leave the table, and then they go like merged parts.
   * - Objects that belong to no part: of a server that was killed during an insert, or of an upload that arrived after its attempt was
   *   given up. Such a sweep lists all objects of the table once in `shared_merge_tree_sweep_period`.
   *
@@ -215,6 +216,10 @@ private:
 
     /// Returns false if old tokens can be left.
     bool removeOldTokens(const Joined & current);
+    /// Asks only this replica, not Keeper.
+    bool hasUnusedPatches() const;
+    /// Returns false if a patch part can be left that no part needs.
+    bool removeUnusedPatches(const Joined & current);
     /// Returns false if a range can be left that no token needs.
     bool removeVoidRanges(const Joined & current);
     /// Asks Keeper which of these nodes are still there. Usually another replica has already removed them.

@@ -902,9 +902,12 @@ MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPatchPart(
     String partition_id,
     PatchPartIndex patch_part_index,
     ContextPtr context,
-    bool may_have_leftover)
+    bool may_have_leftover,
+    const std::function<void(const String &)> & on_directory)
 {
-    return writeTempPartImpl(block, std::move(metadata_snapshot), std::move(partition_id), std::move(patch_part_index), std::move(context), data.insert_increment.get(), may_have_leftover, /*defer_fsync=*/ false);
+    return writeTempPartImpl(
+        block, std::move(metadata_snapshot), std::move(partition_id), std::move(patch_part_index), std::move(context), data.insert_increment.get(),
+        may_have_leftover, /*defer_fsync=*/ false, /*txn=*/ nullptr, on_directory);
 }
 
 MergeTreeTemporaryPartPtr MergeTreeDataWriter::writeTempPartImpl(

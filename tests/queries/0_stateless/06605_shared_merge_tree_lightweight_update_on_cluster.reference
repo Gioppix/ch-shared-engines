@@ -1,0 +1,16 @@
+-- recovery period 0
+-- nothing to update: the table is empty, or no row matches
+3	6
+2
+-- added once
+3	9
+3	11
+4
+-- recovery period 10000
+-- nothing to update: the table is empty, or no row matches
+3	6
+2
+-- added once
+3	9
+3	11
+4

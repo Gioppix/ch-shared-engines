@@ -1008,9 +1008,32 @@ MergeTreeData::MutationsSnapshotPtr StorageSharedMergeTree::getMutationsSnapshot
     const auto mutations = params.mutations_before_parts ? params.mutations_before_parts : updater->getMutations();
     /// A column that was cleared in one partition is read as cleared at once, as in `MergeTree`.
     params.need_alter_mutations |= mutations->hasClearMutations();
-    auto snapshot = std::make_shared<MutationsSnapshot>(params, MutationCounters{}, MutationsSnapshot::MutationsByPartititon{}, DataPartsVector{});
 
-    const Int64 min_metadata_version = std::min(params.min_part_metadata_version, params.min_patch_metadata_version);
+    DataPartsVector patches;
+    if (params.need_patch_parts && params.patches_of_parts)
+        patches = *params.patches_of_parts;
+    else if (params.need_patch_parts && !params.mutations_before_parts && updater->getPatchesCount())
+    {
+        /// For the mutation of a part. The patches that it needs were there when it was selected, and they stay as long as the part is there.
+        /// If the part is gone, the mutation cannot be committed.
+        for (const auto & [partition_id, version] : *params.max_mutation_versions)
+            for (auto & part : updater->getOpenedParts(getCheckCancelled(), partition_id))
+            {
+                if (!part->info.isPatch())
+                    continue;
+                /// Patch parts are merged over the number of a mutation only after it was killed, and then its jobs are stopped.
+                if (const auto & index = part->getPatchPartIndex();
+                    index.getMinDataVersion() <= static_cast<UInt64>(version) && index.getMaxDataVersion() > static_cast<UInt64>(version))
+                    throw Exception(ErrorCodes::ABORTED, "The mutation with the block number {} was killed, and the patch part {} is newer", version, part->name);
+                patches.push_back(std::move(part));
+            }
+    }
+    /// An `ALTER` that all parts have passed can still be missing in a patch.
+    Int64 min_metadata_version = std::min(params.min_part_metadata_version, params.min_patch_metadata_version);
+    for (const auto & patch : patches)
+        min_metadata_version = std::min<Int64>(min_metadata_version, patch->getMetadataVersion());
+    auto snapshot = std::make_shared<MutationsSnapshot>(params, MutationCounters{}, MutationsSnapshot::MutationsByPartititon{}, std::move(patches));
+
     const bool need_metadata_mutations = min_metadata_version < params.metadata_version && mutations->hasAlterMutations();
     if (params.need_data_mutations || params.need_alter_mutations || need_metadata_mutations)
         for (const auto & [partition_id, in_partition] : mutations->getByPartition())
@@ -1838,7 +1861,7 @@ MergeTreeData::DataPartsVector StorageSharedMergeTree::getDataPartsVectorForIntr
     return parts;
 }
 
-std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr>
+std::tuple<RangesInDataPartsPtr, MergeTreeData::DataPartsVectorPtr, SharedMergeTreeMutationsPtr, MergeTreeData::DataPartsVectorPtr>
 StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) const
 {
     const auto check_cancelled = getCheckOfTimeLimit(local_context);
@@ -1850,23 +1873,28 @@ StorageSharedMergeTree::getPartsForStorageSnapshot(ContextPtr local_context) con
     /// After the wait, so that no mutation that the client knows is missing, and before the parts: a mutation that is added later is newer
     /// than this query, but one that is removed later can be needed for the parts.
     auto mutations = updater->getMutations();
-    /// Usually all parts are open, and then all queries share one list. A part that is added unopened in the meantime changes
-    /// the generation.
+    /// Usually all parts are open and none of them is a patch, and then all queries share one list. A part that is added unopened in the
+    /// meantime changes the generation, and so does a patch.
     const auto generation = updater->getUnopenedGeneration();
-    if (!updater->getUnopenedCount())
+    const auto patches_generation = updater->getPatchesGeneration();
+    if (!updater->getUnopenedCount() && !updater->getPatchesCount())
     {
         auto [ranges, parts] = getPossiblySharedVisibleDataPartsRanges(local_context);
-        if (generation == updater->getUnopenedGeneration())
+        if (generation == updater->getUnopenedGeneration() && patches_generation == updater->getPatchesGeneration())
         {
             updater->checkReadable();
-            return {std::move(ranges), std::move(parts), std::move(mutations)};
+            return {std::move(ranges), std::move(parts), std::move(mutations), nullptr};
         }
     }
 
+    /// The patches from the same list as the parts, see `patches_of_parts`.
     auto parts = updater->getVisibleParts(check_cancelled);
     updater->checkReadable();
+    const auto first_patch = std::ranges::stable_partition(parts, [](const auto & part) { return !part->info.isPatch(); }).begin();
+    auto patches = std::make_shared<const DataPartsVector>(std::make_move_iterator(first_patch), std::make_move_iterator(parts.end()));
+    parts.erase(first_patch, parts.end());
     auto ranges = std::make_shared<const RangesInDataParts>(parts);
-    return {std::move(ranges), std::make_shared<const DataPartsVector>(std::move(parts)), std::move(mutations)};
+    return {std::move(ranges), std::make_shared<const DataPartsVector>(std::move(parts)), std::move(mutations), std::move(patches)};
 }
 
 void StorageSharedMergeTree::checkAlterPartitionIsPossible(
@@ -1893,16 +1921,6 @@ void StorageSharedMergeTree::checkAlterPartitionIsPossible(
 void StorageSharedMergeTree::checkSeveralAlterCommandsArePossible(const ContextPtr & query_context) const
 {
     SharedMergeTreeDatabaseEntry::checkIsNotOnCluster(query_context, "An ALTER with several commands of different kinds, or with several partitions,");
-}
-
-std::expected<void, PreformattedMessage> StorageSharedMergeTree::supportsLightweightUpdate() const
-{
-    return std::unexpected(PreformattedMessage::create("{} does not support lightweight updates yet", getName()));
-}
-
-QueryPipeline StorageSharedMergeTree::updateLightweight(const MutationCommands &, ContextPtr)
-{
-    throwNotImplemented("lightweight updates");
 }
 
 IStorage::DataValidationTasksPtr StorageSharedMergeTree::getCheckTaskList(const CheckTaskFilter & check_task_filter, ContextPtr query_context)

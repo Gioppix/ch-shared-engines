@@ -66,7 +66,16 @@ public:
         /// The last entry that has removed parts or changed the mutations. Whatever is mutated now was mutated after this entry already.
         Int64 last_removal = -1;
         VectorWithMemoryTracking<PartState> parts;
+        /// The patch parts, which nobody may take for ordinary ones. With a list of partitions, those for the parts of these partitions.
+        VectorWithMemoryTracking<PartState> patches;
         SharedMergeTreeMutationsPtr mutations;
+
+        /// For the few who treat them alike.
+        void forEachPart(auto && function) const
+        {
+            std::ranges::for_each(parts, function);
+            std::ranges::for_each(patches, function);
+        }
     };
 
     using Floor = SharedMergeTreeKeeper::Floor;
@@ -78,6 +87,8 @@ public:
     {
         Int64 position = -1;
         VectorWithMemoryTracking<std::shared_ptr<TrackedPart>> parts;
+        /// The patch parts of the same partitions. Nothing holds them, a backup only has to know which parts still need them.
+        VectorWithMemoryTracking<MergeTreePartInfo> patches;
         SharedMergeTreeMutationsPtr mutations;
         /// How many log entries stay because of parts that somebody holds. Updated with the position of the replica.
         std::shared_ptr<const std::atomic<size_t>> removing_entries;
@@ -87,7 +98,9 @@ public:
     /// `commit` keeps the floor, so its evidence stays in the log until then.
     struct Unresolved
     {
-        using Commit = std::variant<std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>>;
+        using Commit = std::variant<
+            std::unique_ptr<SharedMergeTreeKeeper::Insert>, std::unique_ptr<SharedMergeTreeKeeper::Commit>,
+            std::unique_ptr<SharedMergeTreeKeeper::Update>>;
         /// Most commits have one, which needs no allocation. All are of the same epoch.
         using Attempts = InlinedVectorWithMemoryTracking<SharedMergeTreePartAttemptPtr, 1>;
 
@@ -185,7 +198,8 @@ public:
     /// With `needs_all_inserts`, everything that is applied becomes visible, see `DelayedInsert`.
     void waitForQuery(
         bool sequential_consistency, bool needs_all_inserts, const JoinedPtr & joined_, const CheckCancelled & check_cancelled);
-    /// All parts at one position, opened. With a partition only its parts, so that an unreadable part of another one does not matter.
+    /// All parts at one position, opened, and the patch parts among them. With a partition only its parts and the patch parts for them, so
+    /// that an unreadable part of another one does not matter.
     /// Everything that is applied when this is called becomes visible, see `DelayedInsert`: a statement that copies, moves or merges
     /// parts must not miss an insert.
     /// `mutations_of_state` gets the mutations at the same position.
@@ -203,9 +217,13 @@ public:
     /// Changes with each part that is added without being opened.
     UInt64 getUnopenedGeneration() const { return unopened_generation; }
     size_t getUnopenedCount() const { return unopened_count; }
+    /// Changes with each patch part that is added or removed.
+    UInt64 getPatchesGeneration() const { return patches_generation; }
+    size_t getPatchesCount() const { return patches_count; }
 
     struct Totals
     {
+        /// Without the rows of patch parts, which only have new values for rows of other parts.
         size_t rows = 0;
         size_t bytes = 0;
         size_t uncompressed_bytes = 0;
@@ -480,6 +498,8 @@ private:
     std::atomic<UInt64> unopened_generation = 0;
     /// Without the parts of delayed inserts.
     std::atomic<size_t> unopened_count = 0;
+    std::atomic<UInt64> patches_generation = 0;
+    std::atomic<size_t> patches_count = 0;
     /// The end of the loading is reported by jobs that can outlive the table.
     struct LoadingListener
     {

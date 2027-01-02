@@ -8,6 +8,9 @@ With `--recovery` it does the same with tables that can be recovered from the ob
 
 With `--switch COMMAND` the older server is updated and downgraded in place, too. `COMMAND new` and `COMMAND old` have to restart it with
 that program and return. The tables stay for `reconcile.py`.
+
+With `--updates` as well, the older version is one without lightweight updates: the first one is refused as long as that version has the table,
+and afterwards that version refuses the table.
 """
 
 import argparse
@@ -143,8 +146,8 @@ def exercise(writer, reader, packed, recovery):
     return table
 
 
-def switch(command, program, old, new, tables):
-    """The same replicas go on with another program."""
+def restart(command, program, old, new):
+    """The older server goes on with another program. Returns until when its tables have to be ready."""
     subprocess.run([*shlex.split(command), program], check=True)
     deadline = time.monotonic() + 300
     while True:
@@ -157,12 +160,22 @@ def switch(command, program, old, new, tables):
             time.sleep(0.5)
     if (old.revision == new.revision) != (program == "new"):
         raise AssertionError(f"The server has the revision {old.revision} after the switch to the {program} program")
+    return deadline
+
+
+def wait_until_writable(server, table, deadline):
+    """A table is loaded in the background, and until then it is readonly."""
+    while server.query(f"SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '{table}'") != "0":
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{table} stays readonly on {server.revision}")
+        time.sleep(0.2)
+
+
+def switch(command, program, old, new, tables):
+    """The same replicas go on with another program."""
+    deadline = restart(command, program, old, new)
     for table in tables:
-        # A table is loaded in the background, and until then it is readonly.
-        while old.query(f"SELECT is_readonly FROM system.replicas WHERE database = currentDatabase() AND table = '{table}'") != "0":
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"{table} stays readonly on {old.revision}")
-            time.sleep(0.2)
+        wait_until_writable(old, table, deadline)
         for writer, reader in ((old, new), (new, old)):
             before = int(writer.query(f"SELECT count() FROM {table}"))
             writer.query(f"INSERT INTO {table} (p, k, v) SELECT 1, max(k) + 1, 0 FROM {table}")
@@ -172,13 +185,72 @@ def switch(command, program, old, new, tables):
     print(f"Verified {len(tables)} tables after the switch to {old.revision}", flush=True)
 
 
+def check_updates(command, old, new):
+    table = "updated_" + uuid.uuid4().hex
+    for replica, server in (("old", old), ("new", new)):
+        server.query(f"""
+            CREATE TABLE {table} (k UInt64, v UInt64) ENGINE = SharedMergeTree('/clickhouse/tables/{table}', '{replica}') ORDER BY k
+            SETTINGS storage_policy = 's3_cache', enable_block_number_column = 1, enable_block_offset_column = 1
+        """)
+    insert = f"INSERT INTO {table} VALUES (1, 10), (2, 20), (3, 30)"
+    old.query(insert)
+
+    def update(server, key):
+        server.query(f"UPDATE {table} SET v = v + 1 WHERE k = {key} SETTINGS enable_lightweight_update = 1")
+
+    def check_rows(servers, expected):
+        for server in servers:
+            server.query(f"SYSTEM SYNC REPLICA {table}")
+            server.expect(f"SELECT groupArray(v) FROM (SELECT v FROM {table} ORDER BY k)", expected)
+
+    def expect_error(function, text):
+        try:
+            function()
+        except RuntimeError as error:
+            if text not in str(error):
+                raise
+        else:
+            raise AssertionError(f"No error with {text!r}")
+
+    # The refused one changes nothing, so both versions go on with the table.
+    expect_error(lambda: update(new, 1), "has an older version")
+    check_rows((old, new), "[10,20,30]")
+
+    deadline = restart(command, "new", old, new)
+    wait_until_writable(old, table, deadline)
+    update(old, 1)
+    update(new, 2)
+    check_rows((old, new), "[11,21,30]")
+
+    deadline = restart(command, "old", old, new)
+    while True:
+        try:
+            expect_error(lambda: old.query(insert), "'lightweight updates'")
+            break
+        except RuntimeError:
+            # Readonly for another reason as long as the table was not looked at.
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.2)
+    update(new, 3)
+    check_rows((new,), "[11,21,31]")
+
+    deadline = restart(command, "new", old, new)
+    wait_until_writable(old, table, deadline)
+    check_rows((old, new), "[11,21,31]")
+    print(f"Verified lightweight updates of {table}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--old-port", type=int, required=True)
     parser.add_argument("--new-port", type=int, required=True)
     parser.add_argument("--recovery", action="store_true")
     parser.add_argument("--switch", metavar="COMMAND")
+    parser.add_argument("--updates", action="store_true")
     args = parser.parse_args()
+    if args.updates and not args.switch:
+        parser.error("--updates needs --switch")
     old, new = Server(args.old_port), Server(args.new_port)
     if old.revision == new.revision:
         raise ValueError(f"Both servers have revision {old.revision}")
@@ -191,6 +263,8 @@ def main():
     if args.switch:
         for program in ("new", "old"):
             switch(args.switch, program, old, new, tables)
+        if args.updates:
+            check_updates(args.switch, old, new)
 
 
 if __name__ == "__main__":

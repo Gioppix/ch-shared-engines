@@ -331,8 +331,7 @@ std::shared_ptr<SharedMergeTreeCleaner::Sweep> SharedMergeTreeCleaner::beginSwee
     sweep->prefix = storage.getObjectPath("");
     sweep->started = now;
     sweep->max_modification_time = max_modification_time;
-    for (const auto & part : storage.updater->getSnapshot().parts)
-        sweep->live.insert(part.record->uid);
+    storage.updater->getSnapshot().forEachPart([&](const auto & part) { sweep->live.insert(part.record->uid); });
     /// This one begins after all requests so far.
     must_sweep_again = false;
     return sweep;
@@ -428,14 +427,14 @@ std::optional<SharedMergeTreeKeeper::UIDs> SharedMergeTreeCleaner::findOrphans(
         storage.updater->applyToHeadInBackground(joined, /*partition_ids=*/ {});
         checkStopped();
         SharedMergeTreeKeeper::UIDs live;
-        for (const auto & part : storage.updater->getSnapshot().parts)
+        storage.updater->getSnapshot().forEachPart([&](const auto & part)
         {
             /// Nobody can get a uid after it had no owner once.
             if (were_orphans && candidates.contains(part.record->uid))
                 throw Exception(ErrorCodes::CORRUPTED_DATA, "The part {} is live, but its uid {} belonged to nobody before",
                     part.info.getPartNameForLogs(), part.record->uid);
             live.insert(part.record->uid);
-        }
+        });
         return live;
     };
     auto found = joined->table->findOrphans(*joined->keeper, joined->epoch, candidates, get_live);

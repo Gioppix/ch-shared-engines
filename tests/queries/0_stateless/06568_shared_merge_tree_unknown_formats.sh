@@ -28,7 +28,7 @@ function create()
 
 function refuse()
 {
-    create "$1" | grep -oE "Unknown required SharedMergeTree feature '[a-z]+'|the patch part|\([A-Z_]+\)$"
+    create "$1" | grep -oE "Unknown required SharedMergeTree feature '[a-z]+'|Unknown format version [0-9]+|\([A-Z_]+\)$"
 }
 
 function read_node()
@@ -60,7 +60,7 @@ sql "SELECT count() FROM system.zookeeper WHERE path = '$path/epochs'"
 sql "SELECT groupArray(name) FROM (SELECT name FROM system.zookeeper WHERE path = '$path/members' ORDER BY name)"
 write_node "$path/format" "$format"
 
-echo "-- an entry of the log with a patch part"
+echo "-- an entry of the log with a newer format"
 sql "INSERT INTO r1 VALUES (1)"
 sql "SYSTEM SYNC REPLICA r2"
 trap 'sql "SYSTEM DISABLE FAILPOINT smt_updater_task_pause"' EXIT
@@ -68,14 +68,10 @@ sql "SYSTEM ENABLE FAILPOINT smt_updater_task_pause"
 sql "INSERT INTO r1 VALUES (2)"
 head=$(sql "SELECT max(name) FROM system.zookeeper WHERE path = '$path/log'")
 entry=$(read_node "$path/log" "$head")
-epoch=$(sed -n 's/^epoch: //p' <<< "$entry")
-# The fields that each entry has, and the removal of a patch part.
-write_node "$path/log/$head" "$(sed -e 's/^type: insert/type: drop/' -e 's/^id: \(.*\)-i[0-9]*/id: \1-f0/' -e '/^created: /q' <<< "$entry")
-$(printf 'remove: patch-%s-all_1_1_0_5\t%s-u0\t1\t100' "$epoch" "$epoch")
-"
+write_node "$path/log/$head" "${entry/#format version: 1/format version: 2}"
 sql "SYSTEM DISABLE FAILPOINT smt_updater_task_pause"
 for _ in {1..600}; do
-    refused=$(sql "SELECT countIf(last_queue_update_exception LIKE '%the patch part%UNKNOWN_FORMAT_VERSION%') FROM system.replicas
+    refused=$(sql "SELECT countIf(last_queue_update_exception LIKE '%Unknown format version 2%UNKNOWN_FORMAT_VERSION%') FROM system.replicas
         WHERE database = currentDatabase() AND table = 'r2'")
     [[ $refused == 1 ]] && break
     sleep 0.1

@@ -13,6 +13,7 @@
 namespace DB::ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
+    extern const int CORRUPTED_DATA;
 }
 
 namespace DB::SharedMergeTree
@@ -101,6 +102,17 @@ RecoveredTree makeRecoveredTree(
     /// The same as in `SharedMergeTreeKeeper::prepareCreate`.
     for (const auto * directory : {"parts", "block_numbers", "jobs", "attempts", "deduplication_hashes", "members", "epochs", "detached", "retired"})
         add(directory);
+    /// The same as in `SharedMergeTreeKeeper::enableLightweightUpdates`, which does nothing if the table has the feature.
+    if (format.has(Format::lightweight_updates))
+    {
+        add("lightweight_updates");
+        add("lightweight_updates/in_progress");
+    }
+    /// A server that does not know the feature would read the rows without their updates.
+    else if (std::ranges::any_of(state.parts, [](const auto & part)
+        { return MergeTreePartInfo::fromPartName(part.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING).isPatch(); }))
+        throw Exception(ErrorCodes::CORRUPTED_DATA, "The first state of the table {} has patch parts, but not the feature '{}'",
+            reservation.incarnation, Format::lightweight_updates);
     add("cleaning", serializeRecord(Cleaning{}));
     add("recovery", serializeRecord(Recovery{.generation = 1, .state = "on", .position = 0, .id = state.id, .extensions = {}}));
 

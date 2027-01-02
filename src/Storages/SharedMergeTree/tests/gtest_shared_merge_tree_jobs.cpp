@@ -21,7 +21,7 @@ namespace ProfileEvents
 
 namespace DB::ErrorCodes
 {
-    extern const int NOT_IMPLEMENTED;
+    extern const int BAD_ARGUMENTS;
 }
 
 namespace DB::SharedMergeTree
@@ -113,6 +113,7 @@ protected:
         SharedMergeTreeKeeper::JoinedEpoch joined{};
         UInt64 inserts = 0;
         UInt64 merges = 0;
+        UInt64 updates = 0;
         UInt64 fences = 1;
     };
 
@@ -130,6 +131,8 @@ protected:
         result.record = {name, result.owner.server, "localhost", 1, {}, 1, 30000, {}, {}};
         return result;
     }
+
+    static inline const String patch_partition = "patch-" + String(32, 'a') + "-all";
 
     /// Owned by `zk`.
     HookedKeeper * hooked = nullptr;
@@ -229,10 +232,12 @@ protected:
     }
 
     /// The live set is what the log says, never a list of `parts`.
-    SharedMergeTreeMergePredicate::State foldLog(zkutil::ZooKeeper & keeper) const
+    SharedMergeTreeMergePredicate::State foldLog(zkutil::ZooKeeper & keeper, bool merges_patches = false) const
     {
         ActiveDataPartSet result;
+        ActiveDataPartSet patches;
         SharedMergeTreeMutations mutations;
+        UnorderedMapWithMemoryTracking<String, Int32> metadata_versions;
         String data;
         for (Int64 sequence = 0; keeper.tryGet(table->logPath(sequence), data); ++sequence)
         {
@@ -240,11 +245,21 @@ protected:
             for (const auto & removed : entry.removed)
                 EXPECT_TRUE(result.remove(removed.name)) << removed.name;
             for (const auto & added : entry.added)
-                EXPECT_TRUE(result.add(added.part.name)) << added.part.name;
+            {
+                const bool is_patch = info(added.part.name).isPatch();
+                EXPECT_TRUE((is_patch ? patches : result).add(added.part.name)) << added.part.name;
+                if (is_patch && merges_patches)
+                {
+                    result.add(added.part.name);
+                    metadata_versions.emplace(added.part.name, added.part.metadata_version);
+                }
+            }
             if (entry.mutation)
                 mutations.add(SharedMergeTreeMutations::parse(*entry.mutation));
         }
-        return {std::move(result), std::make_shared<const SharedMergeTreeMutations>(std::move(mutations))};
+        return {
+            std::move(result), std::make_shared<const SharedMergeTreeMutations>(std::move(mutations)), patches.getPartInfos(),
+            std::move(metadata_versions)};
     }
 
     using Hook = std::function<void()>;
@@ -253,16 +268,23 @@ protected:
     std::unique_ptr<SharedMergeTreeMergePredicate> read(
         const Hook & after_before = {}, const Hook & before_now = {}, const Strings & partitions = {"all"}, bool for_mutations = false)
     {
-        auto before = foldLog(*zk);
+        const bool merges_patches = std::ranges::contains(partitions, patch_partition);
+        auto before = foldLog(*zk, merges_patches);
         if (after_before)
             after_before();
         auto apply_log = [&](zkutil::ZooKeeper & keeper, const Strings &)
         {
             if (before_now)
                 before_now();
-            return foldLog(keeper);
+            return foldLog(keeper, merges_patches);
         };
         return std::make_unique<SharedMergeTreeMergePredicate>(*zk, jobs, std::move(before), apply_log, partitions, for_mutations);
+    }
+
+    /// To merge patch parts.
+    std::unique_ptr<SharedMergeTreeMergePredicate> readForPatches(const Hook & after_before = {}, const Hook & before_now = {})
+    {
+        return read(after_before, before_now, {patch_partition, "all"});
     }
 
     static MergeTreePartInfo info(const String & name)
@@ -317,6 +339,51 @@ protected:
     static std::optional<Int64> choose(const SharedMergeTreeMergePredicate & predicate, const String & name)
     {
         return predicate.chooseMutationVersion(name, info(name), {}, 0);
+    }
+
+    auto allocateUpdate()
+    {
+        return table->allocateUpdate(client, first.joined, {"all"}, {first.owner.epoch, 'f', first.fences++});
+    }
+
+    /// Returns the version of its patch part.
+    Int64 commit(SharedMergeTreeKeeper::Update & update, Int32 metadata_version = 0)
+    {
+        table->allocatePatches(update, {patch_partition});
+        const auto version = update.blockNumbers().at("all");
+        const auto block = update.patchBlockNumbers().front();
+
+        /// Each part has a uid of its own, and not the id of the entry.
+        auto entry = makeEntry(first, "update", 'u', first.updates++);
+        addPart(entry, fmt::format("{}_{}_{}_0_{}", patch_partition, block, block, version));
+        entry.added.front().part.metadata_version = metadata_version;
+        const String fence = update.fencePath();
+        entry.id = fence.substr(fence.rfind('/') + 1);
+        const auto view = table->readPartitions(*zk, first.joined, {"all"});
+        const auto result = update.send(entry, {0, std::make_shared<Int64>(0)}, view, metadata_version);
+        EXPECT_TRUE(std::holds_alternative<SharedMergeTreeKeeper::Committed>(result));
+        return version;
+    }
+
+    /// Returns the name of its patch part.
+    String update(Int32 metadata_version = 0) { return getPatchName(commit(*allocateUpdate(), metadata_version)); }
+
+    String getPatchName(Int64 version) const
+    {
+        for (const auto & patch : foldLog(*zk).patches)
+            if (patch.getDataVersion() == version)
+                return patch.getPartNameV1();
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "There is no patch part with the version {}", version);
+    }
+
+    /// The versions of the patches that a merge of this part applies.
+    static std::vector<Int64> getPatches(const SharedMergeTreeMergePredicate & predicate, const String & name)
+    {
+        std::vector<Int64> result;
+        for (const auto & patch : predicate.getPatchesToApplyOnMerge({{.name = name, .info = info(name)}}))
+            result.push_back(patch.info.getDataVersion());
+        std::ranges::sort(result);
+        return result;
     }
 
     Strings listJobs() const { return zk->getChildren(table->jobsPath("all")); }
@@ -787,18 +854,134 @@ TEST_F(SharedMergeTreeJobsTest, MutationWaitsForAnOpenUpdate)
     EXPECT_EQ(choose(*readForMutations(), part), second_version);
 }
 
-TEST_F(SharedMergeTreeJobsTest, PatchPartsAreRefused)
+TEST_F(SharedMergeTreeJobsTest, PatchPartsAreMerged)
 {
     insert();
-    try
+    const auto left = update();
+    const auto right = update();
+    auto predicate = readForPatches();
+    EXPECT_TRUE(canUse(*predicate, left));
+    EXPECT_TRUE(canUse(*predicate, right));
+    EXPECT_TRUE(canMerge(*predicate, left, right));
+#ifndef DEBUG_OR_SANITIZER_BUILD
+    /// Without the original partition, some checks would silently be left out. A logical error ends the process in the other builds.
+    EXPECT_THROW(read({}, {}, {patch_partition}), Exception);
+#endif
+}
+
+/// A part with a version between the two needs only the second patch.
+TEST_F(SharedMergeTreeJobsTest, PatchPartsAreNotMergedOverAnInsert)
+{
+    insert();
+    const auto left = update();
+    auto open = allocate();
+    const auto right = update();
+    EXPECT_FALSE(canMerge(*readForPatches(), left, right));
+    /// Not open any more, and not in the first set of parts.
+    EXPECT_FALSE(canMerge(*readForPatches([&] { commit(*open); }), left, right));
+    EXPECT_FALSE(canMerge(*readForPatches(), left, right));
+
+    const auto next = update();
+    EXPECT_TRUE(canMerge(*readForPatches(), right, next));
+    allocate().reset();
+    const auto last = update();
+    EXPECT_TRUE(canMerge(*readForPatches(), next, last));
+}
+
+/// The mutation takes the patches below its number, so it could not take the merged one.
+TEST_F(SharedMergeTreeJobsTest, PatchPartsAreNotMergedOverAMutation)
+{
+    insert();
+    const auto left = update();
+    auto mutation = allocateMutation();
+    const auto right = update();
+    EXPECT_FALSE(canMerge(*readForPatches(), left, right));
+    auto predicate = readForPatches([&] { commit(*mutation); });
+    EXPECT_TRUE(predicate->getPartition("all").committing_blocks.empty());
+    EXPECT_FALSE(canMerge(*predicate, left, right));
+    EXPECT_FALSE(canMerge(*readForPatches(), left, right));
+}
+
+TEST_F(SharedMergeTreeJobsTest, PatchPartsWaitForAnOlderUpdate)
+{
+    insert();
+    auto older = allocateUpdate();
+    const auto left = update();
+    const auto right = update();
+    EXPECT_FALSE(canUse(*readForPatches(), left));
+    EXPECT_FALSE(canUse(*readForPatches(), right));
+    older.reset();
+    EXPECT_TRUE(canUse(*readForPatches(), left));
+    EXPECT_TRUE(canMerge(*readForPatches(), left, right));
+}
+
+/// After an `ALTER` the same name can mean another column.
+TEST_F(SharedMergeTreeJobsTest, PatchPartsOfDifferentStructuresAreNotMerged)
+{
+    insert();
+    const auto left = update();
+    zk->set("/t/metadata", "metadata of the next version");
+    const auto right = update(/*metadata_version=*/ 1);
+    const auto last = update(/*metadata_version=*/ 1);
+    auto predicate = readForPatches();
+    EXPECT_FALSE(canMerge(*predicate, left, right));
+    EXPECT_TRUE(canMerge(*predicate, right, last));
+}
+
+/// In all of these the second update is committed first. A merge that applies only this one gives its result a higher version than the first one
+/// has, so nobody would ever apply the first one.
+TEST_F(SharedMergeTreeJobsTest, MergeWaitsForAnOlderUpdate)
+{
+    const auto part = insert();
+    auto older = allocateUpdate();
+    auto newer = allocateUpdate();
+    const auto newer_version = commit(*newer);
+    EXPECT_EQ(getPatches(*read(), part), std::vector<Int64>{});
+    const auto older_version = commit(*older);
+    EXPECT_EQ(getPatches(*read(), part), (std::vector{older_version, newer_version}));
+}
+
+TEST_F(SharedMergeTreeJobsTest, UpdateCommittedBeforeTheFencesAreRead)
+{
+    const auto part = insert();
+    auto older = allocateUpdate();
+    auto newer = allocateUpdate();
+    const auto newer_version = commit(*newer);
+    /// Like a replica that lags: only the second one is in its parts, and the first one is not open any more.
+    Int64 older_version = 0;
+    auto predicate = read([&] { older_version = commit(*older); });
+    EXPECT_TRUE(predicate->getPartition("all").committing_blocks.empty());
+    EXPECT_EQ(getPatches(*predicate, part), (std::vector{older_version, newer_version}));
+}
+
+TEST_F(SharedMergeTreeJobsTest, UpdateCommittedAfterTheFencesAreRead)
+{
+    const auto part = insert();
+    auto older = allocateUpdate();
+    auto newer = allocateUpdate();
+    commit(*newer);
+    auto predicate = read({}, [&] { commit(*older); });
+    EXPECT_FALSE(predicate->getPartition("all").committing_blocks.empty());
+    EXPECT_EQ(getPatches(*predicate, part), std::vector<Int64>{});
+}
+
+TEST_F(SharedMergeTreeJobsTest, PatchesNewerThanTheFencesAreNotApplied)
+{
+    const auto part = insert();
+    std::unique_ptr<SharedMergeTreeKeeper::Update> older;
+    std::unique_ptr<SharedMergeTreeKeeper::Update> newer;
+    Int64 newer_version = 0;
+    auto predicate = read({}, [&]
     {
-        read({}, {}, {"all", "patch-" + String(32, 'a') + "-all"});
-        FAIL();
-    }
-    catch (const Exception & e)
-    {
-        EXPECT_EQ(e.code(), ErrorCodes::NOT_IMPLEMENTED);
-    }
+        older = allocateUpdate();
+        newer = allocateUpdate();
+        newer_version = commit(*newer);
+    });
+    /// The open block below it is unknown.
+    EXPECT_TRUE(predicate->getPartition("all").committing_blocks.empty());
+    EXPECT_EQ(getPatches(*predicate, part), std::vector<Int64>{});
+    older.reset();
+    EXPECT_EQ(getPatches(*read(), part), std::vector{newer_version});
 }
 
 TEST_F(SharedMergeTreeJobsTest, PartitionWithoutNodes)

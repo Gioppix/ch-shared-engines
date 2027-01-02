@@ -380,7 +380,7 @@ def read_delta(data):
     return fields["from id"], entries
 
 
-FEATURES = {"recovery"}
+FEATURES = {"recovery", "lightweight updates"}
 
 
 def read_state(data):
@@ -416,6 +416,8 @@ def read_state(data):
         },
     )
     require({feature for (feature,) in fields["feature"]} <= FEATURES, "unknown features of a recovery state")
+    has_patch = any(name.startswith("patch-") for name, *_ in fields["part"])
+    require(not has_patch or ["lightweight updates"] in map(list, fields["feature"]), "patch parts in a recovery state without the feature")
     for key in ("generation", "metadata version", "next", "token window"):
         number(fields[key])
     number(fields["position"], 63)

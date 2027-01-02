@@ -67,6 +67,7 @@ namespace ErrorCodes
 namespace MergeTreeSetting
 {
     extern const MergeTreeSettingsBool allow_experimental_replacing_merge_with_cleanup;
+    extern const MergeTreeSettingsBool apply_patches_on_merge;
     extern const MergeTreeSettingsDeduplicateMergeProjectionMode deduplicate_merge_projection_mode;
     extern const MergeTreeSettingsSeconds empty_parts_lifetime;
     extern const MergeTreeSettingsBool enable_replacing_merge_with_cleanup_for_min_age_to_force_merge;
@@ -165,10 +166,10 @@ bool hasExpiredData(const IMergeTreeDataPart & part, const StorageMetadataPtr & 
 }
 
 /// Why the parts of a partition cannot be merged together before a mutation goes on: one of them is being mutated, or only some of
-/// them have the mutation behind them. Empty if there is no such mutation.
+/// them have the mutation behind them, or a patch that the merge has to apply is newer than the mutation. Empty if there is no such mutation.
 std::optional<PreformattedMessage> getBlockingMutation(
     const String & partition_id, const SharedMergeTreePartsUpdater::Snapshot & snapshot, const SharedMergeTreeMutations & mutations,
-    const SharedMergeTreeJobs::PartitionState * state)
+    const SharedMergeTreeJobs::PartitionState * state, Int64 required_patch_version)
 {
     const auto by_partition = mutations.getByPartition().find(partition_id);
     if (by_partition == mutations.getByPartition().end() || snapshot.parts.empty())
@@ -184,9 +185,10 @@ std::optional<PreformattedMessage> getBlockingMutation(
     const auto newest = std::ranges::max(snapshot.parts | std::views::transform(get_version));
     for (const auto & part : snapshot.parts)
     {
-        if (get_version(part) == newest && !mutated.contains(part.record->name))
+        const auto next = by_partition->second.upper_bound(part.info.getDataVersion());
+        if (next == by_partition->second.end())
             continue;
-        if (const auto next = by_partition->second.upper_bound(part.info.getDataVersion()); next != by_partition->second.end())
+        if (get_version(part) != newest || mutated.contains(part.record->name) || next->first < required_patch_version)
             return PreformattedMessage::create(
                 "The mutation {} is not finished for the part {}", next->second->znode_name, part.record->name);
     }
@@ -267,11 +269,21 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::tryReadMergeCand
     const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const CheckCancelled & check_cancelled,
     bool in_schedule_pool, bool for_mutations) const
 {
-    auto to_state = [](const SharedMergeTreePartsUpdater::Snapshot & snapshot)
+    const bool merges_patches = isPatchPartitionId(partition_id);
+    const auto original_partition_id = merges_patches ? getOriginalPartitionIdOfPatch(partition_id) : partition_id;
+    auto to_state = [&](const SharedMergeTreePartsUpdater::Snapshot & snapshot)
     {
         SharedMergeTreeMergePredicate::State res{{}, snapshot.mutations};
         for (const auto & part : snapshot.parts)
             res.parts.add(part.info, part.record->name);
+        for (const auto & patch : snapshot.patches)
+        {
+            res.patches.push_back(patch.info);
+            if (patch.info.getPartitionId() != partition_id)
+                continue;
+            res.parts.add(patch.info, patch.record->name);
+            res.metadata_versions_of_patches.emplace(patch.record->name, patch.record->metadata_version);
+        }
         return res;
     };
 
@@ -282,7 +294,7 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::tryReadMergeCand
     /// This session has seen all entries that these parts come from, so what is read in it from now on is newer. A join reads the
     /// parts in the new session. If a new session goes on with the epoch, `SharedMergeTreePartsUpdater::resume` has checked that its
     /// log reaches as far as the parts. If the session changes now, `applyToHead` throws.
-    const NameSet partition_ids{partition_id};
+    const NameSet partition_ids{original_partition_id};
     auto before = to_state(updater->getSnapshot(partition_ids));
     auto apply_log = [&](zkutil::ZooKeeper &, const Strings &)
     {
@@ -290,11 +302,19 @@ StorageSharedMergeTree::MergeCandidates StorageSharedMergeTree::tryReadMergeCand
         auto now = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>(in_schedule_pool
             ? updater->applyToHeadInBackground(joined, partition_ids)
             : updater->applyToHead(joined, partition_ids, check_cancelled));
+        auto state = to_state(*now);
+        if (merges_patches)
+        {
+            /// From here on they are the parts to merge.
+            now->parts = std::exchange(now->patches, {});
+            std::erase_if(now->parts, [&](const auto & patch) { return patch.info.getPartitionId() != partition_id; });
+        }
         res.snapshot = now;
-        return to_state(*now);
+        return state;
     };
     res.predicate = std::make_shared<SharedMergeTreeMergePredicate>(
-        *joined->keeper, SharedMergeTreeJobs(joined->table), std::move(before), apply_log, Strings{partition_id}, for_mutations);
+        *joined->keeper, SharedMergeTreeJobs(joined->table), std::move(before), apply_log,
+        merges_patches ? Strings{partition_id, original_partition_id} : Strings{partition_id}, for_mutations);
     /// After the log was applied, so that no source is newer than the structure of the merge.
     auto metadata_snapshot = getInMemoryMetadataPtr(getContext(), /*bypass_metadata_cache=*/ true);
     res.metadata_snapshot = metadata_snapshot;
@@ -310,9 +330,53 @@ std::unique_ptr<SharedMergeTreeJobs::Assignment> StorageSharedMergeTree::tryAssi
         joined.keeper, joined.epoch, candidates.predicate->getPartition(partition_id), session->makeFence(joined), job);
 }
 
+std::expected<MergeTreeData::DataPartsVector, PreformattedMessage> StorageSharedMergeTree::choosePatchesForMerge(
+    const MergeCandidates & candidates, const PartsRange & range, Int64 required_version) const
+{
+    const auto & patches = candidates.snapshot->patches;
+    if (patches.empty())
+        return DataPartsVector{};
+
+    auto get_version = [](const auto & part) { return part.info.getDataVersion(); };
+    const Int64 lowest = std::ranges::min(range | std::views::transform(get_version));
+    /// Of the result. The block number of a source without a mutation does not raise it.
+    Int64 version = std::max(lowest, required_version);
+    for (const auto & part : range)
+        version = std::max(version, part.info.mutation);
+
+    UnorderedSetWithMemoryTracking<String> chosen;
+    for (const auto & patch : candidates.predicate->getPatchesToApplyOnMerge(range))
+    {
+        /// The result has at least the version of its newest mutation, so the other sources need all patches up to it in any case. And so does a
+        /// merge that removes rows because of their values.
+        if (get_version(patch) > version && !(*getSettings())[MergeTreeSetting::apply_patches_on_merge])
+            continue;
+        chosen.insert(patch.name);
+    }
+    for (const auto & patch : patches)
+        if (chosen.contains(patch.record->name))
+            version = std::max(version, get_version(patch));
+
+    DataPartsVector res;
+    for (const auto & patch : patches)
+    {
+        if (get_version(patch) <= lowest || get_version(patch) > version)
+            continue;
+        /// Whoever reads the result takes this patch for applied, because it has a lower version. This happens if one of the sources has a
+        /// mutation that was killed before it has reached the others, or if the patch is required.
+        if (!chosen.contains(patch.record->name))
+            return std::unexpected(PreformattedMessage::create(
+                "The patch part {} has to be applied, but an operation with a lower block number is not finished yet", patch.record->name));
+        if (!patch.part)
+            return std::unexpected(PreformattedMessage::create("The patch part {} is not open yet", patch.record->name));
+        res.push_back(patch.part);
+    }
+    return res;
+}
+
 std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSharedMergeTree::selectMerge(
     const SharedMergeTreeSession::JoinedPtr & joined, const String & partition_id, const ChooseParts & choose_parts,
-    const CheckCancelled & check_cancelled, bool in_schedule_pool)
+    const CheckCancelled & check_cancelled, bool in_schedule_pool, const GetRequiredPatchVersion & get_required_patch_version)
 {
     if (merger_mutator.merges_blocker.isCancelled())
         throw Exception(ErrorCodes::ABORTED, "Cancelled merging parts");
@@ -352,7 +416,11 @@ std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> StorageSha
         res.ttl_merge_time = [this, partition_id, type = res.future_part->merge_type] { merger_mutator.rollbackTTLMergeTime(partition_id, type); };
     }
     res.future_part->final = choices->front().merge_coverage == MergeCoverage::FullPartition;
-    res.future_part->assign(std::move(parts), /*patch_parts_=*/ {}, /*projection=*/ nullptr);
+    const auto required_patch_version = get_required_patch_version ? get_required_patch_version(candidates, res.future_part->final) : 0;
+    auto patches = choosePatchesForMerge(candidates, range, required_patch_version);
+    if (!patches)
+        return std::unexpected(SelectMergeFailure{SelectMergeFailure::Reason::CANNOT_SELECT, std::move(patches.error())});
+    res.future_part->assign(std::move(parts), std::move(*patches), /*projection=*/ nullptr);
     res.reserved_space = reserveSpace(bytes);
     res.future_part->updatePath(*this, res.reserved_space.get());
 
@@ -450,8 +518,7 @@ scope_guard StorageSharedMergeTree::registerMerge(SharedMergeTreeMergeTask & mer
     /// Whatever was applied before the merge was in the list has not stopped it.
     const auto joined = session->tryGetJoined();
     size_t live_inputs = 0;
-    for (const auto & part : updater->getSnapshot({merge.getPartitionId()}).parts)
-        live_inputs += merge.hasInput(part.record->uid);
+    updater->getSnapshot({merge.getOriginalPartitionId()}).forEachPart([&](const auto & part) { live_inputs += merge.hasInput(part.record->uid); });
     /// One of them can have been killed.
     const auto mutations = updater->getMutations();
     const bool has_all_mutations = std::ranges::all_of(merge.getMutationIDs(), [&](const auto & id) { return mutations->getEntries().contains(id); });
@@ -537,6 +604,9 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
         Int64 max_block = 0;
         UInt32 max_level = 0;
         Int32 metadata_version = 0;
+        /// Of the newest patch part.
+        Int64 patch_version = 0;
+        VectorWithMemoryTracking<MergeTreePartInfo> patches;
         time_t time = 0;
     };
     std::optional<FirstLook> first;
@@ -546,6 +616,20 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
     bool is_done = false;
     bool needs_slot = false;
     bool has_newer_parts = false;
+
+    /// Of the updates that were there when the query began. The later ones can come after this merge, and otherwise it would never begin under
+    /// steady updates.
+    const GetRequiredPatchVersion get_required_patch_version = [&](const MergeCandidates & candidates, bool is_final)
+    {
+        Int64 version = 0;
+        if (!options.deduplicate && !(options.cleanup && is_final))
+            return version;
+        for (const auto & patch : candidates.snapshot->patches)
+            /// It can have been merged with others since then.
+            if (!first || std::ranges::any_of(first->patches, [&](const auto & info) { return patch.info.contains(info); }))
+                version = std::max(version, patch.info.getDataVersion());
+        return version;
+    };
 
     auto choose_parts = [&](const MergeCandidates & candidates) -> std::expected<MergeSelectorChoices, SelectMergeFailure>
     {
@@ -578,6 +662,11 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
                     first->max_block = std::max(first->max_block, part.info.max_block);
                     first->max_level = std::max(first->max_level, part.info.level);
                 }
+                for (const auto & patch : snapshot->patches)
+                {
+                    first->patch_version = std::max(first->patch_version, patch.info.getDataVersion());
+                    first->patches.push_back(patch.info);
+                }
             }
 
             auto old_parts = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>();
@@ -593,6 +682,7 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             is_done = !options.deduplicate && !options.cleanup && snapshot->parts.size() == 1
                 && snapshot->parts.front().info.level > first->max_level
                 && snapshot->parts.front().record->metadata_version >= first->metadata_version
+                && (snapshot->parts.front().info.getDataVersion() >= first->patch_version || candidates.snapshot->patches.empty())
                 && (!candidates.metadata_snapshot->hasAnyTTL()
                     || (snapshot->parts.front().part
                         && !hasExpiredData(*snapshot->parts.front().part, candidates.metadata_snapshot, first->time)));
@@ -608,7 +698,8 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
             /// A partition without any insert so far has nothing to wait for.
             const auto * partition = candidates.predicate->tryGetPartition(partition_id);
             /// A mutation can take hours, so nobody waits for it, as in `ReplicatedMergeTree`.
-            if (auto reason = getBlockingMutation(partition_id, *snapshot, *candidates.snapshot->mutations, partition))
+            if (auto reason = getBlockingMutation(
+                    partition_id, *snapshot, *candidates.snapshot->mutations, partition, get_required_patch_version(candidates, /*is_final=*/ true)))
                 return cannot_select(std::move(*reason));
             is_busy = partition
                 && (std::ranges::any_of(snapshot->parts, [](const auto & part) { return !part.part; })
@@ -655,7 +746,8 @@ std::expected<void, SelectMergeFailure> StorageSharedMergeTree::optimizePartitio
 
         /// What was selected before still has the directory of the new part, so it goes first.
         selected = SharedMergeTreeMergeTask::Selected{};
-        selected = selectMerge(session->getJoined(), partition_id, choose_parts, check_cancelled, /*in_schedule_pool=*/ false);
+        selected = selectMerge(
+            session->getJoined(), partition_id, choose_parts, check_cancelled, /*in_schedule_pool=*/ false, get_required_patch_version);
         if (selected && selected->assignment)
             break;
         /// Another job was assigned in the partition at the same moment. If it has taken these parts, the next look says so.
@@ -897,7 +989,9 @@ StorageSharedMergeTree::PartitionsToMerge StorageSharedMergeTree::getPartitionsT
 {
     const auto now = SharedMergeTreeMergeHints::getTime();
     merge_hints.removeExpired(now);
-    const auto snapshot = std::make_shared<const SharedMergeTreePartsUpdater::Snapshot>(updater->getSnapshot());
+    const auto snapshot = std::make_shared<SharedMergeTreePartsUpdater::Snapshot>(updater->getSnapshot());
+    /// Patch parts are merged in partitions of their own.
+    std::ranges::move(std::exchange(snapshot->patches, {}), std::back_inserter(snapshot->parts));
     const auto may_be_merged = merger_mutator.getPartitionsThatMayBeMerged(
         std::make_shared<SharedMergeTreePartsCollector>(
             snapshot, [&](const auto & name, const auto &) { return checkNotPostponed(merge_hints, name, now); }),
@@ -1034,6 +1128,21 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
             throw Exception(ErrorCodes::ABORTED, "The table is shutting down");
     };
 
+    const auto settings = getSettings();
+    const bool can_clean_up = merging_params.mode == MergingParams::Mode::Replacing
+        && (*settings)[MergeTreeSetting::allow_experimental_replacing_merge_with_cleanup]
+        && (*settings)[MergeTreeSetting::enable_replacing_merge_with_cleanup_for_min_age_to_force_merge]
+        && (*settings)[MergeTreeSetting::min_age_to_force_merge_seconds]
+        && (*settings)[MergeTreeSetting::min_age_to_force_merge_on_partition_only];
+    const GetRequiredPatchVersion get_required_patch_version = [&](const MergeCandidates & candidates, bool is_final)
+    {
+        Int64 version = 0;
+        if (can_clean_up && is_final)
+            for (const auto & patch : candidates.snapshot->patches)
+                version = std::max(version, patch.info.getDataVersion());
+        return version;
+    };
+
     std::expected<SharedMergeTreeMergeTask::Selected, SelectMergeFailure> selected;
     using Work = SharedMergeTreeMergeHints::Work;
     auto try_select = [&](const String & partition_id, Work work)
@@ -1059,7 +1168,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
                     candidates.predicate,
                     *selector,
                     PartitionIdsHint{partition_id});
-            }, check_cancelled, /*in_schedule_pool=*/ true);
+            }, check_cancelled, /*in_schedule_pool=*/ true, get_required_patch_version);
 
         if (selected && selected->assignment)
             return true;
@@ -1111,12 +1220,7 @@ bool StorageSharedMergeTree::scheduleDataProcessingJob(BackgroundJobsAssignee & 
     ProfileEvents::increment(ProfileEvents::SharedMergeTreeMergeMutationAssignmentSuccessful);
     FailPointInjection::pauseFailPoint(FailPoints::smt_assignment_pause_before_slot);
 
-    const auto settings = getSettings();
-    selected->cleanup = merging_params.mode == MergingParams::Mode::Replacing && selected->future_part->final
-        && (*settings)[MergeTreeSetting::allow_experimental_replacing_merge_with_cleanup]
-        && (*settings)[MergeTreeSetting::enable_replacing_merge_with_cleanup_for_min_age_to_force_merge]
-        && (*settings)[MergeTreeSetting::min_age_to_force_merge_seconds]
-        && (*settings)[MergeTreeSetting::min_age_to_force_merge_on_partition_only];
+    selected->cleanup = can_clean_up && selected->future_part->final;
 
     /// Its thread is free now. The commit itself triggers the next round too, but usually before that.
     auto on_completed = [this](bool) { background_operations_assignee.trigger(); };

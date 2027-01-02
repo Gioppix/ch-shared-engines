@@ -102,6 +102,24 @@ The statements work as for [other engines](/reference/statements/alter/partition
 - `ATTACH` adds the parts one by one, each with a new block number. A damaged part is refused and stays detached.
 - `DETACH` is refused while an `UPDATE`, `DELETE` or another mutation has not reached all of the parts, because it would never change the detached ones. Wait until it is done, see `system.mutations`, or give it up with `KILL MUTATION`. The same holds for the statements below that copy or move a partition. If a table gets new mutations all the time, pause them for these statements.
 
+## Lightweight updates {#lightweight-updates}
+
+The [lightweight `UPDATE`](/reference/statements/update) needs a table that was created with `enable_block_number_column = 1` and `enable_block_offset_column = 1`. It works as for the other engines, with these differences:
+
+- All changes of one `UPDATE` become visible at once, also in several partitions. For that, one `UPDATE` can write at most 1,000 patch parts. If it changes more rows, it fails and changes nothing. Use `ALTER TABLE ... UPDATE` then.
+- **After the first `UPDATE` of a table, servers with a version of ClickHouse that does not have lightweight updates for this engine cannot use the table any more.** While such a server uses the table, the `UPDATE` is refused. One that was stopped more than `shared_merge_tree_inactive_replica_cutoff_seconds` ago does not prevent it, and can come back only with a newer version.
+- It is refused for `SharedCoalescingMergeTree` and for tables with `TTL ... GROUP BY`, because merges make one row of several there. Use `ALTER TABLE ... UPDATE`.
+- An `UPDATE` of the version column of `SharedReplacingMergeTree` is refused, because merges choose the row that stays by it. With `allow_experimental_replacing_merge_with_cleanup = 1`, this also holds for the `is_deleted` column. Use `ALTER TABLE ... UPDATE` with `alter_update_mode = 'heavy'`.
+- In `SharedReplacingMergeTree`, a `DELETE` that hides only the newest row of a key does not bring the older one back for good, because a merge can have removed it. This holds for `lightweight_delete_mode = 'lightweight_update'` and for a mutation.
+- If an `UPDATE` ends with an error that says "was committed nevertheless", it is done. Do not repeat it.
+- An `UPDATE` that meets a `DROP PARTITION` or loses its session with Keeper begins again by itself. If an `ALTER` that rewrites parts or changes a TTL comes in between, it fails with `METADATA_MISMATCH` and changes nothing. Repeat it.
+- `DETACH`, `BACKUP` and the statements that copy or move a partition are refused while an `UPDATE` is not applied to all of their parts, because its changes would be lost. `ALTER TABLE ... APPLY PATCHES SETTINGS mutations_sync = 2` applies it.
+- An `UPDATE` of a column that a TTL reads, or of which it reads a subcolumn, is refused. Use `ALTER TABLE ... UPDATE` with `alter_update_mode = 'heavy'`.
+- An `UPDATE` applies all earlier mutations to the rows that it reads, also if they still wait. If that is not possible, it is refused until the mutation is finished: for a mutation with a subquery or a non-deterministic function, `MATERIALIZE COLUMN`, `MATERIALIZE TTL` with a TTL that changes values, and `CLEAR COLUMN` of a column from which a `MATERIALIZED` column is calculated.
+- **Do not stop an earlier mutation with `KILL MUTATION` after such an `UPDATE`.** What the `UPDATE` has calculated from its values stays. The rows that an `ALTER TABLE ... DELETE` was to remove come back without the change of the `UPDATE`, because it did not see them any more. If you have to stop one, look at the rows, and run the `UPDATE` again for those that lack it.
+- `OPTIMIZE ... DEDUPLICATE` and `OPTIMIZE ... CLEANUP` apply all updates from before them, also with `apply_patches_on_merge = 0`. With `FINAL`, they wait for an earlier `UPDATE` that is still running, and fail while a mutation from before an `UPDATE` is not finished.
+- `ALTER TABLE ... DROP PART` with the name of a patch part undoes the changes in this part.
+
 ## Change the structure of a table {#change-the-structure-of-a-table}
 
 `ALTER TABLE` changes the table on all replicas. If existing parts have to be rewritten, for example for `MODIFY COLUMN` with another type, a mutation does that in the background, see `system.mutations`. Queries see the new structure at once.
@@ -403,7 +421,7 @@ SETTINGS storage_policy = 's3', shared_merge_tree_recovery_period_seconds = 10;
 | Rows that were inserted earlier than about the last period | They are in the table |
 | Inserts of about the last period, also if the client got no error | They are [detached parts](#unconfirmed-inserts), and come back only when you attach them |
 | Other statements that have returned without an error | They stay done |
-| A statement that was still running | It is done or not. A lost `ALTER` has to be repeated |
+| A statement that was still running, or that has ended with an error since the loss, for example with `TIMEOUT_EXCEEDED` | It is done or not. Look at the rows before you repeat an `UPDATE` such as `n = n + 1`, because it could change them twice. A lost `ALTER` has to be repeated |
 | Mutations that were not done | They go on |
 
 **Deduplication also remembers older inserts after a recovery.** The last 10,000 inserts count as new for it (`replicated_deduplication_window`), whatever their age. So if you insert exactly the same rows again on purpose, for example a daily value that has not changed, the insert returns without an error and adds nothing. This lasts at least one hour after the recovery (`replicated_deduplication_window_seconds`), and longer in a table with few inserts. Use `deduplicate_insert = 'disable'` for such inserts in this time.
@@ -536,7 +554,7 @@ These statements end with an error and change nothing.
 | Not supported | Use instead |
 |---|---|
 | In a `Replicated` database, an `ALTER` that changes the structure together with settings or the comment of the table | Two statements, see [In a Replicated database](#changes-in-a-replicated-database) |
-| The lightweight `UPDATE`. It is planned | `ALTER TABLE ... UPDATE` |
+| The lightweight `UPDATE` in a `Replicated` database with several shards | `ALTER TABLE ... UPDATE` |
 | A storage policy with several disks, `TTL ... TO DISK` and `TO VOLUME`, `MOVE PARTITION ... TO DISK` and `TO VOLUME`, another `storage_policy` for an existing table | The table has exactly one disk. For another disk, create a new table and [copy the partitions](#copy-partitions-from-another-table) |
 | `FREEZE` and `UNFREEZE` | [`BACKUP`](#back-up-a-table) |
 | `FETCH PARTITION` | The replicas share all parts. For another table, use `ATTACH PARTITION ... FROM` |

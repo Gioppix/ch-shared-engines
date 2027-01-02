@@ -1,0 +1,20 @@
+-- the newest value of each row stays
+0	10	754	[10,12,14]
+3
+1
+0	10	754	[10,12,14]
+-- not over a part that needs only some of them
+2
+0	11	766	[2,11,13]
+-- all parts have applied them
+0	11	766	[2,11,13]
+-- a merge that is not committed yet still needs its patch, also if its job does not count
+1
+0	11	11766	[1002,1011,1013]
+0	11	11766	[1002,1011,1013]
+-- the patch has an older structure than the table
+535
+535
+-- many small updates stop the inserts only until their patch parts are merged
+TOO_MANY_PARTS
+21	178

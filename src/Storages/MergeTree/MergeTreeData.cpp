@@ -18887,6 +18887,7 @@ MergeTreeData::createStorageSnapshot(const StorageMetadataPtr & metadata_snapsho
     RangesInDataPartsPtr query_ranges;
     DataPartsVectorPtr query_parts;
     SharedMergeTreeMutationsPtr mutations_before_parts;
+    DataPartsVectorPtr patches_of_parts;
     if (const auto & uk_read_snapshot = snapshot_data->uk_read_snapshot)
     {
         /// Not every Active part: a UNIQUE KEY commit publishes its part Active before its commit point.
@@ -18895,7 +18896,7 @@ MergeTreeData::createStorageSnapshot(const StorageMetadataPtr & metadata_snapsho
         query_parts = std::make_shared<const DataPartsVector>(std::move(parts));
     }
     else
-        std::tie(query_ranges, query_parts, mutations_before_parts) = getPartsForStorageSnapshot(query_context);
+        std::tie(query_ranges, query_parts, mutations_before_parts, patches_of_parts) = getPartsForStorageSnapshot(query_context);
     snapshot_data->parts = query_ranges;
 
     auto parts_info = getPartsSnapshotInfo(*query_parts);
@@ -18917,6 +18918,7 @@ MergeTreeData::createStorageSnapshot(const StorageMetadataPtr & metadata_snapsho
         .has_lightweight_delete_parts = parts_info.has_lightweight_delete_parts,
         .max_mutation_versions_are_locked_by_query = max_mutation_versions_are_locked_by_query,
         .mutations_before_parts = std::move(mutations_before_parts),
+        .patches_of_parts = std::move(patches_of_parts),
     };
 
     snapshot_data->mutations_snapshot = getMutationsSnapshot(params);

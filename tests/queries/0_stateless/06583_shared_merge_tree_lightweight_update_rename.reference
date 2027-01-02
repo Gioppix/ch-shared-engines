@@ -1,0 +1,13 @@
+before_block_number waiting: NO_SUCH_COLUMN_IN_TABLE 10 10
+before_block_number forgotten: NO_SUCH_COLUMN_IN_TABLE 10 10
+before_block_number killed: NO_SUCH_COLUMN_IN_TABLE 10 10
+after_block_number waiting: NO_SUCH_COLUMN_IN_TABLE 10 10
+after_block_number killed: NO_SUCH_COLUMN_IN_TABLE 10 10
+before_commit waiting: METADATA_MISMATCH 10 10
+before_commit merged: METADATA_MISMATCH 10 10
+before_commit killed: METADATA_MISMATCH 10 10
+before_commit replaced: METADATA_MISMATCH 0 0
+before_block_number, another column: 505
+after_block_number, another column: 505
+before_commit, a TTL, ttl_only_drop_parts = 0: METADATA_MISMATCH, rows left: [10]
+before_commit, a TTL, ttl_only_drop_parts = 1: METADATA_MISMATCH, rows left: [10]

@@ -57,6 +57,7 @@ namespace MergeTreeSetting
     extern const MergeTreeSettingsUInt64 cleanup_delay_period;
     extern const MergeTreeSettingsUInt64 cleanup_delay_period_random_add;
     extern const MergeTreeSettingsSeconds old_parts_lifetime;
+    extern const MergeTreeSettingsBool remove_unused_patch_parts;
     extern const MergeTreeSettingsSeconds shared_merge_tree_dropped_parts_lifetime;
     extern const MergeTreeSettingsSeconds shared_merge_tree_inactive_replica_cutoff_seconds;
     extern const MergeTreeSettingsUInt64 shared_merge_tree_max_deleted_objects_per_hour;
@@ -445,6 +446,8 @@ bool SharedMergeTreeCleaner::isRoundNeeded(const Joined & current)
         /// A lost replica can have released the last reference to a part whose objects are still there.
         must_run |= is_full_round_requested || must_check_references;
     }
+    /// They do not wait until enough old entries can go, because their size limits further updates.
+    must_run |= hasUnusedPatches();
 
     auto finish = [&](const Estimate & estimate, bool is_finished)
     {
@@ -616,6 +619,7 @@ void SharedMergeTreeCleaner::run()
         must_repeat_round |= !is_complete_step;
         return is_complete_step;
     });
+    run_step("remove patch parts that all parts have applied", [&] { return removeUnusedPatches(*current); });
     run_step("remove unused parts", [&]
     {
         bool has_seen_all = false;
@@ -1260,6 +1264,26 @@ bool SharedMergeTreeCleaner::removeOldTokens(const Joined & current)
     has_removed_something = true;
     LOG_DEBUG(log, "Removed {} old deduplication tokens", old.size());
     return true;
+}
+
+bool SharedMergeTreeCleaner::hasUnusedPatches() const
+{
+    return storage.updater->getPatchesCount() && (*storage.getSettings())[MergeTreeSetting::remove_unused_patch_parts]
+        && !storage.getUnusedPatches().empty();
+}
+
+bool SharedMergeTreeCleaner::removeUnusedPatches(const Joined & current)
+{
+    if (!hasUnusedPatches())
+        return true;
+
+    checkStopped();
+    /// Only so that the replicas do not all try the same.
+    const auto lease = takeLease(current);
+    if (!lease)
+        return false;
+    SCOPE_EXIT({ giveUpLease(current, *lease); });
+    return storage.removeUnusedPatches();
 }
 
 bool SharedMergeTreeCleaner::removeVoidRanges(const Joined & current)

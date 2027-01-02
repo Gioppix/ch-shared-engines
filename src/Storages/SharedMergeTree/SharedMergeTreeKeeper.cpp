@@ -2084,6 +2084,63 @@ std::optional<std::map<String, Int64>> SharedMergeTreeKeeper::allocateNumbers(
     return numbers;
 }
 
+bool SharedMergeTreeKeeper::hasLightweightUpdates(zkutil::ZooKeeper & keeper) const
+{
+    return parseRecord<Format>(keeper.get(tablePath() + "/format")).has(Format::lightweight_updates);
+}
+
+void SharedMergeTreeKeeper::enableLightweightUpdates(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const
+{
+    const auto format_path = tablePath() + "/format";
+    const auto epochs_path = tablePath() + "/epochs";
+    while (true)
+    {
+        Coordination::Stat format_stat;
+        auto format = parseRecord<Format>(keeper.get(format_path, &format_stat));
+        if (format.has(Format::lightweight_updates))
+            return;
+
+        /// A join raises the version of this node. So if the multi finds the same version, every epoch that is open then is in the list.
+        Coordination::Stat epochs_stat;
+        const auto epochs = keeper.getChildren(epochs_path, &epochs_stat);
+        Strings paths;
+        for (const auto & epoch : epochs)
+            paths.push_back(epochPath(epoch));
+        auto records = keeper.tryGet(paths);
+        for (size_t i = 0; i < paths.size(); ++i)
+        {
+            /// Closed since.
+            if (records[i].error == Error::ZNONODE)
+                continue;
+            if (records[i].error != Error::ZOK)
+                throw Coordination::Exception::fromPath(records[i].error, paths[i]);
+            const auto record = parseRecord<Epoch>(records[i].data);
+            if (!std::ranges::contains(record.supported_features, Format::lightweight_updates))
+                throw Exception(ErrorCodes::SUPPORT_IS_DISABLED,
+                    "The table at {} cannot have lightweight updates yet, because the replica {} on the host {} has an older version. "
+                    "Update that server first. If it is gone for good, use SYSTEM DROP REPLICA", tablePath(), record.replica, record.host);
+        }
+
+        format.features.emplace_back(Format::lightweight_updates);
+        const auto locks_path = tablePath() + "/lightweight_updates";
+        const Requests ops{
+            checkEpoch(joined),
+            makeCheckRequest(epochs_path, epochs_stat.version),
+            makeSetRequest(format_path, serializeRecord(format), format_stat.version),
+            makeCreateRequest(locks_path, "", zkutil::CreateMode::Persistent),
+            makeCreateRequest(locks_path + "/in_progress", "", zkutil::CreateMode::Persistent)};
+        Responses responses;
+        const auto code = tryWrite(keeper, ops, responses);
+        /// Somebody has joined, or has added the feature.
+        if (code == Error::ZBADVERSION)
+            continue;
+        zkutil::KeeperMultiException::check(code, ops, responses);
+        LOG_INFO(getLogger("SharedMergeTreeKeeper"),
+            "The table at {} has its first lightweight update. Servers without lightweight updates cannot use this table any more", tablePath());
+        return;
+    }
+}
+
 std::unique_ptr<SharedMergeTreeKeeper::Update> SharedMergeTreeKeeper::allocateUpdate(
     std::shared_ptr<ZooKeeperWithFaultInjection> client, const JoinedEpoch & joined, const Strings & partitions,
     const AttemptID & fence) const
@@ -2098,8 +2155,12 @@ std::unique_ptr<SharedMergeTreeKeeper::Update> SharedMergeTreeKeeper::allocateUp
 
 void SharedMergeTreeKeeper::allocatePatches(Update & update, Strings partitions) const
 {
-    if (update.state != Commit::State::Allocated || !update.new_partitions.empty())
+    /// Also if an earlier call has failed after it had created the numbers.
+    if (update.state != Commit::State::Allocated || update.block_paths.size() != update.numbers.size())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected an update without patches, not {}", update.fence);
+    if (partitions.size() > max_parts_of_update)
+        throw Exception(ErrorCodes::LIMIT_EXCEEDED,
+            "The lightweight UPDATE needs {} patch parts, the limit is {}. Use ALTER TABLE ... UPDATE", partitions.size(), max_parts_of_update);
 
     Requests ops{checkEpoch(update.joined)};
     /// As in `partitionBase`, but for all partitions at once.
@@ -2179,7 +2240,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Mutation::send(
 }
 
 SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Update::send(
-    const LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version)
+    const LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version, const Coordination::Requests & extra)
 {
     for (const auto & added : entry.added)
     {
@@ -2192,7 +2253,7 @@ SharedMergeTreeKeeper::CommitResult SharedMergeTreeKeeper::Update::send(
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "The part {} was written with the metadata version {}, which is newer than {}",
                 part.name, part.metadata_version, metadata_version);
     }
-    return Commit::send(entry, std::move(floor_), /*extra=*/ {}, /*tokens=*/ nullptr, &view, metadata_version);
+    return Commit::send(entry, std::move(floor_), extra, /*tokens=*/ nullptr, &view, metadata_version);
 }
 
 SharedMergeTreeKeeper::Commit::~Commit() noexcept
@@ -2333,7 +2394,8 @@ void SharedMergeTreeKeeper::Commit::check(const LogEntry & entry, const Floor & 
         for (const auto & part : entry.removed)
         {
             auto info = MergeTreePartInfo::fromPartName(part.name, MERGE_TREE_DATA_MIN_FORMAT_VERSION_WITH_CUSTOM_PARTITIONING);
-            if (info.getPartitionId() != partition || info.max_block >= block)
+            /// The blocks of a patch part are numbers of its own partition. Its version is the block number of the update.
+            if (info.getOriginalPartitionId() != partition || (info.isPatch() ? info.getDataVersion() : info.max_block) >= block)
                 throw Exception(ErrorCodes::BAD_ARGUMENTS, "Part {} is not below the drop fence {}", part.name, fence);
         }
     }
@@ -2361,7 +2423,7 @@ SharedMergeTreeKeeper::Commit::Layout SharedMergeTreeKeeper::Commit::append(
     layout.epoch = ops.size();
     const auto data = serializeRecord(entry);
     if (kind == Kind::Update && data.size() > max_bytes_of_update)
-        throw Exception(ErrorCodes::LIMIT_EXCEEDED, "The records of the {} patch parts of {} have {} bytes, the limit is {}",
+        throw Exception(ErrorCodes::LIMIT_EXCEEDED, "The records of the {} patch parts of {} have {} bytes, the limit is {}. Use ALTER TABLE ... UPDATE",
             entry.added.size(), fence, data.size(), max_bytes_of_update);
     const auto table = zkutil::parentZooKeeperPath(marker);
     ops.emplace_back(checkIdentity(epoch_path, joined.epoch_czxid));

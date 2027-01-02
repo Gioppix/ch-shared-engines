@@ -451,22 +451,4 @@ bool hasDroppedParts(const LogEntry & entry)
     return entry.type == "replace" || (entry.type == "drop" && !entry.void_ranges.empty());
 }
 
-void checkCanApplyPart(std::string_view part_name)
-{
-    if (part_name.starts_with(MergeTreePartInfo::PATCH_PART_PREFIX))
-        throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION,
-            "The table has the patch part {} of a lightweight UPDATE, which this version of SharedMergeTree does not support", part_name);
-}
-
-void checkCanApply(const LogEntry & entry)
-{
-    if (entry.type == "update")
-        throw Exception(ErrorCodes::UNKNOWN_FORMAT_VERSION,
-            "The log has the lightweight UPDATE {}, which this version of SharedMergeTree does not support", entry.id);
-    for (const auto & added : entry.added)
-        checkCanApplyPart(added.part.name);
-    for (const auto & removed : entry.removed)
-        checkCanApplyPart(removed.name);
-}
-
 }

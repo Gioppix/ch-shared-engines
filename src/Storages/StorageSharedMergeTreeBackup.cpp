@@ -15,6 +15,7 @@
 #include <Storages/SharedMergeTree/SharedMergeTreeMutations.h>
 #include <Common/Exception.h>
 #include <Common/FailPoint.h>
+#include <Common/MapWithMemoryTracking.h>
 #include <Common/SetWithMemoryTracking.h>
 #include <Common/ZooKeeper/ZooKeeperCommon.h>
 #include <Common/logger_useful.h>
@@ -104,12 +105,24 @@ struct Incomplete
 std::optional<Incomplete> findIncompletePart(const SharedMergeTreePartsUpdater::HeldParts & held)
 {
     const auto & mutations = *held.mutations;
+    MapWithMemoryTracking<String, const MergeTreePartInfo *> newest_patches;
+    for (const auto & patch : held.patches)
+    {
+        auto & newest = newest_patches[patch.getOriginalPartitionId()];
+        if (!newest || newest->getDataVersion() < patch.getDataVersion())
+            newest = &patch;
+    }
+
     for (const auto & tracked : held.parts)
     {
         const auto & info = tracked->info;
         const auto & record = *tracked->record;
-        if (info.isPatch())
-            return Incomplete{fmt::format("the UPDATE of the patch part {} is not applied to all parts yet. ALTER TABLE ... APPLY PATCHES does that", record.name)};
+        /// The same rule as for `DETACH`.
+        if (const auto it = newest_patches.find(info.getPartitionId());
+            it != newest_patches.end() && info.getDataVersion() < it->second->getDataVersion())
+            return Incomplete{fmt::format(
+                "the lightweight UPDATE of the patch part {} is not applied to the part {} yet. ALTER TABLE ... APPLY PATCHES does that",
+                it->second->getPartNameV1(), record.name)};
 
         if (record.metadata_version < mutations.getAltered())
         {

@@ -1146,6 +1146,7 @@ public:
     {
     public:
         using Commit::resolve;
+        using Commit::wasSentIn;
         using Commit::mayBeCommitted;
         using Commit::fencePath;
         using BlockNumbers = Mutation::BlockNumbers;
@@ -1166,10 +1167,12 @@ public:
         ///
         /// After some refusals the same parts can be sent again, because the numbers are still there:
         /// - `Partition`: a statement has taken rows out of a partition since `view` was read. Read it again.
-        /// - `Metadata`: the table does not have `metadata_version`. Apply the log to its head. Only if no `ALTER` with a mutation is
-        ///   newer than the parts, they still fit to the table, and can be sent with the new version.
+        /// - `Metadata`: the table does not have `metadata_version`. Only if `StorageSharedMergeTree::getChangedStructure` finds nothing that the
+        ///   `ALTER`s have done to the rows, the parts still fit to the table, and can be sent with the new version.
         /// After the reason `Fence` the rows that the `UPDATE` has read are going away. Then it has to begin again.
-        CommitResult send(const SharedMergeTree::LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version);
+        CommitResult send(
+            const SharedMergeTree::LogEntry & entry, Floor floor_, const PartitionViews & view, Int32 metadata_version,
+            const Coordination::Requests & extra = {});
 
     private:
         friend class SharedMergeTreeKeeper;
@@ -1180,6 +1183,13 @@ public:
 
         BlockNumbers numbers;
     };
+
+    bool hasLightweightUpdates(zkutil::ZooKeeper & keeper) const;
+
+    /// Adds the feature `Format::lightweight_updates` if the table does not have it, and creates the nodes for the locks of updates.
+    /// Throws `SUPPORT_IS_DISABLED` as long as a replica of an older version is in the table: it would take a patch part for an ordinary
+    /// one. After that, no such replica can join any more.
+    void enableLightweightUpdates(zkutil::ZooKeeper & keeper, const JoinedEpoch & joined) const;
 
     /// Takes a block number in each of `partitions`, which exist. From now on no job goes past these numbers.
     std::unique_ptr<Update> allocateUpdate(

@@ -1,0 +1,77 @@
+-- two partitions with one entry
+445
+0	5	220	2
+1	5	225	2
+10
+patches	1
+patches	1
+entries	1
+-- a merge applies it
+0	5	220	2
+1	5	25	0
+-- a merge does not apply it if it must not
+1
+3
+102
+-- in the limits for the size of a table it has bytes, but no rows
+11
+TABLE_SIZE_LIMIT_EXCEEDED
+11
+12
+TABLE_SIZE_LIMIT_EXCEEDED
+12
+-- a mutation applies it before its own commands
+0	5	440	2
+1	5	450	2
+-- DELETE
+0	4	440	2
+1	4	448	2
+8
+-- a part whose patch is not applied stays in the table
+SUPPORT_IS_DISABLED
+SUPPORT_IS_DISABLED
+SUPPORT_IS_DISABLED
+SUPPORT_IS_DISABLED
+CANNOT_BACKUP_TABLE
+CANNOT_BACKUP_TABLE
+-- until it is applied
+0	4	440	2
+1	4	448	2
+BACKUP_CREATED
+BACKUP_CREATED
+RESTORED
+0	4	440	2
+1	4	448	2
+4	448
+0	4	440	2
+0	4	440	2
+1	4	448	2
+-- DROP PART undoes it
+0	4	440	2
+1	4	4	0
+SUPPORT_IS_DISABLED
+0	4	440	2
+1	4	448	2
+-- DROP PARTITION takes it away
+patches	0
+0	1	7	0
+1	4	448	2
+-- and so does REPLACE PARTITION
+patches	0
+0	1	8	0
+1	4	448	2
+-- TRUNCATE
+patches	0
+-- a column that is renamed after the update
+57
+113
+0	0
+1	1
+2	2
+3	50
+4	60
+-- in a Replicated database with one shard, the table still knows which entry has created it
+2
+-- with several shards it is refused
+lightweight updates in a Replicated database
+1

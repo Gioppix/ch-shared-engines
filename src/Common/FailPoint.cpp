@@ -146,6 +146,10 @@ namespace DB
     REGULAR(smt_drop_table_throw_before_cleanup) \
     PAUSEABLE_ONCE(smt_attach_pause_before_commit) \
     PAUSEABLE_ONCE(smt_drop_partition_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_update_pause_before_block_number) \
+    PAUSEABLE_ONCE(smt_update_pause_after_block_number) \
+    PAUSEABLE_ONCE(smt_update_pause_before_commit) \
+    PAUSEABLE_ONCE(smt_update_pause_before_resolve) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_parts) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_block_numbers) \
     PAUSEABLE_ONCE(smt_replace_partition_pause_before_commit) \

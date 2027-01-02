@@ -120,9 +120,9 @@ void SharedMergeTreeMergeTask::onCompleted()
     callback(state == State::Done);
 }
 
-String SharedMergeTreeMergeTask::getPartitionId() const
+String SharedMergeTreeMergeTask::getOriginalPartitionId() const
 {
-    return selected.future_part->part_info.getPartitionId();
+    return selected.future_part->part_info.getOriginalPartitionId();
 }
 
 bool SharedMergeTreeMergeTask::hasInput(const String & uid) const
@@ -340,6 +340,9 @@ void SharedMergeTreeMergeTask::finishPart()
 
 DataTTLHashes SharedMergeTreeMergeTask::getTTLHashesOfNewPart() const
 {
+    /// The rows of a patch part expire with the rows that it changes.
+    if (selected.future_part->isResultPatch())
+        return {};
     auto res = storage.getTTLHashes(*selected.metadata_snapshot);
     /// Then the bounds of both kinds are of the present TTLs, no matter what the sources had.
     if (mutate_task ? !mutate_task->keepsTTLBounds() : (*merge_list_entry)->is_removing_expired_values.load())

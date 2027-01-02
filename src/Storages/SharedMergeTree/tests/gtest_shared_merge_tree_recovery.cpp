@@ -1136,6 +1136,7 @@ protected:
 
         auto result = log.fold();
         /// The state alone does not show that such a part was committed by an `UPDATE`.
+        result.state.features.emplace_back(Format::lightweight_updates);
         result.state.parts.push_back({.name = patch, .uid = epoch_b + "-u0"});
         result.state.partitions.push_back({.id = "patch-x-all", .last_block = 5});
         result.records.push_back(Log::makePart(patch, epoch_b + "-u0"));
@@ -1219,6 +1220,31 @@ TEST_F(SharedMergeTreeRecoveredTree, SameForAllWorkers)
     EXPECT_EQ(tree.first_entry, other.first_entry);
     EXPECT_EQ(tree.format, other.format);
     EXPECT_EQ(tree.epochs, other.epochs);
+}
+
+TEST_F(SharedMergeTreeRecoveredTree, FeatureOfUpdates)
+{
+    Log log;
+    log.schema("create", 0);
+    log.insert(epoch_a, 0, "all_0_0_0");
+    EXPECT_EQ(log.fold().state.features, (VectorWithMemoryTracking<String>{String(Format::recovery)}));
+
+    const VectorWithMemoryTracking<String> with_updates{String(Format::recovery), String(Format::lightweight_updates)};
+    for (const String number : {"1", "2"})
+    {
+        const auto name = "patch-" + epoch_a + "-all_" + number + "_" + number + "_0_" + number;
+        log.fence("update").added.emplace_back(Log::makePart(name, epoch_a + "-u" + number), std::nullopt);
+        EXPECT_EQ(log.fold().state.features, with_updates);
+    }
+
+    auto state = makeRecoveredState(log.fold(), reservation, writer, {});
+    const auto tree = makeRecoveredTree(reservation, "/t", first, state);
+    EXPECT_EQ(parseRecord<Format>(tree.format).features, with_updates);
+    EXPECT_TRUE(contents(tree).contains("lightweight_updates/in_progress"));
+
+    /// A server that does not know the feature would read the old values.
+    state.state.features.pop_back();
+    EXPECT_THROW(makeRecoveredTree(reservation, "/t", first, state), Exception);
 }
 
 TEST_F(SharedMergeTreeRecoveredTree, Nodes)
@@ -1392,40 +1418,25 @@ TEST(SharedMergeTreeRecoveryState, UnexpectedEntries)
     EXPECT_THROW(fold.apply(1, Log().fence("empty")), Exception);
 }
 
-/// The formats have them already, but a server without the feature would take the rows of a patch part for ordinary ones.
-TEST(SharedMergeTreeRecoveryState, LightweightUpdatesAreNotSupported)
+TEST(SharedMergeTreeRecoveryState, LightweightUpdates)
 {
-    auto check = [](auto action)
-    {
-        try
-        {
-            action();
-            ADD_FAILURE() << "Applied a lightweight update";
-        }
-        catch (const Exception & e)
-        {
-            EXPECT_EQ(e.code(), ErrorCodes::UNKNOWN_FORMAT_VERSION) << e.message();
-        }
-    };
     const String name = "patch-" + epoch_a + "-all_1_1_0_5";
     const auto patch = Log::makePart(name, epoch_a + "-u0");
 
     Log log;
     log.schema("create", 0);
-    auto state = log.fold().state;
-
     log.fence("update").added.emplace_back(patch, std::nullopt);
-    /// An audit and the writer of the recovery can still read it.
-    EXPECT_EQ(parseRecord<LogEntry>(serializeRecord(log.entries.back())).added.size(), 1);
-    check([&] { log.fold(); });
+    auto state = log.fold().state;
+    ASSERT_EQ(state.parts.size(), 1);
+    EXPECT_EQ(state.parts.front().name, name);
+    /// The next number of the partition has to be above the one of the update, or it would not apply to the parts before it.
+    const auto all = std::ranges::find(state.partitions, "all", &TableState::Partition::id);
+    ASSERT_NE(all, state.partitions.end());
+    EXPECT_EQ(all->last_block, 5);
 
-    log.entries.pop_back();
+    /// Without a void range, because the rows of the partition stay.
     log.fence("drop").removed = {Log::removed(name, patch.uid)};
-    check([&] { log.fold(); });
-
-    state.parts.emplace_back(name, patch.uid, 0);
-    state.segments = 1;
-    check([&] { StateFold fold(state, window); });
+    EXPECT_TRUE(log.fold().state.parts.empty());
 }
 
 TEST(SharedMergeTreeRecoveryState, Formats)

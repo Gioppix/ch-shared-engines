@@ -1,0 +1,48 @@
+-- DROP PARTITION: the update begins again and also changes the row that came after the drop
+2	102	
+1	101	
+-- ALTER without a mutation
+2	202	
+1	201	
+-- ALTER with a mutation
+METADATA_MISMATCH
+0
+10
+-- ALTER that took its block number before the update, but is committed after that
+NO_SUCH_COLUMN_IN_TABLE
+10
+-- a TTL that is younger than the update, with bounds from a mutation that is older than the update
+1	1
+50	50
+-- a merge and a mutation: the update comes before the mutation
+1	20	
+2	30	
+-- a merge does not go past the update for a newer one
+TIMEOUT_EXCEEDED
+1	1000	new
+2	1000	new
+1	1000	new
+2	1000	new
+-- parts that are all newer than a running update can be merged without the patch of a later one
+all_0_0_0
+all_2_4_1
+0	1000	new
+2	2	new
+4	4	
+0	0	
+2	2	
+4	4	
+-- DETACH PARTITION finds an update that was committed after its look
+SUPPORT_IS_DISABLED
+1	1000	newer
+2	1000	newer
+-- and so does MOVE PARTITION
+SUPPORT_IS_DISABLED
+0
+1	1000	newest
+2	1000	newest
+-- the reply of Keeper is lost
+1	1001	newest
+2	1001	newest
+1	1002	newest
+2	1002	newest
